@@ -1,0 +1,18 @@
+# Appended to the stock src/borg/borg.txt for every collection instance.
+# Later lines win, so anything here overrides the defaults.
+
+# Roll a new random character after each death (needs cheat_death off;
+# the headless front end turns on continuous play).
+borg_cheat_death = FALSE
+borg_respawn_race = -1
+borg_respawn_class = -1
+borg_respawn_winners = TRUE
+
+# Don't write a map file for every death.
+borg_dump_level = 99
+
+# Keep the one-line-per-death log in <instance>/archive/borg-log.txt.
+borg_save_death = 1
+
+borg_verbose = FALSE
+borg_delay_factor = 0

@@ -1,0 +1,109 @@
+# Angband training
+
+Tools for collecting Borg demonstrations and driving Angband from an agent.
+The game-side changes live in the `../angband` clone; everything here only
+uses the built binary.
+
+## What's in the Angband clone
+
+| Change | Purpose |
+|---|---|
+| `src/main-headless.c` (`-mheadless`) | Front end that draws nothing and skips delays. `-- -borg`: create a character, start the Borg, respawn after death, exit if game time stops passing. Default mode: write a frame to stdout every time the game waits for input and read one command from stdin. |
+| `src/ui-snapshot.[ch]` | Shared 24x80 screen + 16 status values layout, used by both the trace and the agent frames, so demonstrations and live observations match. |
+| `src/borg/borg-trace.[ch]` | With `BORG_TRACE=<file>[.zst]`, records one record per Borg decision: the screen before the decision and every key the Borg queued. |
+| `src/borg/borg-io.[ch]`, `src/borg/borg.c` | Read-only access to the Borg's key queue; trace hooks around `borg_think()`. |
+| `src/main.[ch]`, `Makefile.src`, `Makefile.std`, `configure.ac`, `CMakeLists.txt` | Build wiring (`--enable-headless`, `SUPPORT_HEADLESS_FRONTEND`). |
+
+## Layout
+
+```
+scripts/build-angband.sh   build ../angband with Borg + curses + headless (Makefile.std, no autotools needed)
+scripts/collect.sh         run N headless Borgs that write traces, restarting them as needed
+scripts/status.sh          progress, rate, ETA and disk use of a collection run
+config/borg-overrides.txt  appended to the stock borg.txt (random respawn, no map dumps)
+java/                      dependency-free Java 17+ tools (also a Maven project: see pom.xml)
+  Snapshot, Keys           the shared binary layout and keycodes
+  TraceReader, TraceStats  read traces / sanity-check a dataset
+  AngbandEnv               reset()/step() wrapper around `angband -mheadless`
+  RandomAgent              smoke test + throughput benchmark for AngbandEnv
+data/                      collection output (created by collect.sh)
+```
+
+## Building the Java tools
+
+`mvn package` compiles `java/src` into `target/` (Java 17+). `java/build.sh` and
+`java/run.sh` still work and use `java/out`.
+
+## Quick start
+
+```sh
+scripts/build-angband.sh
+scripts/collect.sh -n 12 -t 4          # ~100M decisions in ~3-4 h on an M4 Pro
+scripts/status.sh data/<run>           # in another terminal
+java/run.sh TraceStats --show 3 data/<run>
+java/run.sh RandomAgent -p 12 -s 3000  # check the agent interface
+```
+
+`collect.sh` stops on Ctrl-C or after `-t` hours. Every instance shuts down
+cleanly (SIGTERM), so trace files are always complete zstd streams.
+
+## Measured on this machine (M4 Pro, 12 cores)
+
+- Headless Borg collection, 12 instances: ~8-9k decisions/s total
+  (tmux + curses managed ~6.6k/s).
+- Trace size: ~5.8 KB raw per decision, ~53 bytes compressed, so 100M
+  decisions are ~5 GB on disk.
+- Agent interface, 12 random walkers: ~15k steps/s.
+- Characters die often; with random respawn a 3-minute run produced 48
+  characters, which gives the dataset varied early-game coverage.
+
+## Trace format (`.btr`, optionally zstd-compressed)
+
+Native little-endian. Header: `"BTRC"`, u32 version (1), u32 snapshot bytes
+(5828), u32 rows (24), u32 cols (80), u32 nstats (16). Then per decision:
+
+```
+u32 seq, u32 life              life increments when a new character starts
+snapshot (5828 bytes):
+  i32 stats[16]                depth, max_depth, lev, max_lev, exp, max_exp, chp, mhp,
+                               csp, msp, au, turn, food, race, class, is_dead
+  u16 cursor_x, cursor_y
+  u16 chars[24*80]             row major
+  u8  attrs[24*80]             Angband colour indices
+u16 nkeys, u16 reserved
+u32 queued_direction           direction queued this decision, sent only if asked (0 = none)
+u32 keys[nkeys]                keycodes, see Keys.java / src/ui-event.h
+```
+
+## Agent protocol (`angband -mheadless -n -u<name> -d... -- [-fixed]`)
+
+Whenever the game waits for a key it writes `"AFRM"`, u32 seq and one
+snapshot to stdout, then reads one line from stdin:
+
+- `key <code> [<code> ...]` push decimal keycodes
+- `text <string>` push the characters of a string
+- `quit` exit without saving
+
+Character creation is handled before the first frame (random by default,
+Human Warrior with `-fixed`). `AngbandEnv` gives each instance its own temp
+user/save directories and can dismiss `-more-` prompts automatically.
+
+## Known issues
+
+- The Borg sometimes gets stuck answering a prompt without game time passing
+  (seen: pressing `1` at "Inscribe which item?" right after a respawn). The
+  headless watchdog exits after 20,000 such actions and `collect.sh` restarts
+  the instance, so at most a few seconds of junk end up in a trace. Filter
+  out stretches where `turn` does not change before training.
+- Multi-key Borg commands (e.g. `q` + item letter, `+` + direction) are
+  stored as full key sequences. Mapping them to a discrete action set is
+  up to the training code.
+- The Borg reads game memory as well as the screen, so a model copying it
+  from the screen alone sees less than the Borg did.
+
+## Next steps
+
+1. Run a full collection (`collect.sh -t 4`).
+2. Decide on the action space from the `TraceStats` key histogram.
+3. Train a behavior-cloning model on the traces; run it through `AngbandEnv`
+   to measure depth reached and survival.
