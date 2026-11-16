@@ -174,6 +174,9 @@ java/src/angband/training/
   AngbandEnv.java          reset()/step(int...)/type(String); own temp dirs per instance; auto-dismiss -more-
   RandomAgent.java         smoke test + benchmark (-p parallel -s steps)
 java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
+docs/examples/             8 sample decisions, each as captured (screen, colours, stats, keys) and as
+                           encoded for training (Batch arrays); screens.html shows them in colour.
+                           Regenerate with bc.BcExamples (see docs/examples/README.md)
 scratch/key-analysis/      KeySeqStats, ScreenStats: one-off data analysis behind the 4a design
 ```
 
@@ -206,6 +209,7 @@ key.
 | `Batch` | Plain arrays `[lanes, steps, ...]` with `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
 | `BatchLoader` | Background producer. Each lane streams one file in order; lane k of the next batch continues lane k (truncated BPTT, so the LSTM state can be carried over). `reset` = 1 at a new file or a new character. Files come from a shuffled queue that refills forever. Each lane's first file starts at a random offset (read from `.progress`), skipped in parallel. `split()` makes a deterministic train/validation split by file-name hash. |
 | `BatchTensors` | `Batch` → named DJL `NDList` on a device. IDs become INT64 on the device. |
+| `BcExamples` | Writes `docs/examples/`: sample decisions as captured and as encoded. Uses `BatchLoader.encodeStep`, the same per-step encoding the loader uses. |
 | `BcDataCheck` | Checks the pipeline: action round trip, tensor shapes and devices, value ranges, a decoded crop and action, throughput. |
 
 Measured: ~300k decisions/s into MPS, with 32×32 batches and the copy at

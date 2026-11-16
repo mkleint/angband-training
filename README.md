@@ -27,6 +27,7 @@ java/                      dependency-free Java 17+ tools (also a Maven project:
   AngbandEnv               reset()/step() wrapper around `angband -mheadless`
   RandomAgent              smoke test + throughput benchmark for AngbandEnv
 data/                      collection output (created by collect.sh)
+docs/examples/             sample Borg decisions: screen as captured vs. tensors fed to training
 ```
 
 ## Building the Java tools

@@ -180,7 +180,16 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         l.startOfFile = false;
         l.lastLife = r.life();
         records++;
+        if (encodeStep(r, reset, b, i) < 0) tooLong++;
+    }
 
+    /**
+     * Encodes one trace record into step i of the batch: observation, reset flag, sequence
+     * number and the action (decoder input and target, mask).
+     *
+     * @return the action length from {@link ActionCodec#encode}, or -1 if it was rejected
+     */
+    static int encodeStep(Record r, boolean reset, Batch b, int i) {
         ObservationEncoder.encode(r.snapshot(), b, i);
         b.reset[i] = reset ? 1 : 0;
         b.seq[i] = r.seq();
@@ -189,13 +198,13 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         int n = ActionCodec.encode(r.keys(), r.queuedDirection(), b.actionOut, off);
         b.actionIn[off] = ActionCodec.BOS;
         System.arraycopy(b.actionOut, off, b.actionIn, off + 1, ActionCodec.MAX_LEN - 1);
-        if (n < 0) tooLong++;
         boolean train = n > 0 && !r.snapshot().isDead();
         b.actionMask[i] = train ? 1 : 0;
         if (!train) {
             java.util.Arrays.fill(b.actionIn, off, off + ActionCodec.MAX_LEN, ActionCodec.PAD);
             java.util.Arrays.fill(b.actionOut, off, off + ActionCodec.MAX_LEN, ActionCodec.PAD);
         }
+        return n;
     }
 
     private Path nextFile() {
