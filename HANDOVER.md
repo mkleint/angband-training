@@ -1,0 +1,315 @@
+# Handover: training an AI to play Angband
+
+Last updated: 2026-11-16
+
+## Goal
+
+Train a model to play Angband on a single Mac mini (M4 Pro, 12 cores,
+64 GB). The plan is to first copy the Borg (Angband's built-in hand-coded
+bot) using behavior cloning, then improve on it with reinforcement learning.
+
+Origin: a Claude chat (https://claude.ai/share/a0aa1f81-7124-460e-8ea4-1b35ae013343)
+proposed the plan along with Python sketches (`angband_env.py`,
+`borg_trace.c`, `borg_demo_loader.py`). Those sketches were reviewed and
+replaced by the code described below.
+
+## Repository layout
+
+```
+/Users/mkleint/NetBeansProjects/angband/
+  angband/           git clone of Angband 4.2.6-267 (base commit 42cd156ac); game-side changes, uncommitted
+  angband-traning/   training tools (folder name has a typo); git repo, Maven project
+    HANDOVER.md      this file
+```
+
+## Working conventions
+
+- **Experiments and tests go in `angband-traning/scratch/`**, not in
+  `/private/var/folders/...` or other system temp directories, so the user
+  can review them. `scratch/` is git-ignored. Use one subfolder per
+  experiment (for example `scratch/djl-mps-test/`), and keep build output
+  and bulky data out of it where possible.
+- Collected traces still go in `angband-traning/data/` (also git-ignored).
+
+## 1. Review of the original chat (summary)
+
+The overall plan was sound. These parts were wrong or wouldn't have worked:
+
+- **Borg availability:** the chat said "APWBorg lags behind releases". In
+  fact the Borg is part of this tree (`src/borg/`) and is built by default.
+  It already supports endless play (`borg_cheat_death` or respawn,
+  `cheat_live`).
+- **Speed of the pty + pyte wrapper:** `step_timeout = 0.05` capped each
+  game at about 20 steps/s, not the "thousands" the chat claimed.
+- **Wrapper start-up:** `chdir` followed by `execve("./angband")` would fail.
+  `HOME` isolation also does nothing for `--with-no-install` builds, which
+  need `-duser= -dsave=` instead.
+- **Colours and XP:** `hash(c.fg)` gives different colour IDs in each
+  process. The XP regex reads `NXT` (XP still needed), which goes down as
+  you gain XP.
+- **Item choice:** quaff and read always picked item `a`, so the item the
+  Borg actually chose was lost.
+- **Trace hook:** the Borg often moves with a `+` or `;` prefix plus a
+  direction, and sends some directions only when asked. Keeping just the
+  first key per decision would have thrown away much of the movement.
+- **Wide characters:** `& 0xFF` truncation breaks Unicode map symbols.
+- **Hidden information:** the Borg reads game memory directly (inventory,
+  spells), so cloning it from the screen alone means learning from less
+  than it saw.
+
+**Language choice:**
+
+- Bash: running and supervising the games.
+- C: a headless frontend that talks over pipes, with no pty needed.
+- Java: environment client, trace reading and actor processes.
+- Training: Java with DJL (PyTorch engine) **can train on the Mac GPU
+  (MPS)**. Verified 2026-11-16 with DJL 0.40.0 / libtorch 2.7.1 (the stock
+  `osx-aarch64` "cpu" download already includes MPS). A 3.4M-parameter
+  CNN+LSTM (21×21×16 input, sequences of 32, 40 actions, Adam) trained at
+  28.7 ms per 1,024 decisions on MPS (~35.7k decisions/s), against 611 ms
+  on CPU (~21× slower). The loss curves matched on both devices.
+  Inference for 12 games: 0.61 ms per call on MPS, 1.15 ms on CPU.
+  - **Pitfall:** use `Device.of("mps", 0)`. `Device.fromName("mps")`
+    gives `mps(-1)`, while tensors report `mps(0)`, so the trainer's
+    `ParameterStore` lookup fails with an NPE.
+  - Test project: `angband-traning/scratch/djl-mps-test`
+    (`MpsTrainTest.java`, its own `pom.xml`).
+  - DJL (BOM 0.40.0: `api`, `pytorch-engine`, `slf4j-simple`) is a
+    dependency in `angband-traning/pom.xml`.
+  - Not yet tested: real data loading (zstd, copying to the GPU),
+    embedding layers, saving and loading models for actors.
+  - Python + PyTorch remains an option, mainly for ready-made RL libraries
+    (PPO) in phase 8.
+
+## 2. Measurements
+
+| Setup | Throughput |
+|---|---|
+| Borg via curses in tmux, 1 instance | ~1,280 decisions/s |
+| Borg via curses in tmux, 12 instances | ~6,600 decisions/s (CPU saturated, ~1/3 system time) |
+| **Headless Borg + tracing, 12 instances** | **~8,200–9,000 decisions/s** |
+| Agent interface (`AngbandEnv`), 12 random walkers | ~15,000 steps/s |
+
+- **Trace size:** about 5.8 KB raw per decision and about 53 bytes with
+  zstd (~110×). 100M decisions ≈ 5 GB; 1B ≈ 50 GB.
+- **Time to collect at ~8.5k/s:** 10M takes ~20 min, 100M ~3.3 h, 1B ~33 h.
+- **Variety:** a 3-minute run produced 48 characters (random respawn after
+  each death).
+- **Trace contents:** first keys are about 87% movement digits; 91% of
+  decisions are a single key.
+- **Game delay:** with curses, the default `delay_factor` of 40 makes the
+  Borg sleep 1.6 s per decision. The headless frontend skips all delays.
+- **Starting the Borg under curses:** Ctrl-Z can't be used because it
+  suspends the process. Use Enter → Hidden → "Borg commands" instead. The
+  headless frontend handles this itself.
+
+## 3. Changes in `angband/` (uncommitted)
+
+New files:
+
+- **`src/main-headless.c`:** the `-mheadless` frontend. It draws nothing,
+  and `TERM_XTRA_DELAY` does nothing.
+  - **Character creation:** answers the birth screens by reading the screen
+    text. The character is random by default (`@`); `-fixed` gives a Human
+    Warrior.
+  - **`-- -borg`:** opens the Borg prompt via Ctrl-Z → `y` → `z` and sets
+    `screensaver = true` so the Borg uses `cheat_live` and respawns. If the
+    Borg stops, it is restarted (up to 1,000 times).
+  - **Watchdog:** in Borg mode, if game `turn` doesn't change for 20,000
+    polls, the process calls `quit()` so a supervisor can restart it.
+  - **Agent mode (default):** whenever the game blocks for input it writes
+    `"AFRM"`, u32 seq and a snapshot to stdout, then reads one line from
+    stdin: `key <codes...>`, `text <str>` or `quit`. End of input quits.
+- **`src/ui-snapshot.[ch]`:** the shared 5,828-byte snapshot: 16 × i32
+  stats, cursor, 24×80 u16 characters and 24×80 u8 attributes.
+- **`src/borg/borg-trace.[ch]`:** enabled by the `BORG_TRACE=<path>`
+  environment variable.
+  - A path ending in `.zst` is piped through `zstd -3`.
+  - The screen is captured before `borg_think()`; the queued keys are
+    collected after it.
+  - `life` increments whenever the game turn goes backwards (a new
+    character).
+  - The queued direction is recorded only if it was queued during that
+    decision, tracked with a serial counter.
+  - Every 2,000 decisions it writes `<path>.progress`.
+  - The file is closed with `atexit`, so SIGTERM and the watchdog leave
+    valid files.
+
+Modified files:
+
+- **`src/borg/borg-io.[ch]`:** `borg_peek_keys()`,
+  `borg_peek_queued_direction(uint32_t *serial)` and the serial counter.
+- **`src/borg/borg.c`:** trace begin/end calls around the
+  `while (!borg_think())` loop.
+- **`src/main.[ch]`:** registers the `headless` module.
+- **`src/Makefile.src`:** `ui-snapshot.o`, `borg/borg-trace.o`,
+  `HEADLESSMAINFILES`.
+- **`src/Makefile.std`:** `SYS_headless` and `SYS_headless_objs`.
+- **`configure.ac`:** `--enable-headless`.
+- **`CMakeLists.txt`:** `SUPPORT_HEADLESS_FRONTEND` and the new source
+  files.
+
+**Not yet verified:** the autotools and CMake builds (neither tool is
+installed on this Mac) and the Windows build. `borg-trace.c` maps
+`popen`/`pclose` to `_popen`/`_pclose` on Windows, but that is untested.
+`Makefile.inc` dependency entries for the new files weren't regenerated;
+the implicit build rules handle them.
+
+## 4. Files in `angband-traning/`
+
+```
+README.md                  usage, trace format, agent protocol, known issues
+.gitignore                 data/, java/out/
+scripts/build-angband.sh   builds ../angband via Makefile.std (clang, Borg + curses + headless)
+scripts/collect.sh         -n instances -t hours -o dir; one supervisor loop per instance; Ctrl-C/-t stops cleanly
+scripts/status.sh          per-instance progress, total rate, ETA to 10M/100M/1B, disk, deaths
+scripts/train-bc.sh        build + run BcTrain (default data/, output runs/bc-<timestamp>/, caffeinate)
+config/borg-overrides.txt  appended to stock borg.txt: random respawn, no map dumps, death log on
+java/build.sh, run.sh      javac --release 17 into java/out; run.sh <Class> args
+java/src/angband/training/
+  Snapshot.java            parse the shared snapshot
+  Keys.java                keycodes (ESC 0xE000, Enter 0x9C, arrows 0x80-0x83) + describe()
+  TraceReader.java         read .btr / .btr.zst (via `zstd -dc`)
+  TraceStats.java          dataset sanity check: counts, characters, depth histogram, key histograms, --show N
+  AngbandEnv.java          reset()/step(int...)/type(String); own temp dirs per instance; auto-dismiss -more-
+  RandomAgent.java         smoke test + benchmark (-p parallel -s steps)
+java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
+scratch/key-analysis/      KeySeqStats, ScreenStats: one-off data analysis behind the 4a design
+```
+
+Build with Maven (NetBeans' bundled `mvn` works). For a run classpath:
+`mvn package dependency:build-classpath -Dmdep.outputFile=target/cp.txt`,
+then `java -cp "target/classes:$(cat target/cp.txt)" <class> ...`.
+
+## 4a. Behavior-cloning input pipeline (`angband.training.bc`)
+
+Data facts it is built on (`data/20261116-095644`: 4 instances, 56 trace
+files, ~3.9 GB):
+- **Map symbols:** screens are plain ASCII (rare accented letters in
+  names), with colours 1–28.
+- **Player position:** exactly one `@` in the map area on 98.2% of
+  screens; the other 1.8% are menus or stores with no map.
+- **Keys:** the Borg sends only ASCII, Enter and Esc.
+- **Action variety:** ~19k distinct key sequences. 80% of decisions are a
+  single key; 99.93% fit in 31 keys.
+
+**Action representation:** decided with the user to use **key sequences**.
+The model generates the Borg's keys token by token (a small decoder), not
+from a hand-made command set. The queued direction is appended as the last
+key.
+
+| Class | Job |
+|---|---|
+| `ActionCodec` | Converts between keys and tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 4–98, then Enter/Esc/Tab/BS/arrows. VOCAB = 107, MAX_LEN = 32 including EOS. Longer actions or unknown keys are rejected (~0.15%). |
+| `ObservationEncoder` | Full screen as char IDs (ASCII → 0..94, other 95, pad 96) and colour IDs (pad 31). A 21×21 crop centred on `@`, limited to the map area (rows 1–22, cols ≥ 13). 15 normalised stats (depth/50, logs of exp/au/hp, hp and sp ratios, food, dead, has-`@`, caster). Race and class IDs. |
+| `FrozenTurnFilter` | Drops runs of more than 200 decisions with an unchanged `turn` (stuck-Borg junk). Legitimate runs seen are at most ~130 long. |
+| `Batch` | Plain arrays `[lanes, steps, ...]` with `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
+| `BatchLoader` | Background producer. Each lane streams one file in order; lane k of the next batch continues lane k (truncated BPTT, so the LSTM state can be carried over). `reset` = 1 at a new file or a new character. Files come from a shuffled queue that refills forever. Each lane's first file starts at a random offset (read from `.progress`), skipped in parallel. `split()` makes a deterministic train/validation split by file-name hash. |
+| `BatchTensors` | `Batch` → named DJL `NDList` on a device. IDs become INT64 on the device. |
+| `BcDataCheck` | Checks the pipeline: action round trip, tensor shapes and devices, value ranges, a decoded crop and action, throughput. |
+
+Measured: ~300k decisions/s into MPS, with 32×32 batches and the copy at
+~3.4 ms per batch. The first batch takes ~8 s because of the random-offset
+skipping. That's far more than training needs (~35k/s). With 56 files a 5%
+validation split is only 2 files; it gets better with more data.
+
+```sh
+java -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcDataCheck --batches 200 --show 3 data
+```
+
+### Model and training
+
+| Class | Job |
+|---|---|
+| `BcPolicy` | ~5.6M parameters. Char embedding (16 dims) + colour embedding (8 dims), shared by the screen and the crop. Two 3-layer CNNs (24×80 screen, 21×21 crop) → 256 each. Stats + race/class embeddings → 64. Fuse → 512. A hand-written LSTM step loop (512) that zeroes its state where `reset` = 1. GRU key decoder (256): token embedding + LSTM context, initial state from the context. Outputs logits `[B,T,L,107]` plus the new h, c. |
+| `IdEmbedding` | Minimal trainable lookup table (DJL's own embeddings are built for word or string keys). |
+| `BcTrain` | Masked token cross-entropy and Adam (lr 3e-4, element clip 1). The decoder is truncated to the longest action in each batch. LSTM state is carried between batches per lane, with no gradient across batches. Validation runs on separate lanes. Writes `metrics.csv`, `run.txt` and `bc-NNNN.params`. `--resume DIR` loads the latest checkpoint (weights only; Adam state and the batch counter restart). The checkpoint must be loaded before the trainer is created, because the trainer caches the parameter arrays. |
+
+Run: `scripts/train-bc.sh [options] [trace dirs]` (`--help` for options).
+Output goes to `runs/` (git-ignored). Accuracies are *teacher-forced*:
+each key is predicted given the Borg's previous keys. "action" means every
+key of a decision was right.
+
+Measured: ~4,900–5,000 decisions/s on MPS (10M ≈ 35 min). Per batch:
+forward + loss 60 ms, backward 136 ms, step 8 ms. A smoke run on 200k
+decisions reached validation loss 1.38, token accuracy 63% and exact
+actions 44%, still improving.
+
+**MPS pitfall:** feeding a transposed (channels-last-strided) tensor into
+`Conv2d` makes its backward pass ~6× slower (whole model: 2,000 → 4,900
+decisions/s). `BcPolicy.glyphs()` reshapes through 2-D to force a
+contiguous NCHW copy. Profiling code: `scratch/bc-profile/`.
+
+Possible speed-ups (untested): bigger batches (`--lanes 64`), a stride-2
+first convolution on the full screen (its CNN is the largest cost), and
+running the decoder only for the first few keys of long actions.
+
+Typical use:
+
+```sh
+cd angband-traning
+scripts/build-angband.sh
+scripts/collect.sh -n 12 -t 4
+scripts/status.sh data/<run>
+java/run.sh TraceStats --show 3 data/<run>
+java/run.sh RandomAgent -p 12 -s 3000
+```
+
+## 5. Known issues
+
+- **Borg stuck after respawn:** seen while in town, pressing `1` at
+  "Inscribe which item?" with game time frozen. The watchdog covers it, but
+  the real fix belongs in the Borg's prompt and message handling. Three
+  instances hit it in a 3-minute run.
+- **Junk records:** up to about 20,000 records per stuck episode get into
+  the trace. Filter out stretches where `turn` doesn't change before
+  training.
+- **Exit code:** `collect.sh` logged exit code 0 for watchdog exits. The
+  script now captures `rc` properly, but this hasn't been checked again;
+  `quit()`'s path may exit 0 anyway.
+- **Multi-key commands:** handled by modelling actions as key sequences
+  (section 4a). The queued direction is appended to the keys; when the
+  actor replays an action, the game reads it at the direction prompt. That
+  is untested against `AngbandEnv`.
+- **Screen symbols:** the headless and curses builds show different map
+  symbols (`.` and `·` for floor, because of the locale). Always use the
+  same frontend for collection and for the agent; currently both use
+  headless.
+- **Big-picture limit:** cloning from the screen alone can't fully match
+  the Borg, which reads game memory.
+- **Temp data:** older test data is in
+  `/private/var/folders/8g/psf4vnsd53b1rkhv7f6g7c7r0000gn/T/opencode/`
+  (`angbench`, `hl`, `collect-test*`) and can be deleted. New experiments
+  go in `scratch/` (see "Working conventions").
+
+## 6. Plan / next steps
+
+1. **Commit** the Angband changes on a branch. Optionally split them into:
+   the headless frontend + snapshot, the Borg trace, and the build wiring.
+2. **Full collection:** run `scripts/collect.sh -n 12 -t 4` for about 100M
+   decisions (~5 GB). Check `TraceStats` and the death log.
+3. **Fix the Borg stuck-prompt bug** in `src/borg/`. That's where the
+   current commit work is anyway.
+4. ~~**Choose the action space**~~ **Done:** key sequences (section 4a).
+5. ~~**Observation encoding**~~ **Done:** full screen, crop around `@`,
+   stats, race and class (section 4a).
+6. **Behavior-cloning training:** *implemented* (`BcPolicy`, `BcTrain`,
+   `scripts/train-bc.sh`); next, a full run on the existing data, then
+   more data. Original design notes: Java with DJL on MPS, fed by
+   `BatchLoader` / `BatchTensors`. Model: embeddings for chars and colours,
+   a CNN over the crop, a CNN or pooling over the full screen (message line,
+   menus), an MLP over the stats, an LSTM across steps (zeroed where
+   `reset` = 1, carried between batches), and a small key decoder (a GRU or
+   a transformer with a few layers) over `actionIn` → `actionOut`. Loss:
+   cross-entropy over tokens, masked by PAD and `actionMask`. Total size: a
+   few million parameters. Start with 10M decisions and grow while results
+   keep improving.
+7. **Evaluation loop:** run the cloned policy through `AngbandEnv`
+   (ONNX Runtime in Java actors, or a Python client of the same protocol).
+   Track mean maximum depth, character level and death causes, compared
+   with the Borg's own `borg-log.txt`.
+8. **RL fine-tuning (PPO/APPO):** about 12 actor processes plus 1 learner
+   on MPS. Reward: depth, a little XP, and a death penalty. Expect 100M
+   steps to take hours and 1B to take days.
+9. **Later options:** a faster in-process environment (Java Panama FFM, or
+   several games per process); renting a cloud GPU for the RL phase.

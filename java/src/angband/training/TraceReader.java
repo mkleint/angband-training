@@ -36,7 +36,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         this.path = path;
         InputStream raw;
         if (path.toString().endsWith(".zst")) {
-            zstd = new ProcessBuilder("zstd", "-dc", "-q", path.toString())
+            zstd = new ProcessBuilder("/opt/homebrew/bin/zstd", "-dc", "-q", path.toString())
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
             raw = zstd.getInputStream();
         } else {
@@ -121,7 +121,15 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
 
     @Override
     public void close() throws IOException {
+        // Stop zstd first; closing the pipe while it is still writing makes it report errors.
+        if (zstd != null) {
+            zstd.destroy();
+            try {
+                zstd.waitFor(2, java.util.concurrent.TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         in.close();
-        if (zstd != null) zstd.destroy();
     }
 }

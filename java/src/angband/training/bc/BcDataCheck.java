@@ -1,0 +1,189 @@
+package angband.training.bc;
+
+import angband.training.TraceReader;
+
+import ai.djl.Device;
+import ai.djl.ndarray.NDArray;
+import ai.djl.ndarray.NDList;
+import ai.djl.ndarray.NDManager;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Checks the behavior-cloning input pipeline: action round trip, batch contents, value ranges,
+ * a decoded sample, and throughput with and without the copy to the device.
+ *
+ * <p>Usage: BcDataCheck [--lanes 32] [--steps 32] [--batches 200] [--device mps|cpu]
+ * [--show 3] [--val] traces-or-dirs...
+ */
+public final class BcDataCheck {
+
+    public static void main(String[] args) throws Exception {
+        int lanes = 32, steps = 32, batches = 200, show = 3;
+        String device = "mps";
+        boolean val = false;
+        List<Path> roots = new ArrayList<>();
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--lanes" -> lanes = Integer.parseInt(args[++i]);
+                case "--steps" -> steps = Integer.parseInt(args[++i]);
+                case "--batches" -> batches = Integer.parseInt(args[++i]);
+                case "--device" -> device = args[++i];
+                case "--show" -> show = Integer.parseInt(args[++i]);
+                case "--val" -> val = true;
+                default -> roots.add(Path.of(args[i]));
+            }
+        }
+        List<Path> all = BatchLoader.findTraces(roots);
+        List<Path> train = BatchLoader.split(all, false, 5), valid = BatchLoader.split(all, true, 5);
+        System.out.printf("trace files: %d (train %d, validation %d)%n", all.size(), train.size(), valid.size());
+        if (all.isEmpty()) System.exit(2);
+
+        roundTrip(all.get(0), 200_000);
+
+        Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
+        long masked = 0, resets = 0, steps0 = 0;
+        long[] lengths = new long[ActionCodec.MAX_LEN + 1];
+        float[] min = new float[ObservationEncoder.STATS], max = new float[ObservationEncoder.STATS];
+        Arrays.fill(min, Float.MAX_VALUE);
+        Arrays.fill(max, -Float.MAX_VALUE);
+        long[] tokenCounts = new long[ActionCodec.VOCAB];
+
+        long t0 = System.nanoTime(), loaderNanos = 0, deviceNanos = 0;
+        try (BatchLoader loader = new BatchLoader(val ? valid : train, lanes, steps, 1);
+                NDManager manager = NDManager.newBaseManager(dev)) {
+            Batch first = loader.next();
+            System.out.printf("first batch after %.1f s (lanes start at random offsets)%n", (System.nanoTime() - t0) / 1e9);
+            show(first, show);
+
+            for (int k = 0; k < batches; k++) {
+                long a = System.nanoTime();
+                Batch b = k == 0 ? first : loader.next();
+                long c = System.nanoTime();
+                try (NDManager sub = manager.newSubManager()) {
+                    NDList nd = BatchTensors.toNDList(sub, b);
+                    NDArray out = nd.get(BatchTensors.ACTION_OUT);
+                    if (k == 0) {
+                        for (NDArray x : nd) {
+                            System.out.printf("  %-12s %-16s %-6s %s%n", x.getName(), x.getShape(), x.getDataType(), x.getDevice());
+                        }
+                    }
+                    out.sum().getLong(); // wait for the copy to finish
+                }
+                long d = System.nanoTime();
+                if (k > 0) {
+                    loaderNanos += c - a;
+                    deviceNanos += d - c;
+                }
+
+                for (int i = 0; i < b.size(); i++) {
+                    steps0++;
+                    if (b.actionMask[i] == 0) masked++;
+                    if (b.reset[i] != 0) resets++;
+                    int off = i * ActionCodec.MAX_LEN, n = 0;
+                    while (n < ActionCodec.MAX_LEN && b.actionOut[off + n] != ActionCodec.PAD) {
+                        tokenCounts[b.actionOut[off + n]]++;
+                        n++;
+                    }
+                    lengths[n]++;
+                    for (int s = 0; s < ObservationEncoder.STATS; s++) {
+                        float v = b.stats[i * ObservationEncoder.STATS + s];
+                        min[s] = Math.min(min[s], v);
+                        max[s] = Math.max(max[s], v);
+                    }
+                }
+            }
+            double secs = (System.nanoTime() - t0) / 1e9;
+            System.out.printf("%n%d batches of %dx%d = %,d decisions in %.1f s%n", batches, lanes, steps, steps0, secs);
+            System.out.printf("steady state: waiting for loader %.1f ms/batch, copy to %s %.1f ms/batch -> %,.0f decisions/s%n",
+                    loaderNanos / 1e6 / (batches - 1), dev, deviceNanos / 1e6 / (batches - 1),
+                    (batches - 1) * (double) lanes * steps / ((loaderNanos + deviceNanos) / 1e9));
+            System.out.printf("masked (dead, too long or unknown key): %.2f%%, rejected actions: %,d, resets: %,d, epoch %d%n",
+                    100.0 * masked / steps0, loader.tooLongActions(), resets, loader.epoch());
+            System.out.println("filter: " + loader.filterReport());
+        }
+
+        System.out.println("tokens per action incl. EOS (0 = masked):");
+        for (int n = 0; n <= ActionCodec.MAX_LEN; n++) {
+            if (lengths[n] > 0) System.out.printf("  %2d: %.3f%%%n", n, 100.0 * lengths[n] / steps0);
+        }
+        System.out.println("stats ranges:");
+        String[] names = {"depth", "max_depth", "lev", "max_lev", "exp", "max_exp", "hp", "mhp", "sp", "msp",
+            "au", "food", "dead", "has_@", "caster"};
+        for (int s = 0; s < ObservationEncoder.STATS; s++) {
+            System.out.printf("  %-10s %7.3f .. %7.3f%n", names[s], min[s], max[s]);
+        }
+        System.out.print("never-seen key tokens:");
+        int unseen = 0;
+        for (int t = ActionCodec.UNK + 1; t < ActionCodec.VOCAB; t++) {
+            if (tokenCounts[t] == 0) unseen++;
+        }
+        System.out.println(" " + unseen + " of " + (ActionCodec.VOCAB - ActionCodec.UNK - 1));
+    }
+
+    /** Checks that encode/decode reproduces the Borg's keys exactly. */
+    private static void roundTrip(Path file, int limit) throws Exception {
+        int[] buf = new int[ActionCodec.MAX_LEN];
+        long ok = 0, rejected = 0, n = 0;
+        try (TraceReader r = new TraceReader(file)) {
+            for (TraceReader.Record rec : r) {
+                if (n++ >= limit) break;
+                int len = ActionCodec.encode(rec.keys(), rec.queuedDirection(), buf, 0);
+                if (len < 0) {
+                    rejected++;
+                    continue;
+                }
+                int[] expect = rec.queuedDirection() != 0
+                        ? appended(rec.keys(), rec.queuedDirection()) : rec.keys();
+                if (!Arrays.equals(expect, ActionCodec.decode(buf, 0))) {
+                    throw new AssertionError("round trip failed for " + ActionCodec.describe(expect));
+                }
+                ok++;
+            }
+        }
+        System.out.printf("action round trip: %,d ok, %,d rejected (too long or unknown key)%n", ok, rejected);
+    }
+
+    private static int[] appended(int[] keys, int k) {
+        int[] r = Arrays.copyOf(keys, keys.length + 1);
+        r[keys.length] = k;
+        return r;
+    }
+
+    /** Prints the first steps of lane 0: the crop, a few stats and the target keys. */
+    private static void show(Batch b, int count) {
+        int c = ObservationEncoder.CROP;
+        for (int t = 0; t < Math.min(count, b.steps); t++) {
+            int i = t; // lane 0
+            System.out.printf("%nlane 0 step %d  seq %d  reset %s  mask %s  file %s%n", t, b.seq[i],
+                    b.reset[i] != 0, b.actionMask[i] != 0, b.laneFile[0]);
+            System.out.println("message: " + screenRow(b, i, 0).strip());
+            for (int y = 0; y < c; y++) {
+                StringBuilder sb = new StringBuilder("  ");
+                for (int x = 0; x < c; x++) {
+                    int id = b.cropChars[i * c * c + y * c + x];
+                    sb.append(id == ObservationEncoder.CHAR_PAD ? '░' : id == ObservationEncoder.CHAR_OTHER ? '?' : (char) (id + 0x20));
+                }
+                System.out.println(sb);
+            }
+            int so = i * ObservationEncoder.STATS;
+            System.out.printf("depth %.0f  lev %.0f  hp %.2f  race %d  class %d%n",
+                    b.stats[so] * 50, b.stats[so + 2] * 50, b.stats[so + 6], b.race[i], b.cls[i]);
+            System.out.println("target: " + ActionCodec.describe(ActionCodec.decode(b.actionOut, i * ActionCodec.MAX_LEN))
+                    + "   decoder input starts with BOS: " + (b.actionIn[i * ActionCodec.MAX_LEN] == ActionCodec.BOS));
+        }
+    }
+
+    private static String screenRow(Batch b, int i, int y) {
+        StringBuilder sb = new StringBuilder();
+        int off = i * angband.training.Snapshot.CELLS + y * angband.training.Snapshot.COLS;
+        for (int x = 0; x < angband.training.Snapshot.COLS; x++) {
+            int id = b.screenChars[off + x];
+            sb.append(id == ObservationEncoder.CHAR_OTHER ? '?' : (char) (id + 0x20));
+        }
+        return sb.toString();
+    }
+}

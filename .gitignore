@@ -1,3 +1,6 @@
 data/
 java/out/
 target/
+scratch/
+runs/
+/nbactions.xml
