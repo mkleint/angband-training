@@ -25,7 +25,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         }
     }
 
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
 
     private final Path path;
     private final Process zstd;
@@ -48,7 +48,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
     }
 
     private void readHeader() throws IOException {
-        byte[] h = new byte[24];
+        byte[] h = new byte[28];
         in.readFully(h);
         ByteBuffer b = ByteBuffer.wrap(h).order(ByteOrder.LITTLE_ENDIAN);
         byte[] magic = new byte[4];
@@ -56,9 +56,14 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         if (!"BTRC".equals(new String(magic, java.nio.charset.StandardCharsets.US_ASCII))) {
             throw new IOException(path + ": not a Borg trace");
         }
-        int version = b.getInt(), snapBytes = b.getInt(), rows = b.getInt(), cols = b.getInt(), nstats = b.getInt();
-        if (version != VERSION || snapBytes != Snapshot.BYTES || rows != Snapshot.ROWS
-                || cols != Snapshot.COLS || nstats != Snapshot.NSTATS) {
+        int version = b.getInt();
+        if (version != VERSION) {
+            throw new IOException(path + ": trace format v" + version + ", expected v" + VERSION
+                    + " (v1 traces have no inventory/equipment/monster panels; collect them again)");
+        }
+        int snapBytes = b.getInt(), rows = b.getInt(), cols = b.getInt(), nstats = b.getInt(), npanels = b.getInt();
+        if (snapBytes != Snapshot.BYTES || rows != Snapshot.ROWS || cols != Snapshot.COLS
+                || nstats != Snapshot.NSTATS || npanels != Snapshot.PANELS) {
             throw new IOException(path + ": unsupported trace layout v" + version + " " + snapBytes + " bytes");
         }
     }

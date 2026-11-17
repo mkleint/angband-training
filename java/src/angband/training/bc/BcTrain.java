@@ -119,7 +119,10 @@ public final class BcTrain {
                     PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("metrics.csv")))) {
                 int L = ActionCodec.MAX_LEN, C = ObservationEncoder.CROP;
                 trainer.initialize(new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS),
-                        new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS), new Shape(lanes, steps, C, C),
+                        new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS),
+                        new Shape(lanes * steps * Snapshot.PANELS, Snapshot.ROWS, Snapshot.COLS),
+                        new Shape(lanes * steps * Snapshot.PANELS, Snapshot.ROWS, Snapshot.COLS),
+                        new Shape(lanes, steps, Snapshot.PANELS), new Shape(lanes, steps, C, C),
                         new Shape(lanes, steps, C, C), new Shape(lanes, steps, ObservationEncoder.STATS),
                         new Shape(lanes, steps), new Shape(lanes, steps), new Shape(lanes, steps, L),
                         new Shape(lanes, steps), new Shape(lanes, BcPolicy.HIDDEN), new Shape(lanes, BcPolicy.HIDDEN));

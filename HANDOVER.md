@@ -55,7 +55,8 @@ The overall plan was sound. These parts were wrong or wouldn't have worked:
 - **Wide characters:** `& 0xFF` truncation breaks Unicode map symbols.
 - **Hidden information:** the Borg reads game memory directly (inventory,
   spells), so cloning it from the screen alone means learning from less
-  than it saw.
+  than it saw. Partly fixed: the snapshot now includes the inventory,
+  equipment and monster list (section 3).
 
 **Language choice:**
 
@@ -90,8 +91,11 @@ The overall plan was sound. These parts were wrong or wouldn't have worked:
 | **Headless Borg + tracing, 12 instances** | **~8,200–9,000 decisions/s** |
 | Agent interface (`AngbandEnv`), 12 random walkers | ~15,000 steps/s |
 
-- **Trace size:** about 5.8 KB raw per decision and about 53 bytes with
-  zstd (~110×). 100M decisions ≈ 5 GB; 1B ≈ 50 GB.
+- **Trace size (v2, with panels):** about 23 KB raw per decision and about
+  76 bytes with zstd. 100M decisions ≈ 7.5 GB; 1B ≈ 75 GB. (v1, screen
+  only: 5.8 KB raw, 53 bytes compressed.)
+- **Collection with panels:** 10 instances gave ~10k decisions/s, the same
+  as without panels.
 - **Time to collect at ~8.5k/s:** 10M takes ~20 min, 100M ~3.3 h, 1B ~33 h.
 - **Variety:** a 3-minute run produced 48 characters (random respawn after
   each death).
@@ -120,10 +124,31 @@ New files:
   - **Agent mode (default):** whenever the game blocks for input it writes
     `"AFRM"`, u32 seq and a snapshot to stdout, then reads one line from
     stdin: `key <codes...>`, `text <str>` or `quit`. End of input quits.
-- **`src/ui-snapshot.[ch]`:** the shared 5,828-byte snapshot: 16 × i32
-  stats, cursor, 24×80 u16 characters and 24×80 u8 attributes.
+- **`src/ui-snapshot.[ch]`:** the shared 23,108-byte snapshot: 16 × i32
+  stats, cursor, 24×80 u16 characters and 24×80 u8 attributes, then three
+  **panels** (24×80 characters + attributes each): inventory, equipment
+  and monster list. A panel is copied from the first sub-window
+  (`angband_term[1..7]`) whose `window_flag` has `PW_INVEN`, `PW_EQUIP` or
+  `PW_MONLIST`, and is blank if there is none (for example under curses).
+  - **Headless sub-windows:** `main-headless.c` creates three off-screen
+    terms (`angband_term[1..3]`) and, when the game first waits for a key,
+    sets their flags with `subwindows_set_flags()`. It can't do this
+    earlier, because `textui_init()` resets the flags. The game redraws
+    them through its own events; nothing is drawn. Both an INVEN and an
+    EQUIP window must exist, or item prompts flip the window's contents
+    (`ui-object.c`).
+  - **No messages panel:** the Borg's `borg_note()` writes its reasoning
+    (`# Flowing toward ...`) into the message log, so a message window
+    would leak it.
+  - Item letters skip h, j, k and l (`all_letters_nohjkl`).
+  - Checked on 461k decisions (`scratch/panels-test/PanelCheck.java`): no
+    blank panels, and after a quaff/read the next record's inventory row
+    has changed in 487 of 490 cases, so the panels are current when the
+    trace snapshot is taken.
+  - Investigation notes: `scratch/subterm-test/README.md`.
 - **`src/borg/borg-trace.[ch]`:** enabled by the `BORG_TRACE=<path>`
-  environment variable.
+  environment variable. Format version 2 (header adds `npanels`); v1 files
+  are rejected by `TraceReader`.
   - A path ending in `.zst` is piped through `zstd -3`.
   - The screen is captured before `borg_think()`; the queued keys are
     collected after it.
@@ -145,6 +170,10 @@ Modified files:
 - **`src/Makefile.src`:** `ui-snapshot.o`, `borg/borg-trace.o`,
   `HEADLESSMAINFILES`.
 - **`src/Makefile.std`:** `SYS_headless` and `SYS_headless_objs`.
+- **`src/Makefile.inc`:** hand-written header dependencies for
+  `ui-snapshot.o`, `main-headless.o` and `borg/borg-trace.o` (appended at
+  the end), so a change to `ui-snapshot.h` rebuilds everything that uses
+  the struct.
 - **`configure.ac`:** `--enable-headless`.
 - **`CMakeLists.txt`:** `SUPPORT_HEADLESS_FRONTEND` and the new source
   files.
@@ -152,8 +181,8 @@ Modified files:
 **Not yet verified:** the autotools and CMake builds (neither tool is
 installed on this Mac) and the Windows build. `borg-trace.c` maps
 `popen`/`pclose` to `_popen`/`_pclose` on Windows, but that is untested.
-`Makefile.inc` dependency entries for the new files weren't regenerated;
-the implicit build rules handle them.
+`Makefile.inc` wasn't regenerated with `make depgen`; the new files have
+hand-written entries at its end.
 
 ## 4. Files in `angband-traning/`
 
@@ -174,7 +203,7 @@ java/src/angband/training/
   AngbandEnv.java          reset()/step(int...)/type(String); own temp dirs per instance; auto-dismiss -more-
   RandomAgent.java         smoke test + benchmark (-p parallel -s steps)
 java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
-docs/examples/             8 sample decisions, each as captured (screen, colours, stats, keys) and as
+docs/examples/             8 sample decisions, each as captured (screen, colours, panels, stats, keys) and as
                            encoded for training (Batch arrays); screens.html shows them in colour.
                            Regenerate with bc.BcExamples (see docs/examples/README.md)
 scratch/key-analysis/      KeySeqStats, ScreenStats: one-off data analysis behind the 4a design
@@ -204,16 +233,16 @@ key.
 | Class | Job |
 |---|---|
 | `ActionCodec` | Converts between keys and tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 4–98, then Enter/Esc/Tab/BS/arrows. VOCAB = 107, MAX_LEN = 32 including EOS. Longer actions or unknown keys are rejected (~0.15%). |
-| `ObservationEncoder` | Full screen as char IDs (ASCII → 0..94, other 95, pad 96) and colour IDs (pad 31). A 21×21 crop centred on `@`, limited to the map area (rows 1–22, cols ≥ 13). 15 normalised stats (depth/50, logs of exp/au/hp, hp and sp ratios, food, dead, has-`@`, caster). Race and class IDs. |
+| `ObservationEncoder` | Full screen and the three panels as char IDs (ASCII → 0..94, other 95, pad 96) and colour IDs (pad 31). A 21×21 crop centred on `@`, limited to the map area (rows 1–22, cols ≥ 13). 15 normalised stats (depth/50, logs of exp/au/hp, hp and sp ratios, food, dead, has-`@`, caster). Race and class IDs. |
 | `FrozenTurnFilter` | Drops runs of more than 200 decisions with an unchanged `turn` (stuck-Borg junk). Legitimate runs seen are at most ~130 long. |
-| `Batch` | Plain arrays `[lanes, steps, ...]` with `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
+| `Batch` | Plain arrays `[lanes, steps, ...]`. Panels are **deduplicated per batch**: `panelChars`/`panelAttrs` hold each distinct panel once, and `panelIndex [B,T,3]` points into them. Only ~10% of steps have a new inventory or equipment panel and ~13% a new monster list, so 32×32 batches have ~230 distinct panels instead of 3,072. Also `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
 | `BatchLoader` | Background producer. Each lane streams one file in order; lane k of the next batch continues lane k (truncated BPTT, so the LSTM state can be carried over). `reset` = 1 at a new file or a new character. Files come from a shuffled queue that refills forever. Each lane's first file starts at a random offset (read from `.progress`), skipped in parallel. `split()` makes a deterministic train/validation split by file-name hash. |
-| `BatchTensors` | `Batch` → named DJL `NDList` on a device. IDs become INT64 on the device. |
+| `BatchTensors` | `Batch` → named DJL `NDList` on a device. IDs become INT64 on the device. The distinct panels are padded to a multiple of 64 so MPS sees only a few shapes. |
 | `BcExamples` | Writes `docs/examples/`: sample decisions as captured and as encoded. Uses `BatchLoader.encodeStep`, the same per-step encoding the loader uses. |
 | `BcDataCheck` | Checks the pipeline: action round trip, tensor shapes and devices, value ranges, a decoded crop and action, throughput. |
 
-Measured: ~300k decisions/s into MPS, with 32×32 batches and the copy at
-~3.4 ms per batch. The first batch takes ~8 s because of the random-offset
+Measured: ~90k decisions/s into MPS with panels (~300k/s without), with
+32×32 batches and the copy at ~5 ms per batch. The first batch takes ~8 s because of the random-offset
 skipping. That's far more than training needs (~35k/s). With 56 files a 5%
 validation split is only 2 files; it gets better with more data.
 
@@ -225,7 +254,7 @@ java -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcDataCheck -
 
 | Class | Job |
 |---|---|
-| `BcPolicy` | ~5.6M parameters. Char embedding (16 dims) + colour embedding (8 dims), shared by the screen and the crop. Two 3-layer CNNs (24×80 screen, 21×21 crop) → 256 each. Stats + race/class embeddings → 64. Fuse → 512. A hand-written LSTM step loop (512) that zeroes its state where `reset` = 1. GRU key decoder (256): token embedding + LSTM context, initial state from the context. Outputs logits `[B,T,L,107]` plus the new h, c. |
+| `BcPolicy` | ~6.7M parameters. Char embedding (16 dims) + colour embedding (8 dims), shared by the screen, panels and crop. Two 3-layer CNNs (24×80 screen, 21×21 crop) → 256 each. Panels: a row encoder (three 1×3 convolutions along the line, then a full-width kernel → 48 per row), run once per distinct panel and looked up per step with `panelIndex`. The 3 × 24 row vectors are concatenated in order (row = item letter) → 256. Stats + race/class embeddings → 64. Fuse → 512. A hand-written LSTM step loop (512) that zeroes its state where `reset` = 1. GRU key decoder (256): token embedding + LSTM context, initial state from the context. Outputs logits `[B,T,L,107]` plus the new h, c. |
 | `IdEmbedding` | Minimal trainable lookup table (DJL's own embeddings are built for word or string keys). |
 | `BcTrain` | Masked token cross-entropy and Adam (lr 3e-4, element clip 1). The decoder is truncated to the longest action in each batch. LSTM state is carried between batches per lane, with no gradient across batches. Validation runs on separate lanes. Writes `metrics.csv`, `run.txt` and `bc-NNNN.params`. `--resume DIR` loads the latest checkpoint (weights only; Adam state and the batch counter restart). The checkpoint must be loaded before the trainer is created, because the trainer caches the parameter arrays. |
 
@@ -234,10 +263,13 @@ Output goes to `runs/` (git-ignored). Accuracies are *teacher-forced*:
 each key is predicted given the Borg's previous keys. "action" means every
 key of a decision was right.
 
-Measured: ~4,900–5,000 decisions/s on MPS (10M ≈ 35 min). Per batch:
+Measured: ~4,200 decisions/s on MPS with panels (10M ≈ 40 min); ~4,900–5,000
+without. Encoding all 3,072 panels per batch instead of only the distinct
+ones gave ~1,800 decisions/s; profiles are in `scratch/panels-test/`. Per batch:
 forward + loss 60 ms, backward 136 ms, step 8 ms. A smoke run on 200k
 decisions reached validation loss 1.38, token accuracy 63% and exact
-actions 44%, still improving.
+actions 44%, still improving (v1 data, before panels). Checkpoints from
+before the panels can't be resumed (the model has new parameters).
 
 **MPS pitfall:** feeding a transposed (channels-last-strided) tensor into
 `Conv2d` makes its backward pass ~6× slower (whole model: 2,000 → 4,900
@@ -280,7 +312,14 @@ java/run.sh RandomAgent -p 12 -s 3000
   same frontend for collection and for the agent; currently both use
   headless.
 - **Big-picture limit:** cloning from the screen alone can't fully match
-  the Borg, which reads game memory.
+  the Borg, which reads game memory. The inventory, equipment and monster
+  list panels close most of the item gap; spells and other internal state
+  are still hidden. The visible-item list (`PW_ITEMLIST`) was left out for
+  now; adding it is one more entry in `ui_snapshot_panel_flags`.
+- **Borg notes on screen:** Borg warnings use `msg()` and can appear on the
+  main screen's message line in the traces. This hasn't been measured.
+- **Ctrl-E** swaps the inventory and equipment windows. The Borg doesn't
+  use it; keep it out of the agent's actions.
 - **Temp data:** older test data is in
   `/private/var/folders/8g/psf4vnsd53b1rkhv7f6g7c7r0000gn/T/opencode/`
   (`angbench`, `hl`, `collect-test*`) and can be deleted. New experiments
@@ -291,7 +330,9 @@ java/run.sh RandomAgent -p 12 -s 3000
 1. **Commit** the Angband changes on a branch. Optionally split them into:
    the headless frontend + snapshot, the Borg trace, and the build wiring.
 2. **Full collection:** run `scripts/collect.sh -n 12 -t 4` for about 100M
-   decisions (~5 GB). Check `TraceStats` and the death log.
+   decisions (~7.5 GB). Check `TraceStats` and the death log. Data
+   collected before the panels (v1, e.g. `data/20261116-095644`) can't be
+   read any more and can be deleted.
 3. **Fix the Borg stuck-prompt bug** in `src/borg/`. That's where the
    current commit work is anyway.
 4. ~~**Choose the action space**~~ **Done:** key sequences (section 4a).

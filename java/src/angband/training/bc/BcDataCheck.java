@@ -1,5 +1,6 @@
 package angband.training.bc;
 
+import angband.training.Snapshot;
 import angband.training.TraceReader;
 
 import ai.djl.Device;
@@ -46,6 +47,7 @@ public final class BcDataCheck {
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         long masked = 0, resets = 0, steps0 = 0;
+        int lastPanels = 0;
         long[] lengths = new long[ActionCodec.MAX_LEN + 1];
         float[] min = new float[ObservationEncoder.STATS], max = new float[ObservationEncoder.STATS];
         Arrays.fill(min, Float.MAX_VALUE);
@@ -79,6 +81,7 @@ public final class BcDataCheck {
                     deviceNanos += d - c;
                 }
 
+                lastPanels = b.panelCount;
                 for (int i = 0; i < b.size(); i++) {
                     steps0++;
                     if (b.actionMask[i] == 0) masked++;
@@ -101,6 +104,7 @@ public final class BcDataCheck {
             System.out.printf("steady state: waiting for loader %.1f ms/batch, copy to %s %.1f ms/batch -> %,.0f decisions/s%n",
                     loaderNanos / 1e6 / (batches - 1), dev, deviceNanos / 1e6 / (batches - 1),
                     (batches - 1) * (double) lanes * steps / ((loaderNanos + deviceNanos) / 1e9));
+            System.out.printf("distinct panels per batch (last): %d of %d%n", lastPanels, lanes * steps * Snapshot.PANELS);
             System.out.printf("masked (dead, too long or unknown key): %.2f%%, rejected actions: %,d, resets: %,d, epoch %d%n",
                     100.0 * masked / steps0, loader.tooLongActions(), resets, loader.epoch());
             System.out.println("filter: " + loader.filterReport());
@@ -169,6 +173,13 @@ public final class BcDataCheck {
                 }
                 System.out.println(sb);
             }
+            for (int p = 0; p < Snapshot.PANELS; p++) {
+                System.out.println("[" + Snapshot.PANEL_NAMES[p] + "]");
+                for (int y = 0; y < Snapshot.ROWS; y++) {
+                    String row = idRow(b.panelChars, b.panelIndex[i * Snapshot.PANELS + p] * Snapshot.CELLS + y * Snapshot.COLS).stripTrailing();
+                    if (!row.isEmpty()) System.out.println("  " + row);
+                }
+            }
             int so = i * ObservationEncoder.STATS;
             System.out.printf("depth %.0f  lev %.0f  hp %.2f  race %d  class %d%n",
                     b.stats[so] * 50, b.stats[so + 2] * 50, b.stats[so + 6], b.race[i], b.cls[i]);
@@ -178,10 +189,14 @@ public final class BcDataCheck {
     }
 
     private static String screenRow(Batch b, int i, int y) {
+        return idRow(b.screenChars, i * Snapshot.CELLS + y * Snapshot.COLS);
+    }
+
+    /** Decodes one 80-column row of char ids starting at off. */
+    private static String idRow(byte[] ids, int off) {
         StringBuilder sb = new StringBuilder();
-        int off = i * angband.training.Snapshot.CELLS + y * angband.training.Snapshot.COLS;
-        for (int x = 0; x < angband.training.Snapshot.COLS; x++) {
-            int id = b.screenChars[off + x];
+        for (int x = 0; x < Snapshot.COLS; x++) {
+            int id = ids[off + x];
             sb.append(id == ObservationEncoder.CHAR_OTHER ? '?' : (char) (id + 0x20));
         }
         return sb.toString();

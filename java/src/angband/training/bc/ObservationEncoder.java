@@ -3,8 +3,9 @@ package angband.training.bc;
 import angband.training.Snapshot;
 
 /**
- * Turns a {@link Snapshot} into model inputs: the whole screen as char/colour ids, a crop of
- * the map centred on the player, normalised status values and race/class ids.
+ * Turns a {@link Snapshot} into model inputs: the whole screen and the panels (inventory,
+ * equipment, monster list) as char/colour ids, a crop of the map centred on the player,
+ * normalised status values and race/class ids.
  */
 public final class ObservationEncoder {
     /** Char ids: printable ASCII 0x20..0x7E map to 0..94. */
@@ -41,6 +42,17 @@ public final class ObservationEncoder {
                 b.screenChars[p] = (byte) charId(s.charAt(x, y));
                 b.screenAttrs[p] = (byte) attrId(s.attrAt(x, y));
             }
+        }
+
+        byte[] pc = new byte[Snapshot.CELLS], pa = new byte[Snapshot.CELLS];
+        for (int p = 0; p < Snapshot.PANELS; p++) {
+            for (int y = 0; y < Snapshot.ROWS; y++) {
+                for (int x = 0; x < Snapshot.COLS; x++) {
+                    pc[y * Snapshot.COLS + x] = (byte) charId(s.panelCharAt(p, x, y));
+                    pa[y * Snapshot.COLS + x] = (byte) attrId(s.panelAttrAt(p, x, y));
+                }
+            }
+            b.panelIndex[i * Snapshot.PANELS + p] = b.internPanel(pc, pa);
         }
 
         int[] at = findPlayer(s);

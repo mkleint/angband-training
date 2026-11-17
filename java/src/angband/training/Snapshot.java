@@ -4,14 +4,19 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
 /**
- * One screen + player status snapshot, matching angband/src/ui-snapshot.h.
+ * One screen + panels + player status snapshot, matching angband/src/ui-snapshot.h.
+ * Panels are off-screen sub-windows of the same size as the screen (inventory, equipment,
+ * monster list); a panel is blank if the game had no such window.
  */
 public final class Snapshot {
     public static final int ROWS = 24;
     public static final int COLS = 80;
     public static final int CELLS = ROWS * COLS;
     public static final int NSTATS = 16;
-    public static final int BYTES = NSTATS * 4 + 2 * 2 + CELLS * 3;
+    /** Panel indices, see ui-snapshot.h. */
+    public static final int INVEN = 0, EQUIP = 1, MONLIST = 2, PANELS = 3;
+    public static final String[] PANEL_NAMES = {"inventory", "equipment", "monster list"};
+    public static final int BYTES = NSTATS * 4 + 2 * 2 + (1 + PANELS) * CELLS * 3;
 
     // Indices into stats(), see ui-snapshot.h
     public static final int DEPTH = 0, MAX_DEPTH = 1, LEV = 2, MAX_LEV = 3,
@@ -22,13 +27,19 @@ public final class Snapshot {
     private final int cursorX, cursorY;
     private final char[] chars;
     private final byte[] attrs;
+    /** [PANELS * CELLS] */
+    private final char[] panelChars;
+    private final byte[] panelAttrs;
 
-    private Snapshot(int[] stats, int cursorX, int cursorY, char[] chars, byte[] attrs) {
+    private Snapshot(int[] stats, int cursorX, int cursorY, char[] chars, byte[] attrs,
+            char[] panelChars, byte[] panelAttrs) {
         this.stats = stats;
         this.cursorX = cursorX;
         this.cursorY = cursorY;
         this.chars = chars;
         this.attrs = attrs;
+        this.panelChars = panelChars;
+        this.panelAttrs = panelAttrs;
     }
 
     /** Reads BYTES bytes from the buffer's current position. */
@@ -42,7 +53,11 @@ public final class Snapshot {
         for (int i = 0; i < CELLS; i++) chars[i] = b.getChar();
         byte[] attrs = new byte[CELLS];
         b.get(attrs);
-        return new Snapshot(stats, cx, cy, chars, attrs);
+        char[] pchars = new char[PANELS * CELLS];
+        for (int i = 0; i < pchars.length; i++) pchars[i] = b.getChar();
+        byte[] pattrs = new byte[PANELS * CELLS];
+        b.get(pattrs);
+        return new Snapshot(stats, cx, cy, chars, attrs, pchars, pattrs);
     }
 
     public static Snapshot read(byte[] data) {
@@ -58,6 +73,19 @@ public final class Snapshot {
     public char[] chars() { return chars.clone(); }
     public byte[] attrs() { return attrs.clone(); }
     public boolean isDead() { return stats[IS_DEAD] != 0; }
+    public char panelCharAt(int panel, int x, int y) { return panelChars[panel * CELLS + y * COLS + x]; }
+    public int panelAttrAt(int panel, int x, int y) { return Byte.toUnsignedInt(panelAttrs[panel * CELLS + y * COLS + x]); }
+
+    public String panelRow(int panel, int y) {
+        return new String(panelChars, panel * CELLS + y * COLS, COLS);
+    }
+
+    /** The panel's text, trailing blank lines removed. */
+    public String panelText(int panel) {
+        StringBuilder sb = new StringBuilder(CELLS + ROWS);
+        for (int y = 0; y < ROWS; y++) sb.append(panelRow(panel, y).stripTrailing()).append('\n');
+        return sb.toString().stripTrailing() + "\n";
+    }
 
     public String row(int y) {
         return new String(chars, y * COLS, COLS);

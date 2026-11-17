@@ -2,6 +2,12 @@ package angband.training.bc;
 
 import angband.training.Snapshot;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
 /**
  * One training batch as plain arrays, laid out [lanes, steps, ...] row-major; step i of the
  * flattened batch is lane * steps + t.
@@ -16,6 +22,16 @@ public final class Batch {
 
     /** [B, T, 24, 80] char ids (see {@link ObservationEncoder}). */
     public final byte[] screenChars, screenAttrs;
+    /**
+     * [U, 24, 80] the distinct panels (inventory, equipment, monster list) of this batch; only
+     * the first {@link #panelCount} are used. Panels rarely change between decisions (~10% of
+     * steps), so storing each once makes encoding them ~10x cheaper.
+     */
+    public final byte[] panelChars, panelAttrs;
+    /** [B, T, PANELS] index of each step's panels into panelChars / panelAttrs. */
+    public final int[] panelIndex;
+    public int panelCount;
+    private final Map<Integer, List<Integer>> panelsByHash = new HashMap<>();
     /** [B, T, CROP, CROP] map crop centred on the player. */
     public final byte[] cropChars, cropAttrs;
     /** [B, T, STATS] normalised status values. */
@@ -41,6 +57,9 @@ public final class Batch {
         int n = lanes * steps;
         screenChars = new byte[n * Snapshot.CELLS];
         screenAttrs = new byte[n * Snapshot.CELLS];
+        panelChars = new byte[n * Snapshot.PANELS * Snapshot.CELLS];
+        panelAttrs = new byte[n * Snapshot.PANELS * Snapshot.CELLS];
+        panelIndex = new int[n * Snapshot.PANELS];
         cropChars = new byte[n * ObservationEncoder.CROP * ObservationEncoder.CROP];
         cropAttrs = new byte[n * ObservationEncoder.CROP * ObservationEncoder.CROP];
         stats = new float[n * ObservationEncoder.STATS];
@@ -56,5 +75,23 @@ public final class Batch {
 
     public int size() {
         return lanes * steps;
+    }
+
+    /** Returns the index of a panel equal to the given one, adding it if it is new. */
+    int internPanel(byte[] chars, byte[] attrs) {
+        int hash = 31 * Arrays.hashCode(chars) + Arrays.hashCode(attrs);
+        List<Integer> same = panelsByHash.computeIfAbsent(hash, h -> new ArrayList<>(1));
+        int cells = Snapshot.CELLS;
+        for (int u : same) {
+            if (Arrays.equals(panelChars, u * cells, (u + 1) * cells, chars, 0, cells)
+                    && Arrays.equals(panelAttrs, u * cells, (u + 1) * cells, attrs, 0, cells)) {
+                return u;
+            }
+        }
+        int u = panelCount++;
+        System.arraycopy(chars, 0, panelChars, u * cells, cells);
+        System.arraycopy(attrs, 0, panelAttrs, u * cells, cells);
+        same.add(u);
+        return u;
     }
 }

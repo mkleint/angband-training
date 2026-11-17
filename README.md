@@ -8,11 +8,11 @@ uses the built binary.
 
 | Change | Purpose |
 |---|---|
-| `src/main-headless.c` (`-mheadless`) | Front end that draws nothing and skips delays. `-- -borg`: create a character, start the Borg, respawn after death, exit if game time stops passing. Default mode: write a frame to stdout every time the game waits for input and read one command from stdin. |
-| `src/ui-snapshot.[ch]` | Shared 24x80 screen + 16 status values layout, used by both the trace and the agent frames, so demonstrations and live observations match. |
+| `src/main-headless.c` (`-mheadless`) | Front end that draws nothing and skips delays. `-- -borg`: create a character, start the Borg, respawn after death, exit if game time stops passing. Default mode: write a frame to stdout every time the game waits for input and read one command from stdin. Creates three off-screen sub-windows (inventory, equipment, monster list) that the game keeps up to date. |
+| `src/ui-snapshot.[ch]` | Shared layout: 24x80 screen, three 24x80 panels (the sub-windows above) and 16 status values. Used by both the trace and the agent frames, so demonstrations and live observations match. |
 | `src/borg/borg-trace.[ch]` | With `BORG_TRACE=<file>[.zst]`, records one record per Borg decision: the screen before the decision and every key the Borg queued. |
 | `src/borg/borg-io.[ch]`, `src/borg/borg.c` | Read-only access to the Borg's key queue; trace hooks around `borg_think()`. |
-| `src/main.[ch]`, `Makefile.src`, `Makefile.std`, `configure.ac`, `CMakeLists.txt` | Build wiring (`--enable-headless`, `SUPPORT_HEADLESS_FRONTEND`). |
+| `src/main.[ch]`, `Makefile.src`, `Makefile.std`, `Makefile.inc`, `configure.ac`, `CMakeLists.txt` | Build wiring (`--enable-headless`, `SUPPORT_HEADLESS_FRONTEND`; header dependencies of the new files). |
 
 ## Layout
 
@@ -52,29 +52,37 @@ cleanly (SIGTERM), so trace files are always complete zstd streams.
 
 - Headless Borg collection, 12 instances: ~8-9k decisions/s total
   (tmux + curses managed ~6.6k/s).
-- Trace size: ~5.8 KB raw per decision, ~53 bytes compressed, so 100M
-  decisions are ~5 GB on disk.
+- Trace size (v2, with panels): ~23 KB raw per decision, ~76 bytes
+  compressed (panels rarely change between decisions), so 100M decisions
+  are ~7.5 GB on disk. v1 (screen only) was ~53 bytes.
+- 10 instances with panels: ~10k decisions/s total; the panels cost no
+  measurable collection speed.
 - Agent interface, 12 random walkers: ~15k steps/s.
 - Characters die often; with random respawn a 3-minute run produced 48
   characters, which gives the dataset varied early-game coverage.
 
 ## Trace format (`.btr`, optionally zstd-compressed)
 
-Native little-endian. Header: `"BTRC"`, u32 version (1), u32 snapshot bytes
-(5828), u32 rows (24), u32 cols (80), u32 nstats (16). Then per decision:
+Native little-endian. Header: `"BTRC"`, u32 version (2), u32 snapshot bytes
+(23108), u32 rows (24), u32 cols (80), u32 nstats (16), u32 npanels (3).
+Then per decision:
 
 ```
 u32 seq, u32 life              life increments when a new character starts
-snapshot (5828 bytes):
+snapshot (23108 bytes):
   i32 stats[16]                depth, max_depth, lev, max_lev, exp, max_exp, chp, mhp,
                                csp, msp, au, turn, food, race, class, is_dead
   u16 cursor_x, cursor_y
   u16 chars[24*80]             row major
   u8  attrs[24*80]             Angband colour indices
+  u16 panel_chars[3][24*80]    inventory, equipment, monster list sub-windows
+  u8  panel_attrs[3][24*80]
 u16 nkeys, u16 reserved
 u32 queued_direction           direction queued this decision, sent only if asked (0 = none)
 u32 keys[nkeys]                keycodes, see Keys.java / src/ui-event.h
 ```
+
+Version 1 traces (no panels) are rejected by `TraceReader`.
 
 ## Agent protocol (`angband -mheadless -n -u<name> -d... -- [-fixed]`)
 
@@ -99,8 +107,15 @@ user/save directories and can dismiss `-more-` prompts automatically.
 - Multi-key Borg commands (e.g. `q` + item letter, `+` + direction) are
   stored as full key sequences. Mapping them to a discrete action set is
   up to the training code.
-- The Borg reads game memory as well as the screen, so a model copying it
-  from the screen alone sees less than the Borg did.
+- The Borg reads game memory as well as the screen. The inventory,
+  equipment and monster list panels close most of that gap (the item text
+  is what the Borg itself parses); spells and other internal state are
+  still unseen.
+- The Borg's own notes (`# ...`) go into the message log, and its warnings
+  can reach the main screen's message line. The message window is
+  deliberately not a panel for this reason.
+- Ctrl-E swaps the inventory and equipment windows' contents. The Borg
+  doesn't press it; an agent shouldn't either.
 
 ## Next steps
 

@@ -55,6 +55,10 @@ public final class TraceStats {
                     if (show > 0) {
                         show--;
                         System.out.println(rec.snapshot().text());
+                        for (int p = 0; p < Snapshot.PANELS; p++) {
+                            System.out.println("[" + Snapshot.PANEL_NAMES[p] + "]");
+                            System.out.print(rec.snapshot().panelText(p));
+                        }
                         System.out.println("keys: " + describe(rec.keys()) + "  queued dir: "
                                 + (rec.queuedDirection() == 0 ? "-" : Keys.describe(rec.queuedDirection())));
                         System.out.println("-".repeat(Snapshot.COLS));
