@@ -1,6 +1,6 @@
 # Handover: training an AI to play Angband
 
-Last updated: 2026-11-16
+Last updated: 2026-11-17
 
 ## Goal
 
@@ -124,6 +124,14 @@ New files:
   - **Agent mode (default):** whenever the game blocks for input it writes
     `"AFRM"`, u32 seq and a snapshot to stdout, then reads one line from
     stdin: `key <codes...>`, `text <str>` or `quit`. End of input quits.
+  - **`-- -borgopts`:** in agent mode, sets the options the Borg sets for
+    itself (`borg_reinit_options()`) once the character exists. The ones
+    this version has are `pickup_always` on (default off), `pickup_inven`
+    on, `use_old_target`, `show_flavors`, `auto_more` and
+    `rogue_like_commands` off, plus `hitpoint_warn = 0` (default 3, which
+    changes the HP colour and adds warning messages). Without it, a cloned
+    agent would have to press `g` to pick up items, which the Borg never
+    needs to.
 - **`src/ui-snapshot.[ch]`:** the shared 23,108-byte snapshot: 16 × i32
   stats, cursor, 24×80 u16 characters and 24×80 u8 attributes, then three
   **panels** (24×80 characters + attributes each): inventory, equipment
@@ -193,6 +201,7 @@ scripts/build-angband.sh   builds ../angband via Makefile.std (clang, Borg + cur
 scripts/collect.sh         -n instances -t hours -o dir; one supervisor loop per instance; Ctrl-C/-t stops cleanly
 scripts/status.sh          per-instance progress, total rate, ETA to 10M/100M/1B, disk, deaths
 scripts/train-bc.sh        build + run BcTrain (default data/, output runs/bc-<timestamp>/, caffeinate)
+scripts/play-bc.sh         build + run BcPlay (default: newest checkpoint, output runs/play-<timestamp>/)
 config/borg-overrides.txt  appended to stock borg.txt: random respawn, no map dumps, death log on
 java/build.sh, run.sh      javac --release 17 into java/out; run.sh <Class> args
 java/src/angband/training/
@@ -200,7 +209,8 @@ java/src/angband/training/
   Keys.java                keycodes (ESC 0xE000, Enter 0x9C, arrows 0x80-0x83) + describe()
   TraceReader.java         read .btr / .btr.zst (via `zstd -dc`)
   TraceStats.java          dataset sanity check: counts, characters, depth histogram, key histograms, --show N
-  AngbandEnv.java          reset()/step(int...)/type(String); own temp dirs per instance; auto-dismiss -more-
+  AngbandEnv.java          reset()/step(int...)/type(String); own temp dirs per instance; auto-dismiss -more-;
+                           optional -borgopts (5-argument constructor)
   RandomAgent.java         smoke test + benchmark (-p parallel -s steps)
 java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
 docs/examples/             8 sample decisions, each as captured (screen, colours, panels, stats, keys) and as
@@ -258,6 +268,10 @@ java -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcDataCheck -
 | `IdEmbedding` | Minimal trainable lookup table (DJL's own embeddings are built for word or string keys). |
 | `BcTrain` | Masked token cross-entropy and Adam (lr 3e-4, element clip 1). The decoder is truncated to the longest action in each batch. LSTM state is carried between batches per lane, with no gradient across batches. Validation runs on separate lanes. Writes `metrics.csv`, `run.txt` and `bc-NNNN.params`. `--resume DIR` loads the latest checkpoint (weights only; Adam state and the batch counter restart). The checkpoint must be loaded before the trainer is created, because the trainer caches the parameter arrays. |
 
+`BcPolicy.core()` (observation encoders + LSTM) and `BcPolicy.decode()`
+(key decoder) are also callable on their own; inference uses them to run
+the encoders once per decision and the decoder once per generated key.
+
 Run: `scripts/train-bc.sh [options] [trace dirs]` (`--help` for options).
 Output goes to `runs/` (git-ignored). Accuracies are *teacher-forced*:
 each key is predicted given the Borg's previous keys. "action" means every
@@ -279,6 +293,48 @@ contiguous NCHW copy. Profiling code: `scratch/bc-profile/`.
 Possible speed-ups (untested): bigger batches (`--lanes 64`), a stride-2
 first convolution on the full screen (its CNN is the largest cost), and
 running the decoder only for the first few keys of long actions.
+
+### Playing with the model (`BcPlay`)
+
+`scripts/play-bc.sh [options] [run dir | bc-NNNN.params]` (`--help` for
+options) plays `--games` games, `--parallel` at a time, through
+`AngbandEnv` with `-borgopts` and auto-dismissed `-more-`. Each step
+batches every game's screen through `core()`. The LSTM state is carried per
+game and zeroed when a new game starts. Keys are then decoded one at a time
+(sampled at `--temperature`, default 1; 0 = greedy). PAD/BOS/UNK are never
+picked, and EOS can't be the first key.
+
+- **Queued directions:** the Borg sends its queued direction (open, close,
+  disarm, aim, fire at target) only if the game asks, and the trace
+  appends it to the keys. So an action ending in a digit 1–9 is sent
+  without the digit first. The digit follows only if the message line then
+  contains "direction". In 4.2 opening or closing with a single door next
+  to the player picks the direction without asking, which is why this
+  matters. Dropped digits are counted and logged.
+- **Prompt escape:** a wrong item letter leaves the game at its prompt,
+  where move keys do nothing, and the traces hardly ever show that state.
+  After `--escape-after` (default 20) actions that changed neither the
+  screen nor the game time, the player presses Esc. These presses are
+  counted. A game ends on death, after `--stuck` (default 300) actions
+  without game time, or after `--max-actions`.
+- **Output:** `games.csv` (race, class, outcome, actions, game turns, max
+  depth and level, Esc presses, directions sent or dropped, cause of death
+  read from the tombstone) and `summary.txt` (outcomes, depth and level
+  stats, causes of death, most common actions). For the first `--record`
+  games it also writes `game-NNN-keys.txt` (one line per action, with
+  `#` notes for dropped directions) and `game-NNN-last-screens.txt` (the
+  last 300 screens).
+
+First results (`bc-9766` = 10M decisions, CPU inference while training ran
+on MPS, ~130 actions/s for 12 games). Scratch runs are in `scratch/bcplay-smoke*`.
+Without the prompt escape, games got stuck at item prompts within a few
+hundred actions. With it, 12 games of up to 5,000 actions gave 11 deaths and
+1 limit. Max depth averaged 2.3 (median 2, best 9) and character level 2.7
+(best 7). 18% of actions passed no game time. Deaths were mostly town and
+early-dungeon monsters. Common model errors: wrong item letters, and the
+Borg's targeting sequence (`*p<cursor moves>5f15`) with no target, which
+turns the cursor moves into walking. Scratch tools for these checks are in
+`scratch/bcplay-panels/`.
 
 Typical use:
 
@@ -349,10 +405,10 @@ java/run.sh RandomAgent -p 12 -s 3000
    cross-entropy over tokens, masked by PAD and `actionMask`. Total size: a
    few million parameters. Start with 10M decisions and grow while results
    keep improving.
-7. **Evaluation loop:** run the cloned policy through `AngbandEnv`
-   (ONNX Runtime in Java actors, or a Python client of the same protocol).
-   Track mean maximum depth, character level and death causes, compared
-   with the Borg's own `borg-log.txt`.
+7. **Evaluation loop:** *implemented* as `BcPlay` / `scripts/play-bc.sh`
+   (section 4a). Next: compare with the Borg's own per-character depth and
+   level (from the traces or `borg-log.txt`), and evaluate checkpoints
+   from longer training runs.
 8. **RL fine-tuning (PPO/APPO):** about 12 actor processes plus 1 learner
    on MPS. Reward: depth, a little XP, and a death penalty. Expect 100M
    steps to take hours and 1B to take days.

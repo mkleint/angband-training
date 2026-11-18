@@ -25,6 +25,7 @@ public final class AngbandEnv implements AutoCloseable {
     private final String name;
     private final boolean fixedCharacter;
     private final boolean autoMore;
+    private final boolean borgOptions;
 
     private Process process;
     private DataInputStream in;
@@ -39,10 +40,19 @@ public final class AngbandEnv implements AutoCloseable {
      * @param autoMore       dismiss "-more-" prompts automatically
      */
     public AngbandEnv(Path angbandDir, String name, boolean fixedCharacter, boolean autoMore) {
+        this(angbandDir, name, fixedCharacter, autoMore, false);
+    }
+
+    /**
+     * @param borgOptions set the game options the Borg uses (automatic pickup, no hitpoint
+     *                    warning, ...), so screens and commands behave as in Borg traces
+     */
+    public AngbandEnv(Path angbandDir, String name, boolean fixedCharacter, boolean autoMore, boolean borgOptions) {
         this.angbandDir = angbandDir.toAbsolutePath();
         this.name = name;
         this.fixedCharacter = fixedCharacter;
         this.autoMore = autoMore;
+        this.borgOptions = borgOptions;
     }
 
     /** Starts a new game with a new character and returns the first screen. */
@@ -58,6 +68,7 @@ public final class AngbandEnv implements AutoCloseable {
                 "-dpanic=" + workDir.resolve("panic"), "-dscores=" + workDir.resolve("scores"),
                 "-darchive=" + workDir.resolve("archive"), "--");
         if (fixedCharacter) pb.command().add("-fixed");
+        if (borgOptions) pb.command().add("-borgopts");
         pb.directory(angbandDir.toFile());
         pb.redirectError(workDir.resolve("stderr.log").toFile());
         process = pb.start();

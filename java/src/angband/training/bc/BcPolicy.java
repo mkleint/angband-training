@@ -113,12 +113,25 @@ public final class BcPolicy extends AbstractBlock {
 
     @Override
     protected NDList forwardInternal(ParameterStore ps, NDList in, boolean training, PairList<String, Object> params) {
+        NDList core = core(ps, in, training);
+        NDArray actionIn = in.get(10);
+        long B = actionIn.getShape().get(0), T = actionIn.getShape().get(1), L = actionIn.getShape().get(2);
+        NDArray logits = decode(ps, core.get(0), actionIn.reshape(B * T, L), training)
+                .reshape(B, T, L, ActionCodec.VOCAB);
+        return new NDList(logits, core.get(1), core.get(2));
+    }
+
+    /**
+     * Observation encoders and the LSTM: takes the same inputs as {@link #forwardInternal}
+     * (actionIn is ignored) and returns the per-decision context [B*T, HIDDEN] and the new h, c.
+     * Inference runs this once per decision and {@link #decode} once per generated key.
+     */
+    public NDList core(ParameterStore ps, NDList in, boolean training) {
         NDArray screenChars = in.get(0), screenAttrs = in.get(1), panelChars = in.get(2), panelAttrs = in.get(3);
         NDArray panelIndex = in.get(4), cropChars = in.get(5), cropAttrs = in.get(6);
-        NDArray stats = in.get(7), race = in.get(8), cls = in.get(9), actionIn = in.get(10), reset = in.get(11);
+        NDArray stats = in.get(7), race = in.get(8), cls = in.get(9), reset = in.get(11);
         NDArray h = in.get(12), c = in.get(13);
         long B = screenChars.getShape().get(0), T = screenChars.getShape().get(1), N = B * T;
-        long L = actionIn.getShape().get(2);
         int crop = ObservationEncoder.CROP;
 
         NDArray screen = glyphs(ps, screenChars.reshape(N, Snapshot.ROWS, Snapshot.COLS),
@@ -149,16 +162,21 @@ public final class BcPolicy extends AbstractBlock {
             h = Activation.sigmoid(g.get(3)).mul(c.tanh());
             hs.add(h);
         }
-        NDArray core = NDArrays.stack(hs, 1).reshape(N, HIDDEN);
+        return new NDList(NDArrays.stack(hs, 1).reshape(N, HIDDEN), h, c);
+    }
 
-        // Key decoder, teacher-forced on actionIn (BOS + previous keys).
-        NDArray tokens = fwd(tokenEmb, ps, actionIn.reshape(N, L), training);
+    /**
+     * Key decoder: logits [N, L, VOCAB] for the next key after each prefix of actionIn [N, L]
+     * (BOS + previous keys), given the context [N, HIDDEN] from {@link #core}.
+     */
+    public NDArray decode(ParameterStore ps, NDArray core, NDArray actionIn, boolean training) {
+        long N = actionIn.getShape().get(0), L = actionIn.getShape().get(1);
+        NDArray tokens = fwd(tokenEmb, ps, actionIn, training);
         NDArray ctx = fwd(ctxProj, ps, core, training).expandDims(1).repeat(1, L);
         NDArray h0 = fwd(initProj, ps, core, training).tanh().expandDims(0);
         NDArray y = decoder.forward(ps, new NDList(NDArrays.concat(new NDList(tokens, ctx), 2), h0), training)
                 .singletonOrThrow();
-        NDArray logits = fwd(out, ps, y.reshape(N * L, DECODER), training).reshape(B, T, L, ActionCodec.VOCAB);
-        return new NDList(logits, h, c);
+        return fwd(out, ps, y.reshape(N * L, DECODER), training).reshape(N, L, ActionCodec.VOCAB);
     }
 
     /** Char + colour embeddings of an [N,H,W] glyph grid as [N, CHAR_DIM+ATTR_DIM, H, W]. */

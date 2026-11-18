@@ -8,7 +8,7 @@ uses the built binary.
 
 | Change | Purpose |
 |---|---|
-| `src/main-headless.c` (`-mheadless`) | Front end that draws nothing and skips delays. `-- -borg`: create a character, start the Borg, respawn after death, exit if game time stops passing. Default mode: write a frame to stdout every time the game waits for input and read one command from stdin. Creates three off-screen sub-windows (inventory, equipment, monster list) that the game keeps up to date. |
+| `src/main-headless.c` (`-mheadless`) | Front end that draws nothing and skips delays. `-- -borg`: create a character, start the Borg, respawn after death, exit if game time stops passing. Default mode: write a frame to stdout every time the game waits for input and read one command from stdin; `-- -borgopts` sets the options the Borg uses (automatic pickup, no hitpoint warning, ...). Creates three off-screen sub-windows (inventory, equipment, monster list) that the game keeps up to date. |
 | `src/ui-snapshot.[ch]` | Shared layout: 24x80 screen, three 24x80 panels (the sub-windows above) and 16 status values. Used by both the trace and the agent frames, so demonstrations and live observations match. |
 | `src/borg/borg-trace.[ch]` | With `BORG_TRACE=<file>[.zst]`, records one record per Borg decision: the screen before the decision and every key the Borg queued. |
 | `src/borg/borg-io.[ch]`, `src/borg/borg.c` | Read-only access to the Borg's key queue; trace hooks around `borg_think()`. |
@@ -20,6 +20,8 @@ uses the built binary.
 scripts/build-angband.sh   build ../angband with Borg + curses + headless (Makefile.std, no autotools needed)
 scripts/collect.sh         run N headless Borgs that write traces, restarting them as needed
 scripts/status.sh          progress, rate, ETA and disk use of a collection run
+scripts/train-bc.sh        train the behavior-cloning model (see HANDOVER.md section 4a)
+scripts/play-bc.sh         play games with a trained model; reports depth, level, causes of death
 config/borg-overrides.txt  appended to the stock borg.txt (random respawn, no map dumps)
 java/                      dependency-free Java 17+ tools (also a Maven project: see pom.xml)
   Snapshot, Keys           the shared binary layout and keycodes
@@ -84,7 +86,7 @@ u32 keys[nkeys]                keycodes, see Keys.java / src/ui-event.h
 
 Version 1 traces (no panels) are rejected by `TraceReader`.
 
-## Agent protocol (`angband -mheadless -n -u<name> -d... -- [-fixed]`)
+## Agent protocol (`angband -mheadless -n -u<name> -d... -- [-fixed] [-borgopts]`)
 
 Whenever the game waits for a key it writes `"AFRM"`, u32 seq and one
 snapshot to stdout, then reads one line from stdin:
@@ -119,7 +121,8 @@ user/save directories and can dismiss `-more-` prompts automatically.
 
 ## Next steps
 
-1. Run a full collection (`collect.sh -t 4`).
-2. Decide on the action space from the `TraceStats` key histogram.
-3. Train a behavior-cloning model on the traces; run it through `AngbandEnv`
-   to measure depth reached and survival.
+1. ~~Run a full collection~~, ~~decide on the action space~~ (key sequences),
+   ~~train a behavior-cloning model~~ (`scripts/train-bc.sh`) and
+   ~~play with it~~ (`scripts/play-bc.sh`).
+2. Compare the model's depth and survival with the Borg's, and train longer.
+3. Reinforcement-learning fine-tuning (see HANDOVER.md section 6).

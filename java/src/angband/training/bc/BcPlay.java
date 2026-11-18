@@ -1,0 +1,575 @@
+package angband.training.bc;
+
+import angband.training.AngbandEnv;
+import angband.training.Keys;
+import angband.training.Snapshot;
+
+import ai.djl.Device;
+import ai.djl.Model;
+import ai.djl.ndarray.NDArray;
+import ai.djl.ndarray.NDList;
+import ai.djl.ndarray.NDManager;
+import ai.djl.ndarray.types.Shape;
+import ai.djl.training.ParameterStore;
+
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Plays Angband with a trained {@link BcPolicy} through {@link AngbandEnv} and reports how far
+ * each character got (depth, level, cause of death), for comparison with the Borg.
+ *
+ * <p>Games run in parallel; every step the current screens of all games go through the model as
+ * one batch, the LSTM state is carried per game, and each game's action is decoded key by key
+ * (sampled, or greedy with {@code --temperature 0}).
+ *
+ * <p>The Borg queues the direction of some commands (open, close, disarm, aim) and sends it
+ * only if the game asks; the trace appends it to the keys. So when an action ends in a
+ * direction digit, the keys before it are sent first and the digit only if the game then asks
+ * for a direction.
+ *
+ * <p>A wrong item letter leaves the game at its prompt, where move keys do nothing, and the
+ * traces hardly ever show the Borg in that state. With {@code --escape-after N} the player
+ * presses Esc after N actions that changed neither the screen nor the game time; these presses
+ * are counted per game.
+ *
+ * <p>Usage: BcPlay --model DIR|FILE [options] (see {@link #usage()}). Writes games.csv,
+ * summary.txt and, for the first --record games, a key log and the last screens of the game.
+ */
+public final class BcPlay {
+
+    private static void usage() {
+        System.err.println("""
+                usage: BcPlay --model <run dir | bc-NNNN.params> [options]
+                  --games N          games to play in total (default 24)
+                  --parallel P       games running at once (default 12)
+                  --max-actions N    end a game after N actions (default 50000)
+                  --stuck N          end a game after N actions without game time passing (default 300)
+                  --escape-after N   press Esc after N actions that changed neither the screen nor the
+                                     game time, e.g. at a prompt the model can't answer; 0 = never (default 20)
+                  --temperature T    sampling temperature; 0 = always the most likely key (default 1.0)
+                  --device mps|cpu   (default mps)
+                  --angband DIR      Angband checkout with the built binary (default ../angband)
+                  --out DIR          output directory (default runs/play-<timestamp>)
+                  --record N         write logs for the first N games (default 4)
+                  --record-screens N screens kept before the end of a recorded game (default 300)
+                  --fixed            play Human Warriors instead of random characters
+                  --seed S           (default 1)
+                """);
+        System.exit(2);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path modelPath = null, out = null, angband = Path.of("../angband");
+        int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
+        double temperature = 1.0;
+        String device = "mps";
+        boolean fixed = false;
+        long seed = 1;
+        for (int i = 0; i < args.length; i++) {
+            switch (args[i]) {
+                case "--model" -> modelPath = Path.of(args[++i]);
+                case "--games" -> games = Integer.parseInt(args[++i]);
+                case "--parallel" -> parallel = Integer.parseInt(args[++i]);
+                case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
+                case "--stuck" -> stuck = Integer.parseInt(args[++i]);
+                case "--escape-after" -> escapeAfter = Integer.parseInt(args[++i]);
+                case "--temperature" -> temperature = Double.parseDouble(args[++i]);
+                case "--device" -> device = args[++i];
+                case "--angband" -> angband = Path.of(args[++i]);
+                case "--out" -> out = Path.of(args[++i]);
+                case "--record" -> record = Integer.parseInt(args[++i]);
+                case "--record-screens" -> recordScreens = Integer.parseInt(args[++i]);
+                case "--fixed" -> fixed = true;
+                case "--seed" -> seed = Long.parseLong(args[++i]);
+                default -> usage();
+            }
+        }
+        if (modelPath == null) usage();
+        parallel = Math.max(1, Math.min(parallel, games));
+        if (out == null) {
+            out = Path.of("runs", "play-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
+        }
+        Files.createDirectories(out);
+        Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n");
+
+        Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
+        try (Model model = loadModel(modelPath, dev)) {
+            new BcPlay(model, angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
+                    recordScreens, fixed, seed).run();
+        }
+    }
+
+    /** Loads a run directory's latest checkpoint, or the given bc-NNNN.params file. */
+    static Model loadModel(Path path, Device dev) throws Exception {
+        Model model = Model.newInstance("bc", dev);
+        model.setBlock(new BcPolicy());
+        if (Files.isDirectory(path)) {
+            model.load(path, "bc");
+        } else {
+            Matcher m = Pattern.compile("(.+)-(\\d+)\\.params").matcher(path.getFileName().toString());
+            if (!m.matches()) throw new IllegalArgumentException("expected a run directory or <prefix>-NNNN.params: " + path);
+            model.load(path.toAbsolutePath().getParent(), m.group(1), Map.of("epoch", m.group(2)));
+        }
+        System.out.printf("model %s (batch %s) on %s%n", path, model.getProperty("Epoch"), dev);
+        return model;
+    }
+
+    private final Model model;
+    private final BcPolicy policy;
+    private final Path angband, out;
+    private final int games, parallel, maxActions, stuck, escapeAfter, record, recordScreens;
+    private final double temperature;
+    private final boolean fixed;
+    private final Random random;
+    private final Map<String, Integer> actionCounts = new HashMap<>();
+    private final List<Game> finished = new ArrayList<>();
+    private int started;
+
+    private BcPlay(Model model, Path angband, Path out, int games, int parallel, int maxActions, int stuck,
+            int escapeAfter, double temperature, int record, int recordScreens, boolean fixed, long seed) {
+        this.model = model;
+        this.policy = (BcPolicy) model.getBlock();
+        this.angband = angband;
+        this.out = out;
+        this.games = games;
+        this.parallel = parallel;
+        this.maxActions = maxActions;
+        this.stuck = stuck;
+        this.escapeAfter = escapeAfter;
+        this.temperature = temperature;
+        this.record = record;
+        this.recordScreens = recordScreens;
+        this.fixed = fixed;
+        this.random = new Random(seed);
+    }
+
+    /** One game slot: an Angband process and the game currently played in it. */
+    private final class Slot {
+        final AngbandEnv env;
+        Game game;
+        Snapshot screen;
+        boolean reset = true;
+
+        Slot(int i) {
+            env = new AngbandEnv(angband, "bc" + i, fixed, true, true);
+        }
+    }
+
+    private void run() throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(parallel);
+        Slot[] slots = new Slot[parallel];
+        long start = System.nanoTime(), lastReport = start;
+        try (PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("games.csv")))) {
+            csv.println(Game.CSV_HEADER);
+            for (int i = 0; i < parallel; i++) slots[i] = new Slot(i);
+            parallelFor(pool, slots, s -> startGame(s));
+
+            NDManager root = model.getNDManager();
+            ParameterStore ps = new ParameterStore(root, false);
+            NDManager stateManager = root.newSubManager();
+            NDArray h = stateManager.zeros(new Shape(parallel, BcPolicy.HIDDEN));
+            NDArray c = stateManager.zeros(new Shape(parallel, BcPolicy.HIDDEN));
+            while (Arrays.stream(slots).anyMatch(s -> s.game != null)) {
+                int[][] actions;
+                try (NDManager sub = root.newSubManager()) {
+                    Batch b = new Batch(parallel, 1);
+                    for (int i = 0; i < parallel; i++) {
+                        ObservationEncoder.encode(slots[i].screen, b, i);
+                        b.reset[i] = slots[i].reset || slots[i].game == null ? 1 : 0;
+                        slots[i].reset = false;
+                    }
+                    NDList nd = BatchTensors.toNDList(sub, b);
+                    NDList core = policy.core(ps, BcPolicy.inputs(nd, nd.get(BatchTensors.ACTION_IN), h, c), false);
+                    actions = decode(sub, ps, core.get(0), slots);
+                    NDArray nh = core.get(1), nc = core.get(2);
+                    nh.attach(stateManager);
+                    nc.attach(stateManager);
+                    h.close();
+                    c.close();
+                    h = nh;
+                    c = nc;
+                }
+                final int[][] acts = actions;
+                parallelFor(pool, slots, s -> act(s, acts[indexOf(slots, s)]));
+
+                for (Slot s : slots) {
+                    if (s.game != null && s.game.outcome != null) {
+                        s.game.finish();
+                        synchronized (finished) {
+                            finished.add(s.game);
+                        }
+                        csv.println(s.game.csv());
+                        csv.flush();
+                        System.out.println(s.game.summaryLine());
+                        s.game = null;
+                    }
+                }
+                List<Slot> idle = new ArrayList<>();
+                for (Slot s : slots) if (s.game == null && started < games) idle.add(s);
+                if (!idle.isEmpty()) parallelFor(pool, idle.toArray(new Slot[0]), s -> startGame(s));
+
+                long now = System.nanoTime();
+                if (now - lastReport > 30_000_000_000L) {
+                    long total = Arrays.stream(slots).filter(s -> s.game != null).mapToLong(s -> s.game.actions).sum()
+                            + finished.stream().mapToLong(g -> g.actions).sum();
+                    System.out.printf("  %s  %d/%d games done, %,d actions, %,.0f actions/s%n", elapsed(now - start),
+                            finished.size(), games, total, total * 1e9 / (now - start));
+                    lastReport = now;
+                }
+            }
+            h.close();
+            c.close();
+        } finally {
+            pool.shutdownNow();
+            for (Slot s : slots) if (s != null) s.env.close();
+        }
+        String summary = summary(System.nanoTime() - start);
+        System.out.print(summary);
+        Files.writeString(out.resolve("summary.txt"), summary);
+    }
+
+    private static int indexOf(Slot[] slots, Slot s) {
+        for (int i = 0; i < slots.length; i++) if (slots[i] == s) return i;
+        throw new IllegalStateException();
+    }
+
+    private void startGame(Slot s) {
+        int id;
+        synchronized (this) {
+            if (started >= games) return;
+            id = ++started;
+        }
+        try {
+            s.screen = s.env.reset();
+            s.game = new Game(id, s.screen, id <= record);
+            s.reset = true;
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Decodes one action per slot from the context [P, HIDDEN]: re-runs the decoder on the
+     * growing key prefix until every slot has produced EOS.
+     */
+    private int[][] decode(NDManager m, ParameterStore ps, NDArray core, Slot[] slots) {
+        int p = slots.length, maxLen = ActionCodec.MAX_LEN;
+        int[][] tokens = new int[p][maxLen];
+        int[] len = new int[p];
+        boolean[] done = new boolean[p];
+        for (int i = 0; i < p; i++) done[i] = slots[i].game == null;
+        for (int k = 0; k < maxLen; k++) {
+            if (allTrue(done)) break;
+            long[] in = new long[p * (k + 1)];
+            for (int i = 0; i < p; i++) {
+                in[i * (k + 1)] = ActionCodec.BOS;
+                for (int j = 0; j < k; j++) in[i * (k + 1) + j + 1] = tokens[i][j];
+            }
+            NDArray logits = policy.decode(ps, core, m.create(in, new Shape(p, k + 1)), false)
+                    .get(":, " + k + ", :");
+            float[] l = logits.toFloatArray();
+            for (int i = 0; i < p; i++) {
+                if (done[i]) continue;
+                int t = pick(l, i * ActionCodec.VOCAB, k == 0);
+                if (t == ActionCodec.EOS) {
+                    done[i] = true;
+                } else {
+                    tokens[i][len[i]++] = t;
+                    if (k == maxLen - 1) {
+                        done[i] = true;
+                        slots[i].game.truncated++;
+                    }
+                }
+            }
+        }
+        int[][] keys = new int[p][];
+        for (int i = 0; i < p; i++) {
+            keys[i] = new int[len[i]];
+            for (int j = 0; j < len[i]; j++) keys[i][j] = ActionCodec.keyOf(tokens[i][j]);
+        }
+        return keys;
+    }
+
+    /** Samples a token from logits[off..off+VOCAB), never PAD/BOS/UNK and no EOS as first key. */
+    private int pick(float[] logits, int off, boolean first) {
+        int best = -1;
+        double max = Double.NEGATIVE_INFINITY;
+        for (int t = 0; t < ActionCodec.VOCAB; t++) {
+            if (!allowed(t, first)) continue;
+            if (logits[off + t] > max) {
+                max = logits[off + t];
+                best = t;
+            }
+        }
+        if (temperature <= 0) return best;
+        double[] w = new double[ActionCodec.VOCAB];
+        double sum = 0;
+        for (int t = 0; t < ActionCodec.VOCAB; t++) {
+            if (!allowed(t, first)) continue;
+            w[t] = Math.exp((logits[off + t] - max) / temperature);
+            sum += w[t];
+        }
+        double r;
+        synchronized (random) {
+            r = random.nextDouble() * sum;
+        }
+        for (int t = 0; t < ActionCodec.VOCAB; t++) {
+            r -= w[t];
+            if (w[t] > 0 && r <= 0) return t;
+        }
+        return best;
+    }
+
+    private static boolean allowed(int token, boolean first) {
+        if (token == ActionCodec.PAD || token == ActionCodec.BOS || token == ActionCodec.UNK) return false;
+        return !(first && token == ActionCodec.EOS);
+    }
+
+    /** Sends one action to a slot's game and updates its record. Runs on a pool thread. */
+    private void act(Slot s, int[] keys) {
+        Game g = s.game;
+        if (g == null) return;
+        String described = ActionCodec.describe(keys);
+        synchronized (actionCounts) {
+            actionCounts.merge(described, 1, Integer::sum);
+        }
+        g.before(s.screen, described);
+        try {
+            int last = keys.length > 0 ? keys[keys.length - 1] : 0;
+            if (keys.length >= 2 && last >= '1' && last <= '9') {
+                s.screen = s.env.step(Arrays.copyOf(keys, keys.length - 1));
+                if (asksDirection(s.screen)) {
+                    s.screen = s.env.step(last);
+                    g.directionsSent++;
+                } else {
+                    g.directionsDropped++;
+                    g.note("direction " + (char) last + " not asked for; screen top: " + s.screen.row(0).strip());
+                }
+            } else {
+                s.screen = s.env.step(keys);
+            }
+            g.after(s.screen);
+            if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
+                s.screen = s.env.step(Keys.ESCAPE);
+                g.escapes++;
+                g.unchanged = 0;
+            }
+        } catch (IOException e) {
+            g.outcome = "crashed";
+            g.cause = e.getMessage();
+            return;
+        }
+        if (s.screen.isDead()) {
+            g.outcome = "died";
+            g.cause = deathCause(s);
+        } else if (g.frozen >= stuck) {
+            g.outcome = "stuck";
+            g.cause = "no game time for " + g.frozen + " actions";
+        } else if (g.actions >= maxActions) {
+            g.outcome = "limit";
+        }
+    }
+
+    private static boolean asksDirection(Snapshot s) {
+        return s.row(0).toLowerCase().contains("direction");
+    }
+
+    private static final Pattern KILLED_BY = Pattern.compile("\\|\\s*by (.+?)\\.\\s*\\|");
+
+    /** Steps through the death messages to the tombstone and reads "by <cause>." from it. */
+    private static String deathCause(Slot s) {
+        try {
+            for (int i = 0; i < 5; i++) {
+                Snapshot t = s.screen;
+                for (int y = 0; y + 1 < Snapshot.ROWS; y++) {
+                    if (t.row(y).contains("Killed on Level")) {
+                        Matcher m = KILLED_BY.matcher(t.row(y + 1));
+                        if (m.find()) return m.group(1).trim();
+                    }
+                }
+                s.screen = s.env.step(' ');
+            }
+        } catch (IOException e) {
+            // fall through
+        }
+        return s.game.lastMessage;
+    }
+
+    /** Statistics (and optional logs) of one played game. */
+    private final class Game {
+        static final String CSV_HEADER = "game,race,class,outcome,actions,game_turns,max_depth,max_clvl,max_exp,gold,"
+                + "frozen_actions,escapes,directions_sent,directions_dropped,truncated,seconds,cause";
+        final int id;
+        final String race, cls;
+        final long startNanos = System.nanoTime();
+        final int startTurn;
+        int actions, frozenTotal, frozen, unchanged, escapes, maxDepth, maxLevel, maxExp, gold, lastTurn;
+        char[] lastChars;
+        int directionsSent, directionsDropped, truncated;
+        String outcome, cause = "", lastMessage = "";
+        long seconds;
+        final PrintWriter keyLog;
+        final ArrayDeque<String> screens;
+
+        Game(int id, Snapshot first, boolean recorded) throws IOException {
+            this.id = id;
+            race = first.row(1).substring(0, 12).trim();
+            cls = first.row(3).substring(0, 12).trim();
+            startTurn = lastTurn = first.stat(Snapshot.TURN);
+            lastChars = first.chars();
+            if (recorded) {
+                keyLog = new PrintWriter(Files.newBufferedWriter(out.resolve(String.format("game-%03d-keys.txt", id))));
+                keyLog.println("action\tturn\tdepth\tclvl\thp\tkeys\tmessage");
+                screens = new ArrayDeque<>();
+            } else {
+                keyLog = null;
+                screens = null;
+            }
+        }
+
+        void before(Snapshot s, String keys) {
+            String msg = s.row(0).strip();
+            if (!msg.isEmpty()) lastMessage = msg;
+            if (keyLog != null) {
+                keyLog.printf("%d\t%d\t%d\t%d\t%d/%d\t%s\t%s%n", actions, s.stat(Snapshot.TURN), s.stat(Snapshot.DEPTH),
+                        s.stat(Snapshot.LEV), s.stat(Snapshot.CHP), s.stat(Snapshot.MHP), keys, msg);
+                screens.addLast(String.format("--- action %d  turn %d  keys %s%n%s", actions, s.stat(Snapshot.TURN), keys,
+                        s.text()));
+                if (screens.size() > recordScreens) screens.removeFirst();
+            }
+        }
+
+        void note(String text) {
+            if (keyLog != null) keyLog.println("#\t" + text);
+        }
+
+        void after(Snapshot s) {
+            actions++;
+            int turn = s.stat(Snapshot.TURN);
+            if (turn == lastTurn) {
+                frozen++;
+                frozenTotal++;
+            } else {
+                frozen = 0;
+            }
+            char[] chars = s.chars();
+            unchanged = turn == lastTurn && Arrays.equals(chars, lastChars) ? unchanged + 1 : 0;
+            lastChars = chars;
+            lastTurn = turn;
+            maxDepth = Math.max(maxDepth, s.stat(Snapshot.DEPTH));
+            maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
+            maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
+            gold = s.stat(Snapshot.AU);
+        }
+
+        void finish() throws IOException {
+            seconds = (System.nanoTime() - startNanos) / 1_000_000_000L;
+            if (keyLog != null) {
+                keyLog.close();
+                StringBuilder sb = new StringBuilder();
+                for (String scr : screens) sb.append(scr);
+                Files.writeString(out.resolve(String.format("game-%03d-last-screens.txt", id)), sb.toString());
+            }
+        }
+
+        String csv() {
+            return String.join(",", String.valueOf(id), quote(race), quote(cls), outcome, String.valueOf(actions),
+                    String.valueOf(lastTurn - startTurn), String.valueOf(maxDepth), String.valueOf(maxLevel),
+                    String.valueOf(maxExp), String.valueOf(gold), String.valueOf(frozenTotal), String.valueOf(escapes),
+                    String.valueOf(directionsSent), String.valueOf(directionsDropped), String.valueOf(truncated),
+                    String.valueOf(seconds), quote(cause));
+        }
+
+        String summaryLine() {
+            return String.format("game %d: %s %s %s after %,d actions (%,d game turns), depth %d, clvl %d%s", id, race, cls,
+                    outcome, actions, lastTurn - startTurn, maxDepth, maxLevel, cause.isEmpty() ? "" : ": " + cause);
+        }
+    }
+
+    private String summary(long nanos) {
+        StringBuilder sb = new StringBuilder();
+        List<Game> g = finished;
+        sb.append(String.format("%n%d games in %s, %,d actions%n", g.size(), elapsed(nanos),
+                g.stream().mapToLong(x -> x.actions).sum()));
+        Map<String, Integer> outcomes = new HashMap<>();
+        for (Game x : g) outcomes.merge(x.outcome, 1, Integer::sum);
+        sb.append("outcomes: ").append(outcomes).append('\n');
+        sb.append(String.format("max depth: mean %.1f, median %d, best %d%n", mean(g, x -> x.maxDepth),
+                median(g, x -> x.maxDepth), g.stream().mapToInt(x -> x.maxDepth).max().orElse(0)));
+        sb.append(String.format("char level: mean %.1f, median %d, best %d%n", mean(g, x -> x.maxLevel),
+                median(g, x -> x.maxLevel), g.stream().mapToInt(x -> x.maxLevel).max().orElse(0)));
+        sb.append(String.format("actions per game: mean %,.0f, median %,d; game turns: median %,d%n",
+                mean(g, x -> x.actions), median(g, x -> x.actions), median(g, x -> x.lastTurn - x.startTurn)));
+        long acts = g.stream().mapToLong(x -> x.actions).sum();
+        sb.append(String.format("actions without game time passing: %.1f%%; Esc presses by the player: %,d%n",
+                100.0 * g.stream().mapToLong(x -> x.frozenTotal).sum() / Math.max(acts, 1),
+                g.stream().mapToLong(x -> x.escapes).sum()));
+        sb.append(String.format("queued directions sent %,d, dropped %,d; actions cut at %d keys: %,d%n",
+                g.stream().mapToLong(x -> x.directionsSent).sum(), g.stream().mapToLong(x -> x.directionsDropped).sum(),
+                ActionCodec.MAX_LEN, g.stream().mapToLong(x -> x.truncated).sum()));
+        Map<String, Integer> causes = new HashMap<>();
+        for (Game x : g) if ("died".equals(x.outcome)) causes.merge(x.cause, 1, Integer::sum);
+        sb.append("causes of death:\n");
+        causes.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(15)
+                .forEach(e -> sb.append(String.format("  %4d  %s%n", e.getValue(), e.getKey())));
+        long total = actionCounts.values().stream().mapToLong(Integer::longValue).sum();
+        sb.append("most common actions:\n");
+        actionCounts.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(20)
+                .forEach(e -> sb.append(String.format("  %6.2f%%  %s%n", 100.0 * e.getValue() / Math.max(total, 1), e.getKey())));
+        return sb.toString();
+    }
+
+    private static double mean(List<Game> g, java.util.function.ToIntFunction<Game> f) {
+        return g.stream().mapToInt(f).average().orElse(0);
+    }
+
+    private static int median(List<Game> g, java.util.function.ToIntFunction<Game> f) {
+        int[] v = g.stream().mapToInt(f).sorted().toArray();
+        return v.length == 0 ? 0 : v[v.length / 2];
+    }
+
+    private static String quote(String s) {
+        return "\"" + (s == null ? "" : s.replace("\"", "\"\"")) + "\"";
+    }
+
+    private static boolean allTrue(boolean[] a) {
+        for (boolean b : a) if (!b) return false;
+        return true;
+    }
+
+    private interface SlotTask {
+        void run(Slot s) throws Exception;
+    }
+
+    private static void parallelFor(ExecutorService pool, Slot[] slots, SlotTask task) throws Exception {
+        List<Future<?>> fs = new ArrayList<>();
+        for (Slot s : slots) fs.add(pool.submit(() -> {
+            task.run(s);
+            return null;
+        }));
+        for (Future<?> f : fs) f.get();
+    }
+
+    private static String elapsed(long nanos) {
+        long s = nanos / 1_000_000_000L;
+        return String.format("%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60);
+    }
+}
