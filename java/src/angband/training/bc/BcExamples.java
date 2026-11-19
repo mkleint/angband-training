@@ -4,6 +4,7 @@ import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.TraceReader;
 import angband.training.TraceReader.Record;
+import angband.training.items.ItemActions;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -133,7 +134,7 @@ public final class BcExamples {
                     boolean reset = lastLife < 0 || newLife;
                     lastLife = rec.life();
                     Ctx ctx = new Ctx(rec, newLife, ObservationEncoder.findPlayer(rec.snapshot()),
-                            ActionCodec.encode(rec.keys(), rec.queuedDirection(), buf, 0));
+                            ActionCodec.encode(ItemActions.symbolize(rec.snapshot(), rec.keys()), rec.queuedDirection(), buf, 0));
                     for (Category c : cats) {
                         if (picked.containsKey(c.name) || !c.test.test(ctx)) continue;
                         int k = seen.merge(c.name, 1, Integer::sum);
@@ -222,7 +223,12 @@ public final class BcExamples {
         md.append("| keys[").append(r.keys().length).append("] | `").append(codes(r.keys())).append("` | ")
                 .append(code(ActionCodec.describe(r.keys()))).append(" |\n");
         md.append("| queued_direction | `").append(r.queuedDirection()).append("` | ")
-                .append(r.queuedDirection() == 0 ? "(none)" : code(Keys.describe(r.queuedDirection()))).append(" |\n\n");
+                .append(r.queuedDirection() == 0 ? "(none)" : code(Keys.describe(r.queuedDirection()))).append(" |\n");
+        int[] symbolic = ItemActions.symbolize(s, r.keys());
+        if (symbolic != r.keys()) {
+            md.append("| with item tokens | | ").append(code(ActionCodec.describe(symbolic))).append(" |\n");
+        }
+        md.append('\n');
 
         md.append("## 2. As fed into training (`Batch` / `BatchTensors`, one step)\n\n");
         md.append("Encoded with `BatchLoader.encodeStep` (the same code the trainer uses). In a batch every "
@@ -239,7 +245,9 @@ public final class BcExamples {
 
         md.append("### `actionIn` / `actionOut` (INT64 [32])\n\n");
         md.append("Action length incl. EOS: ").append(n < 0 ? "rejected (" + (r.keys().length + (r.queuedDirection() != 0 ? 1 : 0) + 1) + " > 32)" : String.valueOf(n))
-                .append(". Tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 0x20..0x7E → 4..98, Enter 99, Esc 100, Tab 101, BS 102, arrows 103..106.\n\n");
+                .append(". Tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 0x20..0x7E → 4..98, Enter 99, Esc 100, Tab 101, BS 102, arrows 103..106, "
+                + "item kinds " + ActionCodec.ITEM_TOKEN_BASE + ".." + (ActionCodec.VOCAB - 1)
+                + " (an inventory letter or quiver digit becomes the token of the item's kind).\n\n");
         md.append("| pos | actionIn | | actionOut | |\n|---:|---:|---|---:|---|\n");
         int shown = Math.max(1, Math.min(ActionCodec.MAX_LEN, (n < 0 ? 0 : n) + 1));
         for (int k = 0; k < shown; k++) {
@@ -462,7 +470,7 @@ public final class BcExamples {
             case ActionCodec.EOS -> "EOS";
             case ActionCodec.UNK -> "UNK";
             default -> {
-                yield code(Keys.describe(ActionCodec.keyOf(t)));
+                yield code(ItemActions.describe(ActionCodec.keyOf(t)));
             }
         };
     }

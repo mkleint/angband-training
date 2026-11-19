@@ -3,6 +3,7 @@ package angband.training.bc;
 import angband.training.AngbandEnv;
 import angband.training.Keys;
 import angband.training.Snapshot;
+import angband.training.items.ItemActions;
 
 import ai.djl.Device;
 import ai.djl.Model;
@@ -49,6 +50,12 @@ import java.util.regex.Pattern;
  * traces hardly ever show the Borg in that state. With {@code --escape-after N} the player
  * presses Esc after N actions that changed neither the screen nor the game time; these presses
  * are counted per game.
+ *
+ * <p>The model names items by kind (item tokens), not by letter. Before an action is sent its
+ * items are looked up in the current pack ({@link ItemActions#resolve}); a missing item is
+ * replaced by a substitute from the same group if there is one (e.g. a Staff of Teleportation
+ * for a Scroll of Teleportation, any arrow for another arrow). Item tokens the pack can't
+ * satisfy are never sampled.
  *
  * <p>Usage: BcPlay --model DIR|FILE [options] (see {@link #usage()}). Writes games.csv,
  * summary.txt and, for the first --record games, a key log and the last screens of the game.
@@ -275,7 +282,12 @@ public final class BcPlay {
         int[][] tokens = new int[p][maxLen];
         int[] len = new int[p];
         boolean[] done = new boolean[p];
-        for (int i = 0; i < p; i++) done[i] = slots[i].game == null;
+        ItemActions.Available[] avail = new ItemActions.Available[p];
+        int[][] prefix = new int[p][maxLen];
+        for (int i = 0; i < p; i++) {
+            done[i] = slots[i].game == null;
+            if (!done[i]) avail[i] = ItemActions.available(slots[i].screen);
+        }
         for (int k = 0; k < maxLen; k++) {
             if (allTrue(done)) break;
             long[] in = new long[p * (k + 1)];
@@ -288,10 +300,11 @@ public final class BcPlay {
             float[] l = logits.toFloatArray();
             for (int i = 0; i < p; i++) {
                 if (done[i]) continue;
-                int t = pick(l, i * ActionCodec.VOCAB, k == 0);
+                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]));
                 if (t == ActionCodec.EOS) {
                     done[i] = true;
                 } else {
+                    prefix[i][len[i]] = ActionCodec.keyOf(t);
                     tokens[i][len[i]++] = t;
                     if (k == maxLen - 1) {
                         done[i] = true;
@@ -308,12 +321,16 @@ public final class BcPlay {
         return keys;
     }
 
-    /** Samples a token from logits[off..off+VOCAB), never PAD/BOS/UNK and no EOS as first key. */
-    private int pick(float[] logits, int off, boolean first) {
+    /**
+     * Samples a token from logits[off..off+VOCAB): never PAD/BOS/UNK, no EOS as the first token,
+     * and item tokens only where an item prompt comes next and only those set in {@code items}
+     * (in the pack or with a substitute there; null = none).
+     */
+    private int pick(float[] logits, int off, boolean first, boolean[] items) {
         int best = -1;
         double max = Double.NEGATIVE_INFINITY;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
-            if (!allowed(t, first)) continue;
+            if (!allowed(t, first, items)) continue;
             if (logits[off + t] > max) {
                 max = logits[off + t];
                 best = t;
@@ -323,7 +340,7 @@ public final class BcPlay {
         double[] w = new double[ActionCodec.VOCAB];
         double sum = 0;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
-            if (!allowed(t, first)) continue;
+            if (!allowed(t, first, items)) continue;
             w[t] = Math.exp((logits[off + t] - max) / temperature);
             sum += w[t];
         }
@@ -338,20 +355,36 @@ public final class BcPlay {
         return best;
     }
 
-    private static boolean allowed(int token, boolean first) {
+    private static boolean allowed(int token, boolean first, boolean[] items) {
         if (token == ActionCodec.PAD || token == ActionCodec.BOS || token == ActionCodec.UNK) return false;
+        if (ActionCodec.isItemToken(token)) return items != null && items[token - ActionCodec.ITEM_TOKEN_BASE];
         return !(first && token == ActionCodec.EOS);
     }
 
-    /** Sends one action to a slot's game and updates its record. Runs on a pool thread. */
-    private void act(Slot s, int[] keys) {
+    /**
+     * Sends one action to a slot's game and updates its record. Runs on a pool thread. Item
+     * tokens are resolved to the current letters first; an action whose items can't be found is
+     * replaced by Esc.
+     */
+    private void act(Slot s, int[] action) {
         Game g = s.game;
         if (g == null) return;
-        String described = ActionCodec.describe(keys);
+        String described = ActionCodec.describe(action);
         synchronized (actionCounts) {
             actionCounts.merge(described, 1, Integer::sum);
         }
-        g.before(s.screen, described);
+        ItemActions.Resolved resolved = ItemActions.resolve(s.screen, action);
+        int[] keys = resolved.keys();
+        if (Arrays.stream(action).anyMatch(ItemActions::isItem)) g.itemActions++;
+        g.before(s.screen, keys == action ? described : described + " -> " + ActionCodec.describe(keys));
+        if (!resolved.ok()) {
+            g.unresolved++;
+            g.note("item not found (" + resolved.note() + "); sending Esc");
+            keys = new int[] {Keys.ESCAPE};
+        } else if (resolved.substitutions() > 0) {
+            g.substitutions += resolved.substitutions();
+            g.note("substitute: " + resolved.note());
+        }
         try {
             int last = keys.length > 0 ? keys[keys.length - 1] : 0;
             if (keys.length >= 2 && last >= '1' && last <= '9') {
@@ -416,14 +449,15 @@ public final class BcPlay {
     /** Statistics (and optional logs) of one played game. */
     private final class Game {
         static final String CSV_HEADER = "game,race,class,outcome,actions,game_turns,max_depth,max_clvl,max_exp,gold,"
-                + "frozen_actions,escapes,directions_sent,directions_dropped,truncated,seconds,cause";
+                + "frozen_actions,escapes,directions_sent,directions_dropped,truncated,item_actions,item_substitutions,"
+                + "items_not_found,seconds,cause";
         final int id;
         final String race, cls;
         final long startNanos = System.nanoTime();
         final int startTurn;
         int actions, frozenTotal, frozen, unchanged, escapes, maxDepth, maxLevel, maxExp, gold, lastTurn;
         char[] lastChars;
-        int directionsSent, directionsDropped, truncated;
+        int directionsSent, directionsDropped, truncated, itemActions, substitutions, unresolved;
         String outcome, cause = "", lastMessage = "";
         long seconds;
         final PrintWriter keyLog;
@@ -495,6 +529,7 @@ public final class BcPlay {
                     String.valueOf(lastTurn - startTurn), String.valueOf(maxDepth), String.valueOf(maxLevel),
                     String.valueOf(maxExp), String.valueOf(gold), String.valueOf(frozenTotal), String.valueOf(escapes),
                     String.valueOf(directionsSent), String.valueOf(directionsDropped), String.valueOf(truncated),
+                    String.valueOf(itemActions), String.valueOf(substitutions), String.valueOf(unresolved),
                     String.valueOf(seconds), quote(cause));
         }
 
@@ -525,6 +560,9 @@ public final class BcPlay {
         sb.append(String.format("queued directions sent %,d, dropped %,d; actions cut at %d keys: %,d%n",
                 g.stream().mapToLong(x -> x.directionsSent).sum(), g.stream().mapToLong(x -> x.directionsDropped).sum(),
                 ActionCodec.MAX_LEN, g.stream().mapToLong(x -> x.truncated).sum()));
+        sb.append(String.format("actions with items %,d: substitute items used %,d, items not found (sent Esc) %,d%n",
+                g.stream().mapToLong(x -> x.itemActions).sum(), g.stream().mapToLong(x -> x.substitutions).sum(),
+                g.stream().mapToLong(x -> x.unresolved).sum()));
         Map<String, Integer> causes = new HashMap<>();
         for (Game x : g) if ("died".equals(x.outcome)) causes.merge(x.cause, 1, Integer::sum);
         sb.append("causes of death:\n");

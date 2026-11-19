@@ -49,5 +49,10 @@
 
     <build>
         <sourceDirectory>java/src</sourceDirectory>
+        <resources>
+            <resource>
+                <directory>java/resources</directory>
+            </resource>
+        </resources>
     </build>
 </project>

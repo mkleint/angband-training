@@ -28,6 +28,8 @@ java/                      dependency-free Java 17+ tools (also a Maven project:
   TraceReader, TraceStats  read traces / sanity-check a dataset
   AngbandEnv               reset()/step() wrapper around `angband -mheadless`
   RandomAgent              smoke test + throughput benchmark for AngbandEnv
+  items/                   item letters <-> item kinds in actions, substitute items
+java/resources/            items.txt (generated item catalog), item-groups.txt (substitutes)
 data/                      collection output (created by collect.sh)
 docs/examples/             sample Borg decisions: screen as captured vs. tensors fed to training
 ```
@@ -107,8 +109,8 @@ user/save directories and can dismiss `-more-` prompts automatically.
   the instance, so at most a few seconds of junk end up in a trace. Filter
   out stretches where `turn` does not change before training.
 - Multi-key Borg commands (e.g. `q` + item letter, `+` + direction) are
-  stored as full key sequences. Mapping them to a discrete action set is
-  up to the training code.
+  stored as full key sequences. The training code turns item letters into
+  item kinds (`angband.training.items`, see HANDOVER.md section 4b).
 - The Borg reads game memory as well as the screen. The inventory,
   equipment and monster list panels close most of that gap (the item text
   is what the Borg itself parses); spells and other internal state are

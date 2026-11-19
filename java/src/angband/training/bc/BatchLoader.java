@@ -2,6 +2,7 @@ package angband.training.bc;
 
 import angband.training.TraceReader;
 import angband.training.TraceReader.Record;
+import angband.training.items.ItemActions;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -185,7 +186,8 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
 
     /**
      * Encodes one trace record into step i of the batch: observation, reset flag, sequence
-     * number and the action (decoder input and target, mask).
+     * number and the action (decoder input and target, mask). Item letters in the action become
+     * item tokens ({@link ItemActions#symbolize}).
      *
      * @return the action length from {@link ActionCodec#encode}, or -1 if it was rejected
      */
@@ -195,7 +197,8 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         b.seq[i] = r.seq();
 
         int off = i * ActionCodec.MAX_LEN;
-        int n = ActionCodec.encode(r.keys(), r.queuedDirection(), b.actionOut, off);
+        int[] keys = ItemActions.symbolize(r.snapshot(), r.keys());
+        int n = ActionCodec.encode(keys, r.queuedDirection(), b.actionOut, off);
         b.actionIn[off] = ActionCodec.BOS;
         System.arraycopy(b.actionOut, off, b.actionIn, off + 1, ActionCodec.MAX_LEN - 1);
         boolean train = n > 0 && !r.snapshot().isDead();

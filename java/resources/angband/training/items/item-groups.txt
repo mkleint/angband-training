@@ -1,0 +1,40 @@
+# Items that can stand in for each other when the item an action names is not in the pack.
+#
+# Format: <group>: <item key>, <item key>, ...   (keys as in items.txt)
+# List members from weakest to strongest. A missing item is replaced by the closest other
+# member that is in the pack, the stronger one first on a tie. Substitutes only apply to the
+# use commands (quaff, read, use, aim, zap, eat), which are changed to fit the substitute (a
+# Staff of Teleportation is used with 'u', not read), and to firing ammo.
+#
+# Keep a group either all aimed (wands, bolt rods) or all not aimed (potions, scrolls, staffs,
+# other rods): the keys after the item (a direction, a target) are kept as they are.
+
+# --- not aimed
+heal: potion:Cure Light Wounds, staff:Cure Light Wounds, potion:Cure Serious Wounds, potion:Cure Critical Wounds, rod:Healing, staff:Healing, potion:Healing, potion:*Healing*, potion:Life
+cure-poison: potion:Neutralize Poison, staff:Curing, rod:Curing
+escape: scroll:Phase Door, scroll:Teleportation, staff:Teleportation, scroll:Teleport Level
+recall: scroll:Word of Recall, rod:Recall
+mapping: staff:Mapping, scroll:Magic Mapping, rod:Magic Mapping, rod:Detection
+treasure: scroll:Treasure Detection, rod:Treasure Location
+light-room: scroll:Light, staff:Light, rod:Illumination, staff:Starlight
+see-invisible: scroll:Detect Invisible, staff:Detect Invisible, potion:True Seeing
+remove-curse: scroll:Remove Curse, staff:Remove Curse, scroll:*Remove Curse*
+speed: potion:Speed, staff:Speed, rod:Speed
+heroism: potion:Boldness, potion:Heroism, potion:Berserk Strength
+destruction: scroll:*Destruction*, staff:*Destruction*
+banishment: scroll:Banishment, staff:Banishment, scroll:Mass Banishment
+food: food:Apple, food:Handful of Dried Fruits, food:Hard Biscuit, food:Slime Mold, potion:Slime Mold Juice, food:Slice of Meat, food:Ration of Food, food:Honey-cake, scroll:Remove Hunger, food:Piece of Elvish Waybread
+
+# --- aimed
+attack: wand:Magic Missile, wand:Stinking Cloud, rod:Lightning Bolts, wand:Lightning Bolts, rod:Frost Bolts, wand:Frost Bolts, rod:Acid Bolts, wand:Acid Bolts, rod:Fire Bolts, wand:Fire Bolts, wand:Lightning Balls, rod:Lightning Balls, wand:Cold Balls, rod:Cold Balls, wand:Acid Balls, rod:Acid Balls, wand:Fire Balls, rod:Fire Balls, wand:Drain Life, rod:Drain Life, wand:Dragon's Frost, wand:Dragon's Flame, wand:Dragon's Breath, wand:Annihilation
+slow-monster: wand:Slow Monster, rod:Slow Monster
+hold-monster: wand:Hold Monster, rod:Hold Monster
+teleport-other: wand:Teleport Other, rod:Teleport Other
+disable-traps: wand:Disable Traps, rod:Disable Traps
+light-beam: wand:Light, rod:Light
+polymorph: wand:Polymorph, rod:Polymorph
+
+# --- ammo (fired from the quiver; only ammo the launcher can fire is useful anyway)
+arrows: arrow:Arrow, arrow:Seeker Arrow, arrow:Mithril Arrow
+bolts: bolt:Bolt, bolt:Seeker Bolt, bolt:Mithril Bolt
+shots: shot:Rounded Pebble, shot:Iron Shot, shot:Mithril Shot

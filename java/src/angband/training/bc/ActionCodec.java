@@ -1,10 +1,15 @@
 package angband.training.bc;
 
 import angband.training.Keys;
+import angband.training.items.ItemActions;
+import angband.training.items.ItemCatalog;
 
 /**
  * Maps the Borg's keycodes to model tokens and back. An action is the sequence of keys the
  * Borg queued for one decision, followed by its queued direction (if any) and EOS.
+ *
+ * <p>Item selections are item tokens rather than letters (see {@link ItemActions}): one token
+ * per item kind in {@link ItemCatalog}, after the key tokens.
  */
 public final class ActionCodec {
     public static final int PAD = 0, BOS = 1, EOS = 2, UNK = 3;
@@ -15,7 +20,10 @@ public final class ActionCodec {
         Keys.ENTER, Keys.ESCAPE, Keys.TAB, Keys.BACKSPACE,
         Keys.ARROW_DOWN, Keys.ARROW_LEFT, Keys.ARROW_RIGHT, Keys.ARROW_UP,
     };
-    public static final int VOCAB = ENTER_TOKEN + SPECIAL_KEYS.length; // 107
+    /** First item token; key tokens are below it. */
+    public static final int ITEM_TOKEN_BASE = ENTER_TOKEN + SPECIAL_KEYS.length; // 107
+    public static final int ITEMS = ItemCatalog.get().size();
+    public static final int VOCAB = ITEM_TOKEN_BASE + ITEMS;
 
     /** Maximum tokens per action including EOS; covers ~99.9% of Borg decisions. */
     public static final int MAX_LEN = 32;
@@ -23,7 +31,12 @@ public final class ActionCodec {
     private ActionCodec() {
     }
 
+    /** Token for a keycode or item symbol, UNK if there is none. */
     public static int tokenOf(int keycode) {
+        if (ItemActions.isItem(keycode)) {
+            int id = ItemActions.itemId(keycode);
+            return id < ITEMS ? ITEM_TOKEN_BASE + id : UNK;
+        }
         if (keycode >= ASCII_FIRST && keycode <= ASCII_LAST) return ASCII_BASE + keycode - ASCII_FIRST;
         for (int i = 0; i < SPECIAL_KEYS.length; i++) {
             if (SPECIAL_KEYS[i] == keycode) return ENTER_TOKEN + i;
@@ -31,15 +44,21 @@ public final class ActionCodec {
         return UNK;
     }
 
-    /** Keycode for a key token, or -1 for PAD/BOS/EOS/UNK. */
+    /** Keycode or item symbol for a token, or -1 for PAD/BOS/EOS/UNK. */
     public static int keyOf(int token) {
         if (token >= ASCII_BASE && token < ENTER_TOKEN) return ASCII_FIRST + token - ASCII_BASE;
-        if (token >= ENTER_TOKEN && token < VOCAB) return SPECIAL_KEYS[token - ENTER_TOKEN];
+        if (token >= ENTER_TOKEN && token < ITEM_TOKEN_BASE) return SPECIAL_KEYS[token - ENTER_TOKEN];
+        if (token >= ITEM_TOKEN_BASE && token < VOCAB) return ItemActions.symbol(token - ITEM_TOKEN_BASE);
         return -1;
+    }
+
+    public static boolean isItemToken(int token) {
+        return token >= ITEM_TOKEN_BASE && token < VOCAB;
     }
 
     /**
      * Writes the action's tokens followed by EOS into out[off..off+MAX_LEN), padding with PAD.
+     * Keys may contain item symbols.
      *
      * @return number of tokens including EOS, or -1 if the action is longer than MAX_LEN or
      *         contains an unknown key (out is then all PAD)
@@ -69,7 +88,7 @@ public final class ActionCodec {
         return n;
     }
 
-    /** Keycodes of the tokens in tokens[off..off+MAX_LEN) up to the first EOS or PAD. */
+    /** Keycodes / item symbols of the tokens in tokens[off..off+MAX_LEN) up to the first EOS or PAD. */
     public static int[] decode(int[] tokens, int off) {
         int n = 0;
         while (n < MAX_LEN && tokens[off + n] != EOS && tokens[off + n] != PAD) n++;
@@ -79,8 +98,6 @@ public final class ActionCodec {
     }
 
     public static String describe(int[] keys) {
-        StringBuilder sb = new StringBuilder();
-        for (int k : keys) sb.append(k < 0 ? "<?>" : Keys.describe(k));
-        return sb.toString();
+        return ItemActions.describe(keys);
     }
 }

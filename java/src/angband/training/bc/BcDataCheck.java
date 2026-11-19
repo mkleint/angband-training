@@ -2,6 +2,7 @@ package angband.training.bc;
 
 import angband.training.Snapshot;
 import angband.training.TraceReader;
+import angband.training.items.ItemActions;
 
 import ai.djl.Device;
 import ai.djl.ndarray.NDArray;
@@ -120,35 +121,54 @@ public final class BcDataCheck {
         for (int s = 0; s < ObservationEncoder.STATS; s++) {
             System.out.printf("  %-10s %7.3f .. %7.3f%n", names[s], min[s], max[s]);
         }
-        System.out.print("never-seen key tokens:");
-        int unseen = 0;
+        int unseen = 0, unseenItems = 0;
+        long itemTokens = 0;
         for (int t = ActionCodec.UNK + 1; t < ActionCodec.VOCAB; t++) {
-            if (tokenCounts[t] == 0) unseen++;
+            if (ActionCodec.isItemToken(t)) {
+                itemTokens += tokenCounts[t];
+                if (tokenCounts[t] == 0) unseenItems++;
+            } else if (tokenCounts[t] == 0) {
+                unseen++;
+            }
         }
-        System.out.println(" " + unseen + " of " + (ActionCodec.VOCAB - ActionCodec.UNK - 1));
+        System.out.println("never-seen key tokens: " + unseen + " of " + (ActionCodec.ITEM_TOKEN_BASE - ActionCodec.UNK - 1));
+        System.out.printf("item tokens: %,d; never-seen item kinds: %d of %d%n", itemTokens, unseenItems, ActionCodec.ITEMS);
     }
 
-    /** Checks that encode/decode reproduces the Borg's keys exactly. */
+    /**
+     * Checks that encode/decode reproduces the item-symbol actions exactly, and how often
+     * resolving the item symbols against the same screen gives back the Borg's keys (it can't
+     * when the pack holds two stacks of the same kind).
+     */
     private static void roundTrip(Path file, int limit) throws Exception {
         int[] buf = new int[ActionCodec.MAX_LEN];
-        long ok = 0, rejected = 0, n = 0;
+        long ok = 0, rejected = 0, n = 0, items = 0, sameKeys = 0, otherKeys = 0, unresolved = 0;
         try (TraceReader r = new TraceReader(file)) {
             for (TraceReader.Record rec : r) {
                 if (n++ >= limit) break;
-                int len = ActionCodec.encode(rec.keys(), rec.queuedDirection(), buf, 0);
+                int[] keys = ItemActions.symbolize(rec.snapshot(), rec.keys());
+                int len = ActionCodec.encode(keys, rec.queuedDirection(), buf, 0);
                 if (len < 0) {
                     rejected++;
                     continue;
                 }
-                int[] expect = rec.queuedDirection() != 0
-                        ? appended(rec.keys(), rec.queuedDirection()) : rec.keys();
+                int[] expect = rec.queuedDirection() != 0 ? appended(keys, rec.queuedDirection()) : keys;
                 if (!Arrays.equals(expect, ActionCodec.decode(buf, 0))) {
                     throw new AssertionError("round trip failed for " + ActionCodec.describe(expect));
                 }
                 ok++;
+                if (keys != rec.keys()) {
+                    items++;
+                    ItemActions.Resolved back = ItemActions.resolve(rec.snapshot(), keys);
+                    if (!back.ok()) unresolved++;
+                    else if (Arrays.equals(back.keys(), rec.keys())) sameKeys++;
+                    else otherKeys++;
+                }
             }
         }
         System.out.printf("action round trip: %,d ok, %,d rejected (too long or unknown key)%n", ok, rejected);
+        System.out.printf("actions with item tokens: %,d; resolved to the Borg's keys %,d, to other letters %,d, failed %,d%n",
+                items, sameKeys, otherKeys, unresolved);
     }
 
     private static int[] appended(int[] keys, int k) {

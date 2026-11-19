@@ -1,6 +1,6 @@
 # Handover: training an AI to play Angband
 
-Last updated: 2026-11-17
+Last updated: 2026-11-18
 
 ## Goal
 
@@ -213,6 +213,8 @@ java/src/angband/training/
                            optional -borgopts (5-argument constructor)
   RandomAgent.java         smoke test + benchmark (-p parallel -s steps)
 java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
+java/src/angband/training/items/  item letters <-> item kinds, substitutes (see section 4b)
+java/resources/angband/training/items/  items.txt (generated), item-groups.txt (hand-written)
 docs/examples/             8 sample decisions, each as captured (screen, colours, panels, stats, keys) and as
                            encoded for training (Batch arrays); screens.html shows them in colour.
                            Regenerate with bc.BcExamples (see docs/examples/README.md)
@@ -242,7 +244,7 @@ key.
 
 | Class | Job |
 |---|---|
-| `ActionCodec` | Converts between keys and tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 4–98, then Enter/Esc/Tab/BS/arrows. VOCAB = 107, MAX_LEN = 32 including EOS. Longer actions or unknown keys are rejected (~0.15%). |
+| `ActionCodec` | Converts between keys and tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 4–98, then Enter/Esc/Tab/BS/arrows, then one token per item kind from 107 (section 4b). VOCAB = 509, MAX_LEN = 32 including EOS. Longer actions or unknown keys are rejected (~0.15%). |
 | `ObservationEncoder` | Full screen and the three panels as char IDs (ASCII → 0..94, other 95, pad 96) and colour IDs (pad 31). A 21×21 crop centred on `@`, limited to the map area (rows 1–22, cols ≥ 13). 15 normalised stats (depth/50, logs of exp/au/hp, hp and sp ratios, food, dead, has-`@`, caster). Race and class IDs. |
 | `FrozenTurnFilter` | Drops runs of more than 200 decisions with an unchanged `turn` (stuck-Borg junk). Legitimate runs seen are at most ~130 long. |
 | `Batch` | Plain arrays `[lanes, steps, ...]`. Panels are **deduplicated per batch**: `panelChars`/`panelAttrs` hold each distinct panel once, and `panelIndex [B,T,3]` points into them. Only ~10% of steps have a new inventory or equipment panel and ~13% a new monster list, so 32×32 batches have ~230 distinct panels instead of 3,072. Also `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
@@ -335,6 +337,56 @@ early-dungeon monsters. Common model errors: wrong item letters, and the
 Borg's targeting sequence (`*p<cursor moves>5f15`) with no target, which
 turns the cursor moves into walking. Scratch tools for these checks are in
 `scratch/bcplay-panels/`.
+
+## 4b. Item tokens instead of item letters (`angband.training.items`)
+
+Item letters move as the pack changes, so "quaff `d`" copied from the Borg
+means nothing in another game. Actions now name the item's kind:
+`qd` → `q <Potion of Cure Light Wounds>`, `*p445f05` →
+`*p445f <Arrow> 5`. When playing, the kind is looked up in the current pack
+and the current letter goes back in. If the item is missing, a substitute
+from the same group can be used instead.
+
+| Class / file | Job |
+|---|---|
+| `ItemCatalogGen` → `java/resources/angband/training/items/items.txt` | 402 item kinds from `../angband/lib/gamedata` (object.txt, the books in class.txt, artifact base kinds such as Phial), each with the singular and plural name the game shows (a port of `obj_desc_name_format`). Plus 8 "unknown \<type\>" entries for unidentified flavours: flavours are shuffled per character, so "Azure Potion" only means "some untried potion". The line number is the item id and token, so **regenerating after an Angband update changes tokens; retrain afterwards**. |
+| `ItemCatalog` | Reads a panel row ("10 Potions of Cure Light Wounds  4.0 lb", "the Long Bow 'Belthronding' (x3) ...", "3 Azure Potions {??}") and returns its kind. It strips the count, article, weight, inscription and `(…)`/`[…]`/`<…>` parts (book titles are kept), and maps egos and artifacts to their base kind. It also knows each type's use command (q r u a z E). |
+| `ItemActions` | Parses the Borg's command grammar. It finds the item selections: the item after a command (q r E F u a z v w b I k d { } m), after any Esc/Enter and a `*p…` targeting prefix; the prompt switches `/`, `\|` and `-`; the command after an inscription (`{` item text Enter, as in `d` drop); and selling (`s` item) in a store. `symbolize()` turns those letters into item symbols (keycode `0x100000 + id`). `resolve()` turns symbols back into letters. `available()` gives the sampling masks. These stay letters: equipment slots (`t`, `A`; their letters are fixed per slot), floor items, store wares, spell letters, and any row that can't be recognised. |
+| `ItemGroups` ← `item-groups.txt` | Hand-written groups of interchangeable items, weakest to strongest, e.g. heal (CLW potion, CLW staff, CSW, CCW, …), escape (Phase Door, Teleportation scroll and staff, Teleport Level), recall, mapping, food, the attack wands and rods, and arrows/bolts/shots. A missing item is replaced by the closest member in the pack, preferring the stronger one on a tie. Only the use commands (the key is changed to fit: Scroll → Staff of Teleportation is `r` → `u`) and `f` (fire) take substitutes. Groups are all aimed or all non-aimed, because the keys after the item (direction, target) are kept. |
+| `ItemActionStats` | Coverage report on traces: selections per command, symbolized %, unrecognised rows, round trip. |
+
+**Model and pipeline changes:** `ActionCodec` adds one token per item
+(`ITEM_TOKEN_BASE` 107 + id, VOCAB 509). `BatchLoader.encodeStep`
+symbolizes before encoding. `BcPlay` lets the decoder pick an item token
+only where the key prefix ends at an item prompt. It only offers items that
+fit the command: usable items or their substitutes for use commands, books
+for `m`/`b`, quiver ammo or substitutes for `f`, and inventory items
+otherwise. Before sending an action it resolves the symbols. A failed
+lookup is replaced by Esc. Both cases are counted (`item_actions`,
+`item_substitutions`, `items_not_found` in `games.csv`), and substitutions
+are logged in the key logs. **Checkpoints from before this change can't be
+loaded** (the token embedding and output layer grew).
+
+Measured (`ItemActionStats`, 6M decisions from 4 files): 11.7% of decisions
+contain an item selection. All inventory and quiver selections except 5 were
+recognised. Resolving against the same screen gives back the Borg's exact
+keys in 99.8% of cases. The rest pick the other of two stacks of the same
+kind, e.g. two Phase Door stacks, one of them inscribed for dropping.
+Training speed is unchanged (~3,800 decisions/s). A 300k-decision smoke
+model played 12 games with no failed item lookups; its substitutes
+included CSW for CLW and Ration of Food for Apple.
+Checks: `scratch/item-actions/ResolveTest.java` (hand-made snapshots), and
+`BcDataCheck` now reports the item round trip.
+
+```sh
+java -cp target/classes angband.training.items.ItemActionStats --limit 1500000 data/<run>
+java -cp target/classes angband.training.items.ItemCatalogGen   # after an Angband update
+```
+
+Possible next steps: substitutes for spells (e.g. the Phase Door spell
+for the scroll); preferring the stack the Borg would choose when two
+stacks share a kind; putting floor items (`-`) and store wares into the
+same scheme.
 
 Typical use:
 
