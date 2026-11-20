@@ -20,4 +20,9 @@ make -f Makefile.std -j"$JOBS" CC="${CC:-clang}" CFLAGS="$CFLAGS" \
   SYS_gcu="-DUSE_GCU -DUSE_NCURSES -lncurses" \
   SYS_headless="-DUSE_HEADLESS" SYS_headless_objs='$(HEADLESSMAINFILES)'
 
+# The Makefile copies src/angband over ../angband in place; macOS then kills the
+# copy (stale code signature cache for that file). A fresh file avoids that.
+rm -f "$SRC/angband"
+cp "$SRC/src/angband" "$SRC/angband"
+
 echo "Built $SRC/angband"

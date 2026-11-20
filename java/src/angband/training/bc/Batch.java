@@ -23,7 +23,7 @@ public final class Batch {
     /** [B, T, 24, 80] char ids (see {@link ObservationEncoder}). */
     public final byte[] screenChars, screenAttrs;
     /**
-     * [U, 24, 80] the distinct panels (inventory, equipment, monster list) of this batch; only
+     * [U, 24, 80] the distinct panels (inventory, equipment, monster list, spells) of this batch; only
      * the first {@link #panelCount} are used. Panels rarely change between decisions (~10% of
      * steps), so storing each once makes encoding them ~10x cheaper.
      */

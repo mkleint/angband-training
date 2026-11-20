@@ -25,7 +25,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         }
     }
 
-    private static final int VERSION = 2;
+    private static final int VERSION = 3;
 
     private final Path path;
     private final Process zstd;
@@ -59,7 +59,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         int version = b.getInt();
         if (version != VERSION) {
             throw new IOException(path + ": trace format v" + version + ", expected v" + VERSION
-                    + " (v1 traces have no inventory/equipment/monster panels; collect them again)");
+                    + " (v1 traces have no panels, v2 no spells panel; collect them again)");
         }
         int snapBytes = b.getInt(), rows = b.getInt(), cols = b.getInt(), nstats = b.getInt(), npanels = b.getInt();
         if (snapBytes != Snapshot.BYTES || rows != Snapshot.ROWS || cols != Snapshot.COLS

@@ -4,7 +4,7 @@ import angband.training.Snapshot;
 
 /**
  * Turns a {@link Snapshot} into model inputs: the whole screen and the panels (inventory,
- * equipment, monster list) as char/colour ids, a crop of the map centred on the player,
+ * equipment, monster list, spells) as char/colour ids, a crop of the map centred on the player,
  * normalised status values and race/class ids.
  */
 public final class ObservationEncoder {

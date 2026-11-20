@@ -4,6 +4,7 @@ import angband.training.AngbandEnv;
 import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.items.ItemActions;
+import angband.training.items.ItemCatalog;
 
 import ai.djl.Device;
 import ai.djl.Model;
@@ -51,11 +52,20 @@ import java.util.regex.Pattern;
  * presses Esc after N actions that changed neither the screen nor the game time; these presses
  * are counted per game.
  *
+ * <p>Spells are learned automatically: when the status bar shows a white "Study" (a carried book
+ * has a spell the character can learn) and the game waits for a command, the player sends 'G',
+ * the first book the game offers and, for classes that choose, the first learnable spell. The
+ * Borg does this within a few decisions of it becoming possible, but it is far too rare in the
+ * traces (a few times per character) for the model to copy. Turn it off with
+ * {@code --no-auto-study}.
+ *
  * <p>The model names items by kind (item tokens), not by letter. Before an action is sent its
  * items are looked up in the current pack ({@link ItemActions#resolve}); a missing item is
  * replaced by a substitute from the same group if there is one (e.g. a Staff of Teleportation
- * for a Scroll of Teleportation, any arrow for another arrow). Item tokens the pack can't
- * satisfy are never sampled.
+ * for a Scroll of Teleportation, any arrow for another arrow, the Phase Door spell for the
+ * scroll), and a spell that can't be cast now by an item or spell of its group. Item tokens the
+ * pack can't satisfy, and spell letters that can neither be cast nor substituted, are never
+ * sampled.
  *
  * <p>Usage: BcPlay --model DIR|FILE [options] (see {@link #usage()}). Writes games.csv,
  * summary.txt and, for the first --record games, a key log and the last screens of the game.
@@ -78,6 +88,7 @@ public final class BcPlay {
                   --record N         write logs for the first N games (default 4)
                   --record-screens N screens kept before the end of a recorded game (default 300)
                   --fixed            play Human Warriors instead of random characters
+                  --no-auto-study    let the model learn spells itself instead of studying automatically
                   --seed S           (default 1)
                 """);
         System.exit(2);
@@ -88,7 +99,7 @@ public final class BcPlay {
         int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
         double temperature = 1.0;
         String device = "mps";
-        boolean fixed = false;
+        boolean fixed = false, autoStudy = true;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -105,6 +116,7 @@ public final class BcPlay {
                 case "--record" -> record = Integer.parseInt(args[++i]);
                 case "--record-screens" -> recordScreens = Integer.parseInt(args[++i]);
                 case "--fixed" -> fixed = true;
+                case "--no-auto-study" -> autoStudy = false;
                 case "--seed" -> seed = Long.parseLong(args[++i]);
                 default -> usage();
             }
@@ -120,7 +132,7 @@ public final class BcPlay {
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         try (Model model = loadModel(modelPath, dev)) {
             new BcPlay(model, angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
-                    recordScreens, fixed, seed).run();
+                    recordScreens, fixed, autoStudy, seed).run();
         }
     }
 
@@ -144,14 +156,15 @@ public final class BcPlay {
     private final Path angband, out;
     private final int games, parallel, maxActions, stuck, escapeAfter, record, recordScreens;
     private final double temperature;
-    private final boolean fixed;
+    private final boolean fixed, autoStudy;
     private final Random random;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
 
     private BcPlay(Model model, Path angband, Path out, int games, int parallel, int maxActions, int stuck,
-            int escapeAfter, double temperature, int record, int recordScreens, boolean fixed, long seed) {
+            int escapeAfter, double temperature, int record, int recordScreens, boolean fixed, boolean autoStudy,
+            long seed) {
         this.model = model;
         this.policy = (BcPolicy) model.getBlock();
         this.angband = angband;
@@ -165,6 +178,7 @@ public final class BcPlay {
         this.record = record;
         this.recordScreens = recordScreens;
         this.fixed = fixed;
+        this.autoStudy = autoStudy;
         this.random = new Random(seed);
     }
 
@@ -300,7 +314,8 @@ public final class BcPlay {
             float[] l = logits.toFloatArray();
             for (int i = 0; i < p; i++) {
                 if (done[i]) continue;
-                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]));
+                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]),
+                        avail[i].blockedLetters(prefix[i], len[i]));
                 if (t == ActionCodec.EOS) {
                     done[i] = true;
                 } else {
@@ -324,13 +339,14 @@ public final class BcPlay {
     /**
      * Samples a token from logits[off..off+VOCAB): never PAD/BOS/UNK, no EOS as the first token,
      * and item tokens only where an item prompt comes next and only those set in {@code items}
-     * (in the pack or with a substitute there; null = none).
+     * (in the pack or with a substitute there; null = none). At such a prompt the letters set in
+     * {@code blocked} are not picked either: they name items the traces would name by token.
      */
-    private int pick(float[] logits, int off, boolean first, boolean[] items) {
+    private int pick(float[] logits, int off, boolean first, boolean[] items, boolean[] blocked) {
         int best = -1;
         double max = Double.NEGATIVE_INFINITY;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
-            if (!allowed(t, first, items)) continue;
+            if (!allowed(t, first, items, blocked)) continue;
             if (logits[off + t] > max) {
                 max = logits[off + t];
                 best = t;
@@ -340,7 +356,7 @@ public final class BcPlay {
         double[] w = new double[ActionCodec.VOCAB];
         double sum = 0;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
-            if (!allowed(t, first, items)) continue;
+            if (!allowed(t, first, items, blocked)) continue;
             w[t] = Math.exp((logits[off + t] - max) / temperature);
             sum += w[t];
         }
@@ -355,9 +371,13 @@ public final class BcPlay {
         return best;
     }
 
-    private static boolean allowed(int token, boolean first, boolean[] items) {
+    private static boolean allowed(int token, boolean first, boolean[] items, boolean[] blocked) {
         if (token == ActionCodec.PAD || token == ActionCodec.BOS || token == ActionCodec.UNK) return false;
         if (ActionCodec.isItemToken(token)) return items != null && items[token - ActionCodec.ITEM_TOKEN_BASE];
+        if (blocked != null) {
+            int key = ActionCodec.keyOf(token);
+            if (key >= 0 && key < blocked.length && blocked[key]) return false;
+        }
         return !(first && token == ActionCodec.EOS);
     }
 
@@ -383,28 +403,18 @@ public final class BcPlay {
             keys = new int[] {Keys.ESCAPE};
         } else if (resolved.substitutions() > 0) {
             g.substitutions += resolved.substitutions();
+            g.spellSubstitutions += resolved.spellSubstitutions();
             g.note("substitute: " + resolved.note());
         }
         try {
-            int last = keys.length > 0 ? keys[keys.length - 1] : 0;
-            if (keys.length >= 2 && last >= '1' && last <= '9') {
-                s.screen = s.env.step(Arrays.copyOf(keys, keys.length - 1));
-                if (asksDirection(s.screen)) {
-                    s.screen = s.env.step(last);
-                    g.directionsSent++;
-                } else {
-                    g.directionsDropped++;
-                    g.note("direction " + (char) last + " not asked for; screen top: " + s.screen.row(0).strip());
-                }
-            } else {
-                s.screen = s.env.step(keys);
-            }
+            send(s, g, keys);
             g.after(s.screen);
             if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
                 s.screen = s.env.step(Keys.ESCAPE);
                 g.escapes++;
                 g.unchanged = 0;
             }
+            if (autoStudy && !s.screen.isDead()) study(s);
         } catch (IOException e) {
             g.outcome = "crashed";
             g.cause = e.getMessage();
@@ -419,6 +429,145 @@ public final class BcPlay {
         } else if (g.actions >= maxActions) {
             g.outcome = "limit";
         }
+    }
+
+    /**
+     * Sends an action's keys. The direction digit at the end goes only if the game asks for one
+     * (see the class comment). A throw ('v' + inventory letter) is sent in two parts: if the game
+     * opened its list of throwing weapons, which has its own letters, '/' switches to the
+     * inventory first so the letter picks the item the action names.
+     */
+    private void send(Slot s, Game g, int[] keys) throws IOException {
+        int split = throwLetter(keys);
+        if (split > 0) {
+            s.screen = s.env.step(Arrays.copyOf(keys, split));
+            if (s.screen.row(0).contains("Throwing items")) {
+                s.screen = s.env.step('/');
+                g.throwSwitches++;
+            }
+            keys = Arrays.copyOfRange(keys, split, keys.length);
+        }
+        int last = keys.length > 0 ? keys[keys.length - 1] : 0;
+        if (keys.length >= 2 && last >= '1' && last <= '9') {
+            s.screen = s.env.step(Arrays.copyOf(keys, keys.length - 1));
+            if (asksDirection(s.screen)) {
+                s.screen = s.env.step(last);
+                g.directionsSent++;
+            } else {
+                g.directionsDropped++;
+                g.note("direction " + (char) last + " not asked for; screen top: " + s.screen.row(0).strip());
+            }
+        } else if (keys.length > 0) {
+            s.screen = s.env.step(keys);
+        }
+    }
+
+    /** Index of the inventory letter right after a throw command ('v'), or -1. */
+    static int throwLetter(int[] keys) {
+        for (ItemActions.Selection x : ItemActions.selections(keys, false)) {
+            if (keys[x.command()] == 'v' && x.source() == ItemActions.Source.INVENTORY && x.pos() == x.command() + 1) {
+                return x.pos();
+            }
+        }
+        return -1;
+    }
+
+    /** Actions to wait after a study attempt that taught nothing (e.g. too dark, no light). */
+    private static final int STUDY_RETRY_AFTER = 50;
+    private static final Pattern STUDY = Pattern.compile("Study \\((\\d+)\\)");
+    private static final Pattern MENU_LETTER = Pattern.compile("(?<=^|\\s)([a-zA-Z])\\) ");
+
+    /**
+     * Learns a spell if the game shows that one can be learned and is waiting for a command:
+     * 'G', the first offered book that is one of the class's books (priests learn a random spell
+     * from it), then the first spell marked "unknown" (learnable) if the game asks which spell.
+     * Anything still open afterwards is closed with Esc. If no spell was learned, the next
+     * attempt waits {@link #STUDY_RETRY_AFTER} actions.
+     */
+    private void study(Slot s) throws IOException {
+        Game g = s.game;
+        Snapshot sc = s.screen;
+        int before = studyCount(sc);
+        if (before == 0 || g.actions < g.nextStudyAt || !waitsForCommand(sc)) return;
+        if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return;
+        StringBuilder keys = new StringBuilder("G");
+        sc = s.env.step('G');
+        if (sc.row(0).contains("which book")) {
+            int book = menuLetter(sc, ownBookLetters(sc));
+            if (book == 0) {
+                keys.append("<Esc>");
+                sc = s.env.step(Keys.ESCAPE);
+            } else {
+                keys.append((char) book);
+                sc = s.env.step(book);
+            }
+        }
+        // "Study which spell?", "... prayer?", "... ritual?": the realm's spell noun.
+        if (sc.row(0).startsWith("Study which ") && !sc.row(0).contains("which book")) {
+            int spell = menuLetter(sc, null);
+            keys.append(spell == 0 ? "<Esc>" : String.valueOf((char) spell));
+            sc = s.env.step(spell == 0 ? Keys.ESCAPE : spell);
+        }
+        if (!waitsForCommand(sc) && !sc.isDead() && sc.row(0).matches(".*(which|Inven:|ESC).*")) {
+            keys.append("<Esc>");
+            sc = s.env.step(Keys.ESCAPE);
+        }
+        s.screen = sc;
+        g.observe(sc);
+        if (studyCount(sc) < before) {
+            g.studied++;
+            g.note("auto-study " + keys + ": " + sc.row(0).strip());
+        } else {
+            g.studyFailed++;
+            g.nextStudyAt = g.actions + STUDY_RETRY_AFTER;
+            g.note("auto-study " + keys + " learned nothing: " + sc.row(0).strip());
+        }
+    }
+
+    /** Spells the status bar says can be learned now from a carried book (white "Study (n)"), else 0. */
+    static int studyCount(Snapshot s) {
+        String bar = s.row(Snapshot.ROWS - 1);
+        Matcher m = STUDY.matcher(bar);
+        if (!m.find() || s.attrAt(m.start(), Snapshot.ROWS - 1) != COLOUR_WHITE) return 0;
+        return Integer.parseInt(m.group(1));
+    }
+
+    private static final int COLOUR_WHITE = 1;
+
+    /** True when the game waits for a command: the cursor is on the player, not at a prompt or menu. */
+    static boolean waitsForCommand(Snapshot s) {
+        int x = s.cursorX(), y = s.cursorY();
+        return y > 0 && y < Snapshot.ROWS && x < Snapshot.COLS && s.charAt(x, y) == '@';
+    }
+
+    /** Inventory letters of the class's own spell books, indexed by keycode. */
+    private static boolean[] ownBookLetters(Snapshot s) {
+        boolean[] own = new boolean[128];
+        ItemActions.Pack pack = ItemActions.Pack.of(s);
+        ItemCatalog cat = ItemCatalog.get();
+        for (int c = 'a'; c <= 'z'; c++) {
+            int id = pack.at(ItemActions.Source.INVENTORY, c);
+            own[c] = id != ItemCatalog.NONE && cat.isClassBook(s.stat(Snapshot.CLASS), id);
+        }
+        return own;
+    }
+
+    /**
+     * Letter of the first menu row right of the sidebar: the first whose letter is set in
+     * {@code allowed}, or (allowed == null) the first spell marked "unknown". 0 if none.
+     */
+    private static int menuLetter(Snapshot s, boolean[] allowed) {
+        for (int y = 1; y < Snapshot.ROWS - 1; y++) {
+            String row = s.row(y);
+            Matcher m = MENU_LETTER.matcher(row);
+            while (m.find()) {
+                if (m.start() < 13) continue;
+                int c = m.group(1).charAt(0);
+                if (allowed != null ? c < 128 && allowed[c] : row.substring(m.end()).contains(" unknown")) return c;
+                break;
+            }
+        }
+        return 0;
     }
 
     private static boolean asksDirection(Snapshot s) {
@@ -450,7 +599,7 @@ public final class BcPlay {
     private final class Game {
         static final String CSV_HEADER = "game,race,class,outcome,actions,game_turns,max_depth,max_clvl,max_exp,gold,"
                 + "frozen_actions,escapes,directions_sent,directions_dropped,truncated,item_actions,item_substitutions,"
-                + "items_not_found,seconds,cause";
+                + "items_not_found,spell_substitutions,throw_list_switches,spells_studied,study_failed,seconds,cause";
         final int id;
         final String race, cls;
         final long startNanos = System.nanoTime();
@@ -458,6 +607,7 @@ public final class BcPlay {
         int actions, frozenTotal, frozen, unchanged, escapes, maxDepth, maxLevel, maxExp, gold, lastTurn;
         char[] lastChars;
         int directionsSent, directionsDropped, truncated, itemActions, substitutions, unresolved;
+        int studied, studyFailed, nextStudyAt, spellSubstitutions, throwSwitches;
         String outcome, cause = "", lastMessage = "";
         long seconds;
         final PrintWriter keyLog;
@@ -514,6 +664,14 @@ public final class BcPlay {
             gold = s.stat(Snapshot.AU);
         }
 
+        /** Takes in a screen reached without a model action (auto-study), so the next action compares with it. */
+        void observe(Snapshot s) {
+            lastTurn = s.stat(Snapshot.TURN);
+            lastChars = s.chars();
+            maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
+            maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
+        }
+
         void finish() throws IOException {
             seconds = (System.nanoTime() - startNanos) / 1_000_000_000L;
             if (keyLog != null) {
@@ -530,7 +688,7 @@ public final class BcPlay {
                     String.valueOf(maxExp), String.valueOf(gold), String.valueOf(frozenTotal), String.valueOf(escapes),
                     String.valueOf(directionsSent), String.valueOf(directionsDropped), String.valueOf(truncated),
                     String.valueOf(itemActions), String.valueOf(substitutions), String.valueOf(unresolved),
-                    String.valueOf(seconds), quote(cause));
+                    String.valueOf(spellSubstitutions), String.valueOf(throwSwitches), String.valueOf(studied), String.valueOf(studyFailed), String.valueOf(seconds), quote(cause));
         }
 
         String summaryLine() {
@@ -560,9 +718,15 @@ public final class BcPlay {
         sb.append(String.format("queued directions sent %,d, dropped %,d; actions cut at %d keys: %,d%n",
                 g.stream().mapToLong(x -> x.directionsSent).sum(), g.stream().mapToLong(x -> x.directionsDropped).sum(),
                 ActionCodec.MAX_LEN, g.stream().mapToLong(x -> x.truncated).sum()));
-        sb.append(String.format("actions with items %,d: substitute items used %,d, items not found (sent Esc) %,d%n",
+        sb.append(String.format("actions with items %,d: substitutes used %,d (spells %,d), items not found or spells "
+                + "not castable (sent Esc) %,d; throws switched from the throwing list to the inventory %,d%n",
                 g.stream().mapToLong(x -> x.itemActions).sum(), g.stream().mapToLong(x -> x.substitutions).sum(),
-                g.stream().mapToLong(x -> x.unresolved).sum()));
+                g.stream().mapToLong(x -> x.spellSubstitutions).sum(), g.stream().mapToLong(x -> x.unresolved).sum(),
+                g.stream().mapToLong(x -> x.throwSwitches).sum()));
+        if (autoStudy) {
+            sb.append(String.format("auto-study: spells learned %,d, attempts that learned nothing %,d%n",
+                    g.stream().mapToLong(x -> x.studied).sum(), g.stream().mapToLong(x -> x.studyFailed).sum()));
+        }
         Map<String, Integer> causes = new HashMap<>();
         for (Game x : g) if ("died".equals(x.outcome)) causes.merge(x.cause, 1, Integer::sum);
         sb.append("causes of death:\n");

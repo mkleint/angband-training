@@ -31,8 +31,8 @@ import ai.djl.util.PairList;
  * LSTM state h, c [B,HIDDEN] from the previous batch of the same lanes. Outputs: logits
  * [B,T,L,VOCAB] and the new h, c.
  *
- * <p>Panels (inventory, equipment, monster list) are text lists where the row matters (the
- * item letter is the row), so each row is encoded on its own by 1-D convolutions along the line
+ * <p>Panels (inventory, equipment, monster list, spells) are text lists where the row matters
+ * (the item letter is the row; the spells panel lists the class's spells in book order), so each row is encoded on its own by 1-D convolutions along the line
  * and a full-width kernel, and the row vectors of all panels are concatenated in order. Each
  * distinct panel of the batch is encoded once and looked up per step through panelIndex.
  */

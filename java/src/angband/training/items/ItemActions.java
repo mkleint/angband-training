@@ -2,6 +2,7 @@ package angband.training.items;
 
 import angband.training.Keys;
 import angband.training.Snapshot;
+import angband.training.spells.SpellPanel;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,6 +19,9 @@ import java.util.List;
  * letter back. If that kind is missing, a use command (quaff, read, use, aim, zap, eat) or a fire
  * command takes a substitute from {@link ItemGroups} instead, switching the command when the
  * substitute is used differently (Staff of Teleportation instead of a Scroll: 'u' instead of 'r').
+ * Groups can also hold spells, read from the snapshot's spells panel ({@link SpellPanel}): a
+ * missing item can be replaced by a castable spell ("m" book spell-letter), and a cast of a
+ * spell that can't be cast right now by an item or spell of its group.
  *
  * <p>Symbols are keycodes {@code ITEM_BASE + item id}, so they can sit in a key array.
  *
@@ -27,6 +31,11 @@ import java.util.List;
  * store only selling ('s' item) is recognised; store wares and equipment slots stay letters
  * (equipment letters belong to fixed slots), as do floor items. Letters that cannot be matched
  * to a known item kind stay letters too.
+ *
+ * <p>{@link #available} gives the item masks for sampling. Besides keeping to items that are
+ * there, they keep the player's own spell books: cast and study ('m', 'G') only take books the
+ * class casts from, throw and ignore ('v', 'k') never take them, and drop and sell ('d', 's')
+ * only take spare copies.
  */
 public final class ItemActions {
 
@@ -36,7 +45,7 @@ public final class ItemActions {
     public enum Source { INVENTORY, EQUIPMENT, QUIVER, FLOOR }
 
     /** Commands whose item prompt starts in the inventory. */
-    private static final String INVENTORY_COMMANDS = "qrEFuazvwbIkd{}m";
+    private static final String INVENTORY_COMMANDS = "qrEFuazvwbIkd{}mG";
     /** Commands that may take a substitute item. */
     private static final String USE_COMMANDS = "qruazE";
 
@@ -160,23 +169,41 @@ public final class ItemActions {
         return out;
     }
 
-    /** Outcome of {@link #resolve}. */
-    public record Resolved(int[] keys, boolean ok, int substitutions, String note) {
+    /**
+     * Outcome of {@link #resolve}: the keys to send, or ok = false; how many items or spells were
+     * replaced by substitutes and how many of those substitutes are spells.
+     */
+    public record Resolved(int[] keys, boolean ok, int substitutions, int spellSubstitutions, String note) {
+    }
+
+    /** Replace keys[from, to) with {@code with}. */
+    private record Edit(int from, int to, int[] with) {
     }
 
     /**
      * Replaces the item symbols of an action with the letters (or quiver digits) of matching
-     * items in the current pack, substituting items from {@link ItemGroups} where allowed.
+     * items in the current pack, substituting items and spells from {@link ItemGroups} where
+     * allowed:
+     * <ul>
+     * <li>a use command (quaff, read, use, aim, zap, eat) whose item is missing takes the closest
+     * group member that is in the pack or a spell that can be cast ({@link SpellPanel.Spells#substitute}),
+     * e.g. "r &lt;Scroll of Phase Door&gt;" becomes "m a d" for a mage with the spell;</li>
+     * <li>a cast ("m" book spell-letter) of a spell that can't be cast now (not learned, not enough
+     * mana, blind) takes the closest group member that can be used instead, e.g. the scroll;
+     * without one the action fails;</li>
+     * <li>fire ("f") takes other ammo of the group.</li>
+     * </ul>
      */
     public static Resolved resolve(Snapshot s, int[] keys) {
         boolean any = false;
         for (int k : keys) any |= isItem(k);
-        if (!any) return new Resolved(keys, true, 0, null);
+        if (!any) return new Resolved(keys, true, 0, 0, null);
         ItemCatalog cat = ItemCatalog.get();
         List<Selection> sel = selections(keys, inStore(s));
-        int[] out = keys.clone();
         Pack pack = Pack.of(s);
-        int subs = 0;
+        SpellPanel.Spells spells = SpellPanel.spells(s);
+        List<Edit> edits = new ArrayList<>();
+        int subs = 0, spellSubs = 0;
         StringBuilder note = new StringBuilder();
         for (Selection x : sel) {
             if (!isItem(keys[x.pos])) continue;
@@ -188,8 +215,42 @@ public final class ItemActions {
             int cmd = keys[x.command];
             boolean use = x.source == Source.INVENTORY && cmd < 0x80 && USE_COMMANDS.indexOf(cmd) >= 0;
             boolean fire = x.source == Source.QUIVER && cmd == 'f';
+            boolean cast = x.source == Source.INVENTORY && cmd == 'm' && x.pos == x.command + 1 && x.pos + 1 < keys.length;
+
+            if (cast) {
+                int bookLetter = pack.find(Source.INVENTORY, id);
+                SpellPanel.Spell sp = spells.at(id, keys[x.pos + 1]);
+                if (sp == null) return failed(keys, "no spell " + Keys.describe(keys[x.pos + 1]) + " in " + cat.name(id));
+                String why = bookLetter == 0 ? "book not carried" : spells.whyNot(sp);
+                if (why == null) {
+                    edits.add(new Edit(x.pos, x.pos + 1, new int[] {bookLetter}));
+                    continue;
+                }
+                Substitute sub = substitute(ItemGroups.get().spellSubstitutesShown(sp.name()), pack, spells);
+                if (sub == null) return failed(keys, "can't cast " + sp.name() + " (" + why + ")");
+                edits.add(new Edit(x.command, x.pos + 2, sub.keys));
+                subs++;
+                if (sub.spell != null) spellSubs++;
+                appendNote(note, sub.name + " instead of spell " + sp.name() + " (" + why + ")");
+                continue;
+            }
+
             int got = id, letter = pack.find(x.source, id);
-            if (letter == 0 && (use || fire)) {
+            if (letter == 0 && use) {
+                Substitute sub = substitute(ItemGroups.get().substitutes(id), pack, spells);
+                if (sub != null && sub.spell != null) {
+                    if (x.pos != x.command + 1) return failed(keys, "can't cast a spell for " + cat.name(id) + " here");
+                    edits.add(new Edit(x.command, x.pos + 1, sub.keys));
+                    subs++;
+                    spellSubs++;
+                    appendNote(note, sub.name + " instead of " + cat.name(id));
+                    continue;
+                }
+                if (sub != null) {
+                    got = sub.item;
+                    letter = sub.keys[1];
+                }
+            } else if (letter == 0 && fire) {
                 for (int alt : ItemGroups.get().alternatives(id)) {
                     letter = pack.find(x.source, alt);
                     if (letter != 0) {
@@ -202,23 +263,60 @@ public final class ItemActions {
             if (use) {
                 int c = cat.useCommand(got);
                 if (c == 0) return failed(keys, "can't " + Keys.describe(cmd) + " " + cat.name(got));
-                if (c != cmd) out[x.command] = c;
+                if (c != cmd) edits.add(new Edit(x.command, x.command + 1, new int[] {c}));
             }
             if (got != id) {
                 subs++;
-                if (note.length() > 0) note.append("; ");
-                note.append(cat.name(got)).append(" instead of ").append(cat.name(id));
+                appendNote(note, cat.name(got) + " instead of " + cat.name(id));
             }
-            out[x.pos] = letter;
+            edits.add(new Edit(x.pos, x.pos + 1, new int[] {letter}));
         }
+        int[] out = apply(keys, edits);
         for (int k : out) {
             if (isItem(k)) return failed(keys, "item symbol outside an item prompt");
         }
-        return new Resolved(out, true, subs, note.length() == 0 ? null : note.toString());
+        return new Resolved(out, true, subs, spellSubs, note.length() == 0 ? null : note.toString());
+    }
+
+    /** A usable group member: keys that use it (command + letter, or m + book + spell letter). */
+    private record Substitute(int[] keys, int item, String spell, String name) {
+    }
+
+    /** The first member that can be used now: an item in the inventory with a use command, or a castable spell. */
+    private static Substitute substitute(List<ItemGroups.Member> members, Pack pack, SpellPanel.Spells spells) {
+        ItemCatalog cat = ItemCatalog.get();
+        for (ItemGroups.Member m : members) {
+            if (m.isSpell()) {
+                SpellPanel.Spell sp = spells.substitute(m.spell());
+                if (sp != null) return new Substitute(sp.castKeys(), ItemCatalog.NONE, m.spell(), "spell " + m.spell());
+            } else {
+                int c = cat.useCommand(m.item()), letter = pack.find(Source.INVENTORY, m.item());
+                if (c != 0 && letter != 0) return new Substitute(new int[] {c, letter}, m.item(), null, cat.name(m.item()));
+            }
+        }
+        return null;
+    }
+
+    private static int[] apply(int[] keys, List<Edit> edits) {
+        edits.sort((a, b) -> Integer.compare(a.from, b.from));
+        List<Integer> out = new ArrayList<>(keys.length + 2);
+        int i = 0;
+        for (Edit e : edits) {
+            while (i < e.from) out.add(keys[i++]);
+            for (int k : e.with) out.add(k);
+            i = Math.max(i, e.to);
+        }
+        while (i < keys.length) out.add(keys[i++]);
+        return out.stream().mapToInt(Integer::intValue).toArray();
+    }
+
+    private static void appendNote(StringBuilder note, String text) {
+        if (note.length() > 0) note.append("; ");
+        note.append(text);
     }
 
     private static Resolved failed(int[] keys, String why) {
-        return new Resolved(keys, false, 0, why);
+        return new Resolved(keys, false, 0, 0, why);
     }
 
     /**
@@ -227,13 +325,19 @@ public final class ItemActions {
      *
      * @param inventory items in the inventory
      * @param usable items a use command can take: usable kinds in the inventory, or with a
-     *        substitute there
-     * @param books spell books in the inventory (cast, browse)
+     *        substitute there or a spell substitute that can be cast
+     * @param books spell books in the inventory that cast and study can take: the class's own
+     *        books, or any book for a class without spells or an unknown class
+     * @param anyBooks spell books in the inventory (browse)
+     * @param unthrowable inventory items except the class's books (throw, ignore)
+     * @param droppable inventory items except the last copy of a class book (drop, sell)
      * @param quiver ammo in the quiver
      * @param fireable ammo in the quiver or with a substitute there
+     * @param spells the spells panel, for the spell letter after "m" + book
      */
-    public record Available(boolean store, boolean[] inventory, boolean[] usable, boolean[] books,
-            boolean[] quiver, boolean[] fireable) {
+    public record Available(boolean store, Pack pack, boolean[] inventory, boolean[] usable, boolean[] books,
+            boolean[] anyBooks, boolean[] unthrowable, boolean[] droppable, boolean[] quiver, boolean[] fireable,
+            SpellPanel.Spells spells) {
         /** Items that may follow these keys of an action: null unless an item prompt is next. */
         public boolean[] after(int[] keys, int len) {
             Selection x = expected(keys, len, store);
@@ -241,23 +345,98 @@ public final class ItemActions {
             int cmd = keys[x.command()];
             return switch (x.source()) {
                 case QUIVER -> cmd == 'f' ? fireable : quiver;
-                case INVENTORY -> cmd < 0x80 && USE_COMMANDS.indexOf(cmd) >= 0 ? usable
-                        : cmd == 'm' || cmd == 'b' ? books : inventory;
+                case INVENTORY -> {
+                    if (store) yield cmd == 's' ? droppable : inventory;
+                    if (cmd >= 0x80) yield inventory;
+                    if (USE_COMMANDS.indexOf(cmd) >= 0) yield usable;
+                    yield switch (cmd) {
+                        case 'm', 'G' -> books;
+                        case 'b' -> anyBooks;
+                        case 'v', 'k' -> unthrowable;
+                        case 'd' -> droppable;
+                        default -> inventory;
+                    };
+                }
                 default -> null;
             };
+        }
+
+        /**
+         * Letters and quiver digits that must not follow these keys, indexed by keycode (0..127),
+         * or null if neither an item nor a spell is chosen next.
+         *
+         * <p>At an inventory or quiver prompt: the letters of recognised items. The traces name
+         * those items by token, never by letter, so a letter there would bypass the item masks
+         * of {@link #after}. After "m" + book: every letter except those of the book's spells
+         * that can be cast now or have a substitute ({@link #resolve} turns those casts into
+         * the substitute).
+         */
+        public boolean[] blockedLetters(int[] keys, int len) {
+            boolean[] spellLetters = blockedSpellLetters(keys, len);
+            if (spellLetters != null) return spellLetters;
+            Selection x = expected(keys, len, store);
+            if (x == null || (x.source() != Source.INVENTORY && x.source() != Source.QUIVER)) return null;
+            boolean[] blocked = new boolean[128];
+            for (int k = 0; k < 128; k++) blocked[k] = isSelector(k, x.source()) && pack.at(x.source(), k) != ItemCatalog.NONE;
+            return blocked;
+        }
+
+        private boolean[] blockedSpellLetters(int[] keys, int len) {
+            if (store || len < 2) return null;
+            List<Selection> sel = selections(Arrays.copyOf(keys, len), false);
+            if (sel.isEmpty()) return null;
+            Selection x = sel.get(sel.size() - 1);
+            if (x.source() != Source.INVENTORY || keys[x.command()] != 'm' || x.pos() != len - 1 || x.pos() != x.command() + 1) {
+                return null;
+            }
+            int k = keys[len - 1];
+            int book = isItem(k) ? itemId(k) : pack.at(Source.INVENTORY, k);
+            boolean[] blocked = new boolean[128];
+            for (int c = 0; c < 128; c++) blocked[c] = Character.isLetter(c);
+            for (SpellPanel.Spell sp : spells.inBook(book)) {
+                if (sp.letter() >= 128) continue;
+                if (spells.canCast(sp) || substitute(ItemGroups.get().spellSubstitutesShown(sp.name()), pack, spells) != null) {
+                    blocked[sp.letter()] = false;
+                }
+            }
+            return blocked;
         }
     }
 
     public static Available available(Snapshot s) {
         ItemCatalog cat = ItemCatalog.get();
         Pack pack = Pack.of(s);
+        int cls = s.stat(Snapshot.CLASS);
         boolean[] inv = present(pack.inventory), quiver = present(pack.quiver);
-        boolean[] usable = withSubstitutes(inv), books = new boolean[cat.size()];
-        for (int id = 0; id < usable.length; id++) {
+        int n = cat.size();
+        SpellPanel.Spells spells = SpellPanel.spells(s);
+        boolean[] usable = withSubstitutes(inv), books = new boolean[n], anyBooks = new boolean[n];
+        boolean[] unthrowable = inv.clone(), droppable = inv.clone();
+        boolean castsFromAny = false;
+        int[] copies = new int[n];
+        for (int c = 0; c < pack.inventory.length; c++) if (pack.inventory[c] >= 0) copies[pack.inventory[c]] += pack.count[c];
+        for (int id = 0; id < n; id++) {
             usable[id] &= cat.useCommand(id) != 0;
-            books[id] = inv[id] && cat.type(id).endsWith(" book");
+            if (!usable[id] && cat.useCommand(id) != 0) {
+                for (ItemGroups.Member m : ItemGroups.get().substitutes(id)) {
+                    if (m.isSpell() && spells.substitute(m.spell()) != null) {
+                        usable[id] = true;
+                        break;
+                    }
+                }
+            }
+            anyBooks[id] = inv[id] && cat.type(id).endsWith(" book");
+            boolean own = cat.isClassBook(cls, id);
+            castsFromAny |= own;
+            books[id] = anyBooks[id] && own;
+            if (own) {
+                unthrowable[id] = false;
+                if (copies[id] <= 1) droppable[id] = false;
+            }
         }
-        return new Available(inStore(s), inv, usable, books, quiver, withSubstitutes(quiver));
+        if (!castsFromAny) books = anyBooks;
+        return new Available(inStore(s), pack, inv, usable, books, anyBooks, unthrowable, droppable, quiver,
+                withSubstitutes(quiver), spells);
     }
 
     private static boolean[] present(int[] slots) {
@@ -300,6 +479,8 @@ public final class ItemActions {
         final int[] inventory = new int[128];
         /** Indexed by quiver slot 0..9. */
         final int[] quiver = new int[10];
+        /** Stack size by inventory letter (0 where there is no item). */
+        final int[] count = new int[128];
 
         private Pack() {
             Arrays.fill(inventory, ItemCatalog.NONE);
@@ -312,7 +493,10 @@ public final class ItemActions {
             for (int y = 1; y < Snapshot.ROWS; y++) {
                 String r = s.panelRow(Snapshot.INVEN, y);
                 char c = r.charAt(0);
-                if (r.charAt(1) == ')' && c < 128 && Character.isLetter(c)) p.inventory[c] = cat.parse(r.substring(3));
+                if (r.charAt(1) == ')' && c < 128 && Character.isLetter(c)) {
+                    p.inventory[c] = cat.parse(r.substring(3));
+                    p.count[c] = stackSize(r.substring(3));
+                }
             }
             boolean inQuiver = false;
             for (int y = 0; y < Snapshot.ROWS; y++) {
@@ -327,6 +511,14 @@ public final class ItemActions {
                 if (colon > 0) p.quiver[c - '0'] = cat.parse(r.substring(colon + 2));
             }
             return p;
+        }
+
+        /** "5 Potions ..." is 5; "a Potion ...", "the Phial ..." and anything else 1. */
+        static int stackSize(String description) {
+            String d = description.strip();
+            int i = 0;
+            while (i < d.length() && Character.isDigit(d.charAt(i))) i++;
+            return i > 0 && i < d.length() && d.charAt(i) == ' ' ? Integer.parseInt(d.substring(0, i)) : 1;
         }
 
         /** Item id at a letter or quiver digit, or NONE. */

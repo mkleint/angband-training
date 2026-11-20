@@ -25,6 +25,8 @@ public final class ItemCatalog {
 
     public static final String UNKNOWN_PREFIX = "unknown:";
     public static final int NONE = -1;
+    static final String CLASS_BOOKS_FILE = "class-books.txt";
+    static final String SPELLS_FILE = "spells.txt";
 
     private static final ItemCatalog DEFAULT = load();
 
@@ -55,8 +57,14 @@ public final class ItemCatalog {
     private final Map<String, Integer> byName = new HashMap<>();
     private final Map<String, Integer> unknownByType = new HashMap<>();
     private final Map<String, Integer> parsed = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Indexed by class index, then item id: true for the spell books that class casts from. */
+    private final List<boolean[]> classBooks = new ArrayList<>();
+    /** Spell name -> "aimed", "not-aimed" or "?" (differs by class). */
+    private final Map<String, String> spellAim = new HashMap<>();
+    /** Indexed by class index: item ids of the class's books in class.txt order. */
+    private final List<int[]> classBookIds = new ArrayList<>();
 
-    private ItemCatalog(List<String> lines) {
+    private ItemCatalog(List<String> lines, List<String> classLines, List<String> spellLines) {
         List<String[]> rows = new ArrayList<>();
         for (String line : lines) {
             if (line.isBlank() || line.startsWith("#")) continue;
@@ -81,6 +89,57 @@ public final class ItemCatalog {
                 }
             }
         }
+        loadClassBooks(classLines);
+        for (String line : spellLines) {
+            if (line.isBlank() || line.startsWith("#")) continue;
+            String[] f = line.split("\t");
+            spellAim.put(f[0], f[1]);
+        }
+    }
+
+    private void loadClassBooks(List<String> classLines) {
+        for (String line : classLines) {
+            if (line.isBlank() || line.startsWith("#")) continue;
+            String[] f = line.split("\t");
+            int cls = Integer.parseInt(f[0]);
+            while (classBooks.size() <= cls) {
+                classBooks.add(new boolean[keys.length]);
+                classBookIds.add(new int[0]);
+            }
+            int[] ids = new int[Math.max(0, f.length - 2)];
+            for (int i = 2; i < f.length; i++) {
+                Integer id = byKey.get(f[i]);
+                if (id == null) throw new IllegalStateException(CLASS_BOOKS_FILE + ": unknown item " + f[i]);
+                classBooks.get(cls)[id] = true;
+                ids[i - 2] = id;
+            }
+            classBookIds.set(cls, ids);
+        }
+    }
+
+    /**
+     * True if the class (index as in the snapshot's CLASS stat) casts from this book. False for
+     * other items, unknown classes and classes without spells.
+     */
+    public boolean isClassBook(int cls, int id) {
+        return cls >= 0 && cls < classBooks.size() && id >= 0 && id < keys.length && classBooks.get(cls)[id];
+    }
+
+    /** True if some class has a spell of this name (as shown in the game). */
+    public boolean isSpell(String name) {
+        return spellAim.containsKey(name);
+    }
+
+    /** Whether casting the spell asks for a direction: "aimed", "not-aimed", "?" (differs by class) or null. */
+    public String spellAim(String name) {
+        return spellAim.get(name);
+    }
+
+    /** Item id of the class's n-th book (0-based, class.txt order), or NONE. */
+    public int classBook(int cls, int n) {
+        if (cls < 0 || cls >= classBookIds.size()) return NONE;
+        int[] ids = classBookIds.get(cls);
+        return n >= 0 && n < ids.length ? ids[n] : NONE;
     }
 
     /** The catalog shipped as a resource next to this class. */
@@ -89,13 +148,18 @@ public final class ItemCatalog {
     }
 
     private static ItemCatalog load() {
-        try (InputStream in = ItemCatalog.class.getResourceAsStream("items.txt")) {
-            if (in == null) throw new IllegalStateException("items.txt not on the classpath (run ItemCatalogGen)");
+        return new ItemCatalog(resource("items.txt", "run ItemCatalogGen"), resource(CLASS_BOOKS_FILE, "run ItemCatalogGen"),
+                resource(SPELLS_FILE, "run ItemCatalogGen"));
+    }
+
+    private static List<String> resource(String name, String hint) {
+        try (InputStream in = ItemCatalog.class.getResourceAsStream(name)) {
+            if (in == null) throw new IllegalStateException(name + " not on the classpath (" + hint + ")");
             List<String> lines = new ArrayList<>();
             try (BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
                 for (String l; (l = r.readLine()) != null; ) lines.add(l);
             }
-            return new ItemCatalog(lines);
+            return lines;
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }

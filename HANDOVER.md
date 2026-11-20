@@ -91,9 +91,10 @@ The overall plan was sound. These parts were wrong or wouldn't have worked:
 | **Headless Borg + tracing, 12 instances** | **~8,200–9,000 decisions/s** |
 | Agent interface (`AngbandEnv`), 12 random walkers | ~15,000 steps/s |
 
-- **Trace size (v2, with panels):** about 23 KB raw per decision and about
-  76 bytes with zstd. 100M decisions ≈ 7.5 GB; 1B ≈ 75 GB. (v1, screen
-  only: 5.8 KB raw, 53 bytes compressed.)
+- **Trace size (v3, with the spells panel):** about 29 KB raw per decision
+  and about 87 bytes with zstd. 100M decisions ≈ 8.7 GB; 1B ≈ 87 GB. (v2,
+  without spells: 23 KB raw, 76 bytes compressed; v1, screen only: 5.8 KB
+  raw, 53 bytes compressed.)
 - **Collection with panels:** 10 instances gave ~10k decisions/s, the same
   as without panels.
 - **Time to collect at ~8.5k/s:** 10M takes ~20 min, 100M ~3.3 h, 1B ~33 h.
@@ -132,10 +133,11 @@ New files:
     changes the HP colour and adds warning messages). Without it, a cloned
     agent would have to press `g` to pick up items, which the Borg never
     needs to.
-- **`src/ui-snapshot.[ch]`:** the shared 23,108-byte snapshot: 16 × i32
-  stats, cursor, 24×80 u16 characters and 24×80 u8 attributes, then three
-  **panels** (24×80 characters + attributes each): inventory, equipment
-  and monster list. A panel is copied from the first sub-window
+- **`src/ui-snapshot.[ch]`:** the shared 28,868-byte snapshot: 16 × i32
+  stats, cursor, 24×80 u16 characters and 24×80 u8 attributes, then four
+  **panels** (24×80 characters + attributes each): inventory, equipment,
+  monster list and spells. The first three are window panels
+  (`SNAPSHOT_NWINDOW_PANELS`); each is copied from the first sub-window
   (`angband_term[1..7]`) whose `window_flag` has `PW_INVEN`, `PW_EQUIP` or
   `PW_MONLIST`, and is blank if there is none (for example under curses).
   - **Headless sub-windows:** `main-headless.c` creates three off-screen
@@ -154,9 +156,23 @@ New files:
     has changed in 487 of 490 cases, so the panels are current when the
     trace snapshot is taken.
   - Investigation notes: `scratch/subterm-test/README.md`.
+  - **Spells panel** (`SNAP_PANEL_SPELLS`, added 2026-11-19): drawn by
+    `take_spells()` from the game state, because 4.2 has no spell window.
+    Every spell of the class in book order, two columns of 24 entries,
+    each `1aa Magic Missile         1   1  13% L`: book number, the book's
+    inventory letter (`-` if not carried), spell letter in the book's
+    menu, name (20 columns), level, mana, fail rate, status (L learned,
+    U untried, S learnable now, N level reached but no free slot, F
+    forgotten, - too high). The fail rate is `spell_chance()` with the
+    missing-mana penalty left out (csp is raised to the spell's mana for
+    the call and restored), so the panel doesn't change with every SP
+    point; the necromancer's lit-grid penalty, fear and stun are in.
+    Colours as in the game's spell menu. Parsed in Java by
+    `angband.training.spells.SpellPanel`.
 - **`src/borg/borg-trace.[ch]`:** enabled by the `BORG_TRACE=<path>`
-  environment variable. Format version 2 (header adds `npanels`); v1 files
-  are rejected by `TraceReader`.
+  environment variable. Format version 3 (v2 added `npanels` and the
+  window panels, v3 the spells panel); older files are rejected by
+  `TraceReader`.
   - A path ending in `.zst` is piped through `zstd -3`.
   - The screen is captured before `borg_think()`; the queued keys are
     collected after it.
@@ -197,7 +213,8 @@ hand-written entries at its end.
 ```
 README.md                  usage, trace format, agent protocol, known issues
 .gitignore                 data/, java/out/
-scripts/build-angband.sh   builds ../angband via Makefile.std (clang, Borg + curses + headless)
+scripts/build-angband.sh   builds ../angband via Makefile.std (clang, Borg + curses + headless); replaces
+                           ../angband with a fresh copy (macOS kills a binary overwritten in place)
 scripts/collect.sh         -n instances -t hours -o dir; one supervisor loop per instance; Ctrl-C/-t stops cleanly
 scripts/status.sh          per-instance progress, total rate, ETA to 10M/100M/1B, disk, deaths
 scripts/train-bc.sh        build + run BcTrain (default data/, output runs/bc-<timestamp>/, caffeinate)
@@ -214,7 +231,8 @@ java/src/angband/training/
   RandomAgent.java         smoke test + benchmark (-p parallel -s steps)
 java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
 java/src/angband/training/items/  item letters <-> item kinds, substitutes (see section 4b)
-java/resources/angband/training/items/  items.txt (generated), item-groups.txt (hand-written)
+java/src/angband/training/spells/ SpellPanel: parses the snapshot's spells panel (section 3)
+java/resources/angband/training/items/  items.txt, class-books.txt, spells.txt (generated), item-groups.txt (hand-written)
 docs/examples/             8 sample decisions, each as captured (screen, colours, panels, stats, keys) and as
                            encoded for training (Batch arrays); screens.html shows them in colour.
                            Regenerate with bc.BcExamples (see docs/examples/README.md)
@@ -245,9 +263,9 @@ key.
 | Class | Job |
 |---|---|
 | `ActionCodec` | Converts between keys and tokens: PAD 0, BOS 1, EOS 2, UNK 3, ASCII 4–98, then Enter/Esc/Tab/BS/arrows, then one token per item kind from 107 (section 4b). VOCAB = 509, MAX_LEN = 32 including EOS. Longer actions or unknown keys are rejected (~0.15%). |
-| `ObservationEncoder` | Full screen and the three panels as char IDs (ASCII → 0..94, other 95, pad 96) and colour IDs (pad 31). A 21×21 crop centred on `@`, limited to the map area (rows 1–22, cols ≥ 13). 15 normalised stats (depth/50, logs of exp/au/hp, hp and sp ratios, food, dead, has-`@`, caster). Race and class IDs. |
+| `ObservationEncoder` | Full screen and the four panels as char IDs (ASCII → 0..94, other 95, pad 96) and colour IDs (pad 31). A 21×21 crop centred on `@`, limited to the map area (rows 1–22, cols ≥ 13). 15 normalised stats (depth/50, logs of exp/au/hp, hp and sp ratios, food, dead, has-`@`, caster). Race and class IDs. |
 | `FrozenTurnFilter` | Drops runs of more than 200 decisions with an unchanged `turn` (stuck-Borg junk). Legitimate runs seen are at most ~130 long. |
-| `Batch` | Plain arrays `[lanes, steps, ...]`. Panels are **deduplicated per batch**: `panelChars`/`panelAttrs` hold each distinct panel once, and `panelIndex [B,T,3]` points into them. Only ~10% of steps have a new inventory or equipment panel and ~13% a new monster list, so 32×32 batches have ~230 distinct panels instead of 3,072. Also `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
+| `Batch` | Plain arrays `[lanes, steps, ...]`. Panels are **deduplicated per batch**: `panelChars`/`panelAttrs` hold each distinct panel once, and `panelIndex [B,T,4]` points into them. Only ~10% of steps have a new inventory or equipment panel, ~13–18% a new monster list and 0.5% a new spells panel, so 32×32 batches have ~280 distinct panels instead of 4,096. Also `actionIn` (BOS + tokens, for teacher forcing), `actionOut` (tokens + EOS + PAD), `actionMask` (0 for dead, rejected) and `reset`. |
 | `BatchLoader` | Background producer. Each lane streams one file in order; lane k of the next batch continues lane k (truncated BPTT, so the LSTM state can be carried over). `reset` = 1 at a new file or a new character. Files come from a shuffled queue that refills forever. Each lane's first file starts at a random offset (read from `.progress`), skipped in parallel. `split()` makes a deterministic train/validation split by file-name hash. |
 | `BatchTensors` | `Batch` → named DJL `NDList` on a device. IDs become INT64 on the device. The distinct panels are padded to a multiple of 64 so MPS sees only a few shapes. |
 | `BcExamples` | Writes `docs/examples/`: sample decisions as captured and as encoded. Uses `BatchLoader.encodeStep`, the same per-step encoding the loader uses. |
@@ -266,7 +284,7 @@ java -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcDataCheck -
 
 | Class | Job |
 |---|---|
-| `BcPolicy` | ~6.7M parameters. Char embedding (16 dims) + colour embedding (8 dims), shared by the screen, panels and crop. Two 3-layer CNNs (24×80 screen, 21×21 crop) → 256 each. Panels: a row encoder (three 1×3 convolutions along the line, then a full-width kernel → 48 per row), run once per distinct panel and looked up per step with `panelIndex`. The 3 × 24 row vectors are concatenated in order (row = item letter) → 256. Stats + race/class embeddings → 64. Fuse → 512. A hand-written LSTM step loop (512) that zeroes its state where `reset` = 1. GRU key decoder (256): token embedding + LSTM context, initial state from the context. Outputs logits `[B,T,L,107]` plus the new h, c. |
+| `BcPolicy` | ~7.1M parameters (~6.7M before the spells panel). Char embedding (16 dims) + colour embedding (8 dims), shared by the screen, panels and crop. Two 3-layer CNNs (24×80 screen, 21×21 crop) → 256 each. Panels: a row encoder (three 1×3 convolutions along the line, then a full-width kernel → 48 per row), run once per distinct panel and looked up per step with `panelIndex`. The 4 × 24 row vectors are concatenated in order (row = item letter; the spells panel's row y holds spells y and y + 24) → 256. Stats + race/class embeddings → 64. Fuse → 512. A hand-written LSTM step loop (512) that zeroes its state where `reset` = 1. GRU key decoder (256): token embedding + LSTM context, initial state from the context. Outputs logits `[B,T,L,107]` plus the new h, c. |
 | `IdEmbedding` | Minimal trainable lookup table (DJL's own embeddings are built for word or string keys). |
 | `BcTrain` | Masked token cross-entropy and Adam (lr 3e-4, element clip 1). The decoder is truncated to the longest action in each batch. LSTM state is carried between batches per lane, with no gradient across batches. Validation runs on separate lanes. Writes `metrics.csv`, `run.txt` and `bc-NNNN.params`. `--resume DIR` loads the latest checkpoint (weights only; Adam state and the batch counter restart). The checkpoint must be loaded before the trainer is created, because the trainer caches the parameter arrays. |
 
@@ -320,8 +338,9 @@ picked, and EOS can't be the first key.
   counted. A game ends on death, after `--stuck` (default 300) actions
   without game time, or after `--max-actions`.
 - **Output:** `games.csv` (race, class, outcome, actions, game turns, max
-  depth and level, Esc presses, directions sent or dropped, cause of death
-  read from the tombstone) and `summary.txt` (outcomes, depth and level
+  depth and level, Esc presses, directions sent or dropped, item
+  substitutions, spells learned by auto-study, cause of death read from the
+  tombstone) and `summary.txt` (outcomes, depth and level
   stats, causes of death, most common actions). For the first `--record`
   games it also writes `game-NNN-keys.txt` (one line per action, with
   `#` notes for dropped directions) and `game-NNN-last-screens.txt` (the
@@ -350,18 +369,24 @@ from the same group can be used instead.
 | Class / file | Job |
 |---|---|
 | `ItemCatalogGen` → `java/resources/angband/training/items/items.txt` | 402 item kinds from `../angband/lib/gamedata` (object.txt, the books in class.txt, artifact base kinds such as Phial), each with the singular and plural name the game shows (a port of `obj_desc_name_format`). Plus 8 "unknown \<type\>" entries for unidentified flavours: flavours are shuffled per character, so "Azure Potion" only means "some untried potion". The line number is the item id and token, so **regenerating after an Angband update changes tokens; retrain afterwards**. |
+| `ItemCatalogGen` → `class-books.txt`, `spells.txt` | The spell books each class casts from (class index as in the CLASS stat, which follows class.txt order), used for the book masks below and to map a spell's book number to its item. Every spell name with whether casting it asks for a direction (any of its effects is aimed in `src/list-effects.h`, as `effect_aim()` decides) and the classes that have it. Reads `../../src/list-effects.h` relative to the gamedata directory. |
 | `ItemCatalog` | Reads a panel row ("10 Potions of Cure Light Wounds  4.0 lb", "the Long Bow 'Belthronding' (x3) ...", "3 Azure Potions {??}") and returns its kind. It strips the count, article, weight, inscription and `(…)`/`[…]`/`<…>` parts (book titles are kept), and maps egos and artifacts to their base kind. It also knows each type's use command (q r u a z E). |
-| `ItemActions` | Parses the Borg's command grammar. It finds the item selections: the item after a command (q r E F u a z v w b I k d { } m), after any Esc/Enter and a `*p…` targeting prefix; the prompt switches `/`, `\|` and `-`; the command after an inscription (`{` item text Enter, as in `d` drop); and selling (`s` item) in a store. `symbolize()` turns those letters into item symbols (keycode `0x100000 + id`). `resolve()` turns symbols back into letters. `available()` gives the sampling masks. These stay letters: equipment slots (`t`, `A`; their letters are fixed per slot), floor items, store wares, spell letters, and any row that can't be recognised. |
-| `ItemGroups` ← `item-groups.txt` | Hand-written groups of interchangeable items, weakest to strongest, e.g. heal (CLW potion, CLW staff, CSW, CCW, …), escape (Phase Door, Teleportation scroll and staff, Teleport Level), recall, mapping, food, the attack wands and rods, and arrows/bolts/shots. A missing item is replaced by the closest member in the pack, preferring the stronger one on a tie. Only the use commands (the key is changed to fit: Scroll → Staff of Teleportation is `r` → `u`) and `f` (fire) take substitutes. Groups are all aimed or all non-aimed, because the keys after the item (direction, target) are kept. |
+| `ItemActions` | Parses the Borg's command grammar. It finds the item selections: the item after a command (q r E F u a z v w b I k d { } m G), after any Esc/Enter and a `*p…` targeting prefix; the prompt switches `/`, `\|` and `-`; the command after an inscription (`{` item text Enter, as in `d` drop); and selling (`s` item) in a store. `symbolize()` turns those letters into item symbols (keycode `0x100000 + id`). `resolve()` turns symbols back into letters. `available()` gives the sampling masks. These stay letters: equipment slots (`t`, `A`; their letters are fixed per slot), floor items, store wares, spell letters, and any row that can't be recognised. |
+| `ItemGroups` ← `item-groups.txt` | Hand-written groups of interchangeable items and spells (`spell:<name>`), weakest to strongest, e.g. heal (CLW potion, CLW staff, CSW, CCW, …), escape (Phase Door, Teleportation scroll and staff, Teleport Level), recall, mapping, food, the attack wands and rods, and arrows/bolts/shots. A missing item is replaced by the closest member in the pack, preferring the stronger one on a tie. Only the use commands (the key is changed to fit: Scroll → Staff of Teleportation is `r` → `u`) and `f` (fire) take substitutes. Groups are all aimed or all non-aimed, because the keys after the item (direction, target) are kept; `ItemGroups` checks this for spells, wands, potions, scrolls, staffs and food (not rods). Spells: see "Spell substitutes" below. |
 | `ItemActionStats` | Coverage report on traces: selections per command, symbolized %, unrecognised rows, round trip. |
 
 **Model and pipeline changes:** `ActionCodec` adds one token per item
 (`ITEM_TOKEN_BASE` 107 + id, VOCAB 509). `BatchLoader.encodeStep`
 symbolizes before encoding. `BcPlay` lets the decoder pick an item token
 only where the key prefix ends at an item prompt. It only offers items that
-fit the command: usable items or their substitutes for use commands, books
-for `m`/`b`, quiver ammo or substitutes for `f`, and inventory items
-otherwise. Before sending an action it resolves the symbols. A failed
+fit the command: usable items or their substitutes for use commands, the
+class's own books for `m`/`G` (any book for `b`), quiver ammo or
+substitutes for `f`, and inventory items otherwise. The class's books are
+never offered to `v` (throw) or `k` (ignore), and only spare copies to `d`
+(drop) and `s` (sell). At an inventory or quiver prompt it also never picks
+the letter of a recognised item, because the traces always name those by
+token (a raw letter was how the model cast and threw with its book). Before
+sending an action it resolves the symbols. A failed
 lookup is replaced by Esc. Both cases are counted (`item_actions`,
 `item_substitutions`, `items_not_found` in `games.csv`), and substitutions
 are logged in the key logs. **Checkpoints from before this change can't be
@@ -383,8 +408,99 @@ java -cp target/classes angband.training.items.ItemActionStats --limit 1500000 d
 java -cp target/classes angband.training.items.ItemCatalogGen   # after an Angband update
 ```
 
-Possible next steps: substitutes for spells (e.g. the Phase Door spell
-for the scroll); preferring the stack the Borg would choose when two
+### Spells (2026-11-19)
+
+Casters did much worse than warriors (`runs/play-20261119-112816`, 300
+games: 96–98% of Mages, Necromancers and Druids died at character level 1,
+against 26% of Warriors). None of the recorded casters ever learned a
+spell: `Study (n)` stayed on the status bar, SP never changed, and its
+`m` casts did nothing. The Borg learns with `G` + book (+ spell for
+classes that choose), and checks on the traces
+(`scratch/spell-study/StudyStats.java`) show why the model doesn't copy it:
+
+- `G` is rare: 5–25 per character life, about 1 in 20,000 decisions. The
+  Borg presses it within 1–3 decisions of a spell becoming learnable.
+- `Study` on screen doesn't mean a spell can be learned: priests show it on
+  56–90% of decisions, mostly because the next spell is in a book they
+  don't have. The game then draws it dark grey instead of white.
+- The Borg does throw, drop and sell books (`scratch/spell-study/BookDrops.java`),
+  but only ones its class can't use (a Rogue's *Attacks and Knowledge*, a
+  Paladin's *Cleansing Power*) or spare copies (`da1<Enter>`). So the book
+  masks above go by each class's book list, not by realm.
+
+**Auto-study** (`BcPlay`, on by default, `--no-auto-study` turns it off):
+after each action, if the status bar shows a white `Study (n)`, the cursor
+is on `@` (the game waits for a command, not a prompt) and HP is at least
+half, the player sends `G`, the first offered book that is the class's own,
+and at "Study which spell/prayer/ritual?" the first spell marked `unknown`
+(learnable). If nothing was learned (dark, blind, ...) it retries after 50
+actions. `games.csv` has `spells_studied` and `study_failed`; key logs have
+`# auto-study` notes. `G` is now an item command, so its book becomes an
+item token in training data (100% of 56 `G` actions in 1.5M decisions).
+
+**Spell state in the observation** (trace v3): the snapshot's fourth
+panel lists the class's spells (section 3, `src/ui-snapshot.[ch]`). Checked
+on 1.86M decisions from a 5-minute, 6-Borg collection
+(`scratch/spell-study/SpellPanelCheck.java`, `Mismatch.java`):
+
+- Every caster decision's panel parses (`SpellPanel`).
+- Every Borg cast (`m` + book letter + spell letter, 67,610) names a spell
+  the panel shows as learned; the 674 "misses" are store purchases (`mp`).
+  Every white `Study` on the status bar coincides with an `S` spell in a
+  carried book; the 10 `G` without one were in stores.
+- The panel changes on 0.5% of decisions (necromancers 4.7%, moving
+  between lit and dark grids), so it adds few distinct panels per batch.
+- End to end: `BcDataCheck`, a 60-batch CPU `BcTrain` smoke run (7.1M
+  parameters, loss 4.1 → 1.9) and `BcPlay` with that checkpoint (8 games,
+  v3 agent frames, 8 spells auto-studied).
+
+Checkpoints from before the spells panel can't be loaded (the panel head's
+input grew), and v2 traces can't be read: collect again and retrain.
+
+### Spell substitutes and throwing (2026-11-19)
+
+**Spells in groups** (`item-groups.txt`): e.g. escape = Phase Door scroll,
+Phase Door spell, Shadow Shift, Portal, Teleportation scroll, Teleport
+Self, ...; heal starts with Minor Healing; attack has Magic Missile,
+Nether Bolt, Stinking Cloud, Frost Bolt, ... next to the wands and rods of
+similar strength. `ItemActions.resolve` reads the spells panel
+(`SpellPanel.spells()`):
+
+- A use command whose item is missing takes the closest member that can
+  be used: an item in the pack, or a spell that is learned, whose book is
+  carried, with enough SP, a fail rate of at most 35%
+  (`SpellPanel.MAX_SUBSTITUTE_FAIL`) and no `Blind`/`Confused` on the
+  status bar. The command and item become `m` + book letter + spell letter;
+  the keys after them (direction, target) stay, so "aim a Wand of Magic
+  Missile at the target" becomes `*p…maa5`.
+- A cast (`m` + book + spell letter) of a spell that can't be cast now (not
+  learned, book not carried, not enough SP, blind or confused) takes the
+  closest usable member of its group: the Phase Door spell without SP
+  becomes "read the scroll", an unlearned Electric Arc becomes Magic
+  Missile. Without one the action fails and Esc is sent instead of keys
+  that would land at the wrong prompt.
+- Masks: a use command's item token is offered if a spell could stand in;
+  after `m` + book only the letters of that book's spells that can be cast
+  or substituted are offered (the old model cast unlearned spells with
+  `mab`, `mac`).
+- `games.csv` adds `spell_substitutions`. Checked with `ResolveTest`
+  (hand-made panels), live (`scratch/spell-study/LiveSubstituteProbe.java`:
+  "aim a Wand of Magic Missile" without a wand → `maa2`, SP 2 → 1), and on
+  the v3 test traces: all 54,800 Borg casts resolve to the same keys.
+
+**Throwing:** if the pack, quiver or floor holds a throwing weapon (Flask
+of oil, Dagger, Spear, Throwing Axe/Hammer, shots), `v` opens a "Throwing
+items" list with its own letters, so the inventory letter of the action
+picked nothing (or the wrong item) and the prompt stayed open; the next
+actions' keys landed in it (2–7% of recorded actions began at that prompt;
+once a "Drop which item?" prompt reached that way dropped the
+Necromancer's only book). `BcPlay` now sends a throw in two parts: the
+keys up to `v`, then `/` (to the inventory list) if the throwing list is
+showing, then the letter and the rest. Counted as `throw_list_switches`.
+The Borg sends inventory letters too; its traces never stall there because
+it starts its next decision with Esc.
+
+Possible next steps: preferring the stack the Borg would choose when two
 stacks share a kind; putting floor items (`-`) and store wares into the
 same scheme.
 
@@ -420,9 +536,9 @@ java/run.sh RandomAgent -p 12 -s 3000
   same frontend for collection and for the agent; currently both use
   headless.
 - **Big-picture limit:** cloning from the screen alone can't fully match
-  the Borg, which reads game memory. The inventory, equipment and monster
-  list panels close most of the item gap; spells and other internal state
-  are still hidden. The visible-item list (`PW_ITEMLIST`) was left out for
+  the Borg, which reads game memory. The inventory, equipment, monster
+  list and spells panels close most of that gap; other internal state is
+  still hidden. The visible-item list (`PW_ITEMLIST`) was left out for
   now; adding it is one more entry in `ui_snapshot_panel_flags`.
 - **Borg notes on screen:** Borg warnings use `msg()` and can appear on the
   main screen's message line in the traces. This hasn't been measured.
@@ -438,9 +554,8 @@ java/run.sh RandomAgent -p 12 -s 3000
 1. **Commit** the Angband changes on a branch. Optionally split them into:
    the headless frontend + snapshot, the Borg trace, and the build wiring.
 2. **Full collection:** run `scripts/collect.sh -n 12 -t 4` for about 100M
-   decisions (~7.5 GB). Check `TraceStats` and the death log. Data
-   collected before the panels (v1, e.g. `data/20261116-095644`) can't be
-   read any more and can be deleted.
+   decisions (~8.7 GB). Check `TraceStats` and the death log. Only v3
+   traces (with the spells panel, 2026-11-19 on) can be read.
 3. **Fix the Borg stuck-prompt bug** in `src/borg/`. That's where the
    current commit work is anyway.
 4. ~~**Choose the action space**~~ **Done:** key sequences (section 4a).

@@ -5,8 +5,9 @@ import java.nio.ByteOrder;
 
 /**
  * One screen + panels + player status snapshot, matching angband/src/ui-snapshot.h.
- * Panels are off-screen sub-windows of the same size as the screen (inventory, equipment,
- * monster list); a panel is blank if the game had no such window.
+ * Panels have the size of the screen. The first three are off-screen sub-windows (inventory,
+ * equipment, monster list) and blank if the game had no such window; the spells panel is drawn
+ * from the game state (see {@link angband.training.spells.SpellPanel} for its layout).
  */
 public final class Snapshot {
     public static final int ROWS = 24;
@@ -14,8 +15,8 @@ public final class Snapshot {
     public static final int CELLS = ROWS * COLS;
     public static final int NSTATS = 16;
     /** Panel indices, see ui-snapshot.h. */
-    public static final int INVEN = 0, EQUIP = 1, MONLIST = 2, PANELS = 3;
-    public static final String[] PANEL_NAMES = {"inventory", "equipment", "monster list"};
+    public static final int INVEN = 0, EQUIP = 1, MONLIST = 2, SPELLS = 3, PANELS = 4;
+    public static final String[] PANEL_NAMES = {"inventory", "equipment", "monster list", "spells"};
     public static final int BYTES = NSTATS * 4 + 2 * 2 + (1 + PANELS) * CELLS * 3;
 
     // Indices into stats(), see ui-snapshot.h
