@@ -141,7 +141,9 @@ public final class BcPlay {
         Model model = Model.newInstance("bc", dev);
         model.setBlock(new BcPolicy());
         if (Files.isDirectory(path)) {
-            model.load(path, "bc");
+            // Pass the epoch explicitly: DJL's default lookup matches only 4-digit epochs (\d{4}).
+            long batch = BcTrain.latestBatch(path);
+            model.load(path, "bc", Map.of("epoch", String.valueOf(batch)));
         } else {
             Matcher m = Pattern.compile("(.+)-(\\d+)\\.params").matcher(path.getFileName().toString());
             if (!m.matches()) throw new IllegalArgumentException("expected a run directory or <prefix>-NNNN.params: " + path);

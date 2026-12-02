@@ -23,10 +23,15 @@ import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /**
  * Trains {@link BcPolicy} to reproduce the Borg's key sequences.
@@ -41,7 +46,7 @@ public final class BcTrain {
                 usage: BcTrain [options] <trace files or directories>...
                   --out DIR          output directory (default runs/bc-<timestamp>)
                   --device mps|cpu   (default mps)
-                  --decisions N      stop after N training decisions (default 10000000)
+                  --decisions N      stop after N more training decisions (default 10000000)
                   --lanes B          parallel trace streams per batch (default 32)
                   --steps T          decisions per lane per batch (default 32)
                   --lr X             Adam learning rate (default 3e-4)
@@ -50,7 +55,8 @@ public final class BcTrain {
                   --val-batches N    batches per validation run (default 50)
                   --val-percent P    files held out for validation (default 5)
                   --save-every N     batches between checkpoints (default 2000)
-                  --resume DIR       load the latest bc-*.params from DIR first
+                  --resume DIR       load the latest bc-*.params from DIR first and continue its
+                                     batch numbering (checkpoints, metrics.csv); Adam state is not kept
                   --seed S           (default 1)
                 """);
         System.exit(2);
@@ -91,6 +97,10 @@ public final class BcTrain {
             out = Path.of("runs", "bc-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
         }
         Files.createDirectories(out);
+        // The checkpoint name carries the batch count; continue from it so chunked runs keep one numbering.
+        long firstBatch = resume == null ? 0 : latestBatch(resume);
+        boolean csvHeader = firstBatch == 0 || Files.notExists(out.resolve("metrics.csv"));
+        seed += firstBatch;
 
         List<Path> all = BatchLoader.findTraces(roots);
         List<Path> trainFiles = BatchLoader.split(all, false, valPercent);
@@ -98,7 +108,9 @@ public final class BcTrain {
         if (trainFiles.isEmpty()) throw new IllegalArgumentException("no training trace files under " + roots);
         Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n"
                 + "train files (" + trainFiles.size() + "):\n" + join(trainFiles)
-                + "validation files (" + valFiles.size() + "):\n" + join(valFiles));
+                + "validation files (" + valFiles.size() + "):\n" + join(valFiles),
+                StandardOpenOption.CREATE, resume == null ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND,
+                StandardOpenOption.WRITE);
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         long batches = (decisions + (long) lanes * steps - 1) / ((long) lanes * steps);
@@ -109,14 +121,21 @@ public final class BcTrain {
             model.setBlock(new BcPolicy());
             if (resume != null) {
                 // Must happen before the trainer exists: it caches the parameter arrays.
-                model.load(resume, "bc");
-                System.out.println("resumed from " + resume + " batch " + model.getProperty("Epoch"));
+                // Pass the epoch explicitly: DJL's default lookup matches only 4-digit epochs (\d{4}).
+                model.load(resume, "bc", Map.of("epoch", String.valueOf(firstBatch)));
+                String loaded = model.getProperty("Epoch");
+                if (!String.valueOf(firstBatch).equals(loaded)) {
+                    throw new IllegalStateException("expected batch " + firstBatch + " from " + resume + ", got " + loaded);
+                }
+                System.out.println("resumed from " + resume + " batch " + loaded);
             }
             DefaultTrainingConfig config = new DefaultTrainingConfig(Loss.l2Loss()) // loss computed below
                     .optOptimizer(Optimizer.adam().optLearningRateTracker(Tracker.fixed(lr)).optClipGrad(1f).build())
                     .optDevices(new Device[] {dev});
             try (Trainer trainer = model.newTrainer(config);
-                    PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("metrics.csv")))) {
+                    PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("metrics.csv"),
+                            StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                            csvHeader ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND))) {
                 int L = ActionCodec.MAX_LEN, C = ObservationEncoder.CROP;
                 trainer.initialize(new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS),
                         new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS),
@@ -129,7 +148,7 @@ public final class BcTrain {
                 long params = 0;
                 for (Pair<String, Parameter> p : model.getBlock().getParameters()) params += p.getValue().getArray().size();
                 System.out.printf("parameters: %,d%n", params);
-                csv.println("batch,decisions,split,loss,token_acc,action_acc,first_key_acc,decisions_per_s");
+                if (csvHeader) csv.println("batch,decisions,split,loss,token_acc,action_acc,first_key_acc,decisions_per_s");
 
                 NDManager root = trainer.getManager();
                 Lanes train = new Lanes(root, lanes);
@@ -138,7 +157,8 @@ public final class BcTrain {
                 long start = System.nanoTime(), lastLog = start;
                 try (BatchLoader loader = new BatchLoader(trainFiles, lanes, steps, seed);
                         BatchLoader valLoader = valFiles.isEmpty() ? null : new BatchLoader(valFiles, lanes, steps, seed + 1)) {
-                    for (long b = 1; b <= batches; b++) {
+                    long lastBatch = firstBatch + batches;
+                    for (long b = firstBatch + 1; b <= lastBatch; b++) {
                         Batch batch = loader.next();
                         try (NDManager sub = root.newSubManager()) {
                             NDList nd = BatchTensors.toNDList(sub, batch);
@@ -159,20 +179,20 @@ public final class BcTrain {
                             m.decisions += batch.size();
                         }
 
-                        if (b % logEvery == 0 || b == batches) {
+                        if (b % logEvery == 0 || b == lastBatch) {
                             long now = System.nanoTime();
                             double rate = m.decisions * 1e9 / (now - lastLog);
                             long done = b * lanes * steps;
                             System.out.printf("batch %,d  decisions %,d  loss %.4f  token %.4f  action %.4f  first-key %.4f"
-                                            + "  %,.0f dec/s  epoch %d  %s%n", b, done, m.loss(), m.tokenAcc(),
-                                    m.actionAcc(), m.firstAcc(), rate, loader.epoch(), elapsed(start));
+                                            + "  %,.0f dec/s  epoch %d  rss %.1fG  %s%n", b, done, m.loss(), m.tokenAcc(),
+                                    m.actionAcc(), m.firstAcc(), rate, loader.epoch(), rssGb(), elapsed(start));
                             csv.printf("%d,%d,train,%.5f,%.5f,%.5f,%.5f,%.0f%n", b, done, m.loss(), m.tokenAcc(),
                                     m.actionAcc(), m.firstAcc(), rate);
                             csv.flush();
                             m = new Metrics();
                             lastLog = now;
                         }
-                        if (valLoader != null && (b % valEvery == 0 || b == batches)) {
+                        if (valLoader != null && (b % valEvery == 0 || b == lastBatch)) {
                             Metrics v = validate(trainer, valLoader, val, valBatches);
                             System.out.printf("  validation  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
                                     v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
@@ -181,7 +201,7 @@ public final class BcTrain {
                             csv.flush();
                             lastLog = System.nanoTime();
                         }
-                        if (b % saveEvery == 0 || b == batches) {
+                        if (b % saveEvery == 0 || b == lastBatch) {
                             model.setProperty("Epoch", String.valueOf(b));
                             model.save(out, "bc");
                             System.out.println("  saved " + out.resolve(String.format("bc-%04d.params", b)));
@@ -297,6 +317,32 @@ public final class BcTrain {
         double tokenAcc() { return correct / Math.max(tokens, 1); }
         double actionAcc() { return actionsOk / Math.max(actions, 1); }
         double firstAcc() { return firstOk / Math.max(actions, 1); }
+    }
+
+    /** Batch count in the newest bc-N.params of a run directory. */
+    static long latestBatch(Path dir) throws IOException {
+        Pattern p = Pattern.compile("bc-(\\d+)\\.params");
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.map(f -> p.matcher(f.getFileName().toString())).filter(Matcher::matches)
+                    .mapToLong(m -> Long.parseLong(m.group(1))).max()
+                    .orElseThrow(() -> new IllegalArgumentException("no bc-*.params in " + dir));
+        }
+    }
+
+    /** Resident memory of this process in GB (MPS and libtorch memory is native, not Java heap); -1 if unknown. */
+    private static double rssGb() {
+        try {
+            Process ps = new ProcessBuilder("ps", "-o", "rss=", "-p", String.valueOf(ProcessHandle.current().pid()))
+                    .redirectErrorStream(true).start();
+            String line = new String(ps.getInputStream().readAllBytes()).trim();
+            ps.waitFor();
+            return Long.parseLong(line) / 1024.0 / 1024.0;
+        } catch (IOException | NumberFormatException e) {
+            return -1;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return -1;
+        }
     }
 
     private static String elapsed(long start) {

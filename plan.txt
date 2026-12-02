@@ -1,0 +1,37 @@
+Other training / model issues
+Not actually a larger model: BcPolicy has remained fixed at 7,097,245 parameters (HIDDEN = 512, PANEL_OUT = 256, DECODER = 256).
+Fixed learning rate plateau: In the genuine run (1 → 1,840,000), validation loss had already flattened around 0.154–0.157 from batch 1,200,000 onward because BcTrain uses a constant lr = 3e-4 with no decay. Even after fixing checkpoint loading, restarting the JVM every 20M decisions also wipes Adam's momentum/variance states at full lr = 3e-4.
+Borg ceiling in your dataset (data/20261119-213357, 244M decisions, 1,904 deaths):
+Borg mean max depth: 17.65 (median 13, max 99); mean clvl 15.3 (median 11).
+Borg depth-0 death rate: 1.1% (vs 8.5–9.5% on bc-8000).
+So the dataset itself is healthy and rich — the bottleneck has been loading bc-8000 plus the structural gaps below.
+3. Structural pain points: shopping, wear/weapons, and town exploration
+Even after you evaluate bc-1840000.params, inspecting the code and recorded games highlights concrete structural flaws in the exact three areas you suspected:
+
+A. Shopping (biggest active bug + representation gap)
+Store loop trap (play-20261129-165937: 114/200 games stuck, 57%):
+Recorded games (game-001, game-003) repeatedly stand on a shop door (5), emit sp<Enter><Enter><Esc><Esc><Esc><Esc><Esc><Esc> (exits the store without buying anything), then press 5 to re-enter the same shop until stuck = 300.
+BcPlay's --escape-after check never rescues this because alternating between the town screen and store screen changes s.chars() every step (unchanged resets to 0), even though turn never advances.
+ItemActions.java store bug (line 109):
+In Angband 4.2, SHOP_MENU_ITEMS is "acfhjmnoqruvyz..." — s is not a store ware letter; s is always store_sell.
+ItemActions.scan() has if (c != 's' || (i + 1 < n && k[i + 1] == 'p')) break;. At decode step len == 1 after s, i + 1 < n is false, so it treats s as sell (blocking any recognized inventory letter at slot p, while letting sp through when slot p is empty or unrecognized).
+Store wares are neither symbolized nor row-encoded:
+Inventory, equipment, monster list, and spells get panelRowNet (1×3 horizontal convolutions keeping all 24 rows crisp and separate).
+Store wares only appear on the main screen, which goes through screenNet (Conv2d with two stride=(2,2) layers: height 24 → 12 → 6). Four store lines are mashed into a single vertical feature row, and store ware letters aren't masked to items that actually exist or are affordable.
+B. Upgrading wear and weapons
+Bonuses, egos, and artifacts are thrown away at action resolution (ItemCatalog.java + ItemActions.java):
+ItemCatalog.parse() strips dice, (+hit,+dam), [AC,+bonus], ego suffixes, and artifact names down to the base kind (Long Sword, Cloak).
+When the model outputs w <Long Sword>, Pack.find() always picks the first slot alphabetically — never the better enchanted/ego copy.
+No wearable mask on w (ItemActions.java:352-358):
+w falls into default -> inventory, so every item in the pack is allowed. In the recorded runs the agent literally tries w <Holy Book of Prayers> and repeatedly re-wields torches/cloaks.
+Extreme compression bottleneck in BcPolicy (line 54-55):
+All 4 panels × 24 rows × 48 dims (4,608 floats) are projected through a single Linear layer down to 256 floats (panelHead). Comparing exact numeric bonuses in equipment row 0 against inventory row 14 through that bottleneck — when ~87% of training loss is single-key movement — is very hard.
+Hidden item properties:
+The Borg evaluates gear using borg_power() directly from game memory (full resists, slays, blows/round, spell-fail encumbrance). Much of that is absent from the 1-line inventory summary (only visible via I inspect).
+C. Town exploration
+32-step gradient horizon (BcTrain --steps 32) vs multi-shop town routes:
+Town shop positions (1–8) and stairs (>) are randomized per game. The Borg keeps internal memory of visited shops and shop inventories (borg_shops[]) and pathfinds via full-level Dijkstra flow maps (borg_flow).
+With steps = 32 truncated BPTT, gradients never backpropagate across a full town trip (60–150 decisions), and screenNet downsamples the 24×80 map 4× vertically and horizontally.
+Action imbalance & exposure bias:
+~87% of trace records are single-key movement. Rare critical actions (buying essentials, wielding upgrades, avoiding town battle-scarred veteran / mean-looking mercenary) get drowned out in unweighted cross-entropy, and pure BC has no recovery examples once it drifts off the Borg's trajectory (hence low temperature 0.2 making loops much worse).
+
