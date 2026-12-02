@@ -3,6 +3,10 @@ package angband.training.bc;
 import angband.training.AngbandEnv;
 import angband.training.Keys;
 import angband.training.Snapshot;
+import angband.training.gear.GearCatalog;
+import angband.training.gear.GearCatalog.GearItem;
+import angband.training.gear.GearEvaluator;
+import angband.training.gear.GearProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
 
@@ -89,21 +93,29 @@ public final class BcPlay {
                   --record-screens N screens kept before the end of a recorded game (default 300)
                   --fixed            play Human Warriors instead of random characters
                   --no-auto-study    let the model learn spells itself instead of studying automatically
+                  --gear-model PATH  optional GearScorer run dir or gear-NNNN.params to pick best/worst
+                                     copy on w/d/s and block downgrades
+                  --auto-wield       with --gear-model, automatically wield clear upgrades in pack
+                  --wield-margin X   minimum score gain for --auto-wield (default 0.75)
                   --seed S           (default 1)
                 """);
         System.exit(2);
     }
 
     public static void main(String[] args) throws Exception {
-        Path modelPath = null, out = null, angband = Path.of("../angband");
+        Path modelPath = null, gearModelPath = null, out = null, angband = Path.of("../angband");
         int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
         double temperature = 1.0;
+        float wieldMargin = 0.75f;
         String device = "mps";
-        boolean fixed = false, autoStudy = true;
+        boolean fixed = false, autoStudy = true, autoWield = false;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--model" -> modelPath = Path.of(args[++i]);
+                case "--gear-model" -> gearModelPath = Path.of(args[++i]);
+                case "--auto-wield" -> autoWield = true;
+                case "--wield-margin" -> wieldMargin = Float.parseFloat(args[++i]);
                 case "--games" -> games = Integer.parseInt(args[++i]);
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
@@ -130,9 +142,11 @@ public final class BcPlay {
         Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n");
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
-        try (Model model = loadModel(modelPath, dev)) {
-            new BcPlay(model, angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
-                    recordScreens, fixed, autoStudy, seed).run();
+        try (Model model = loadModel(modelPath, dev);
+             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, dev) : null) {
+            if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, autoWield, wieldMargin);
+            new BcPlay(model, gear, autoWield, wieldMargin, angband, out, games, parallel, maxActions, stuck, escapeAfter,
+                    temperature, record, recordScreens, fixed, autoStudy, seed).run();
         }
     }
 
@@ -155,6 +169,9 @@ public final class BcPlay {
 
     private final Model model;
     private final BcPolicy policy;
+    private final GearEvaluator gear;
+    private final boolean autoWield;
+    private final float wieldMargin;
     private final Path angband, out;
     private final int games, parallel, maxActions, stuck, escapeAfter, record, recordScreens;
     private final double temperature;
@@ -164,11 +181,14 @@ public final class BcPlay {
     private final List<Game> finished = new ArrayList<>();
     private int started;
 
-    private BcPlay(Model model, Path angband, Path out, int games, int parallel, int maxActions, int stuck,
-            int escapeAfter, double temperature, int record, int recordScreens, boolean fixed, boolean autoStudy,
-            long seed) {
+    private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin, Path angband, Path out,
+            int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
+            int recordScreens, boolean fixed, boolean autoStudy, long seed) {
         this.model = model;
         this.policy = (BcPolicy) model.getBlock();
+        this.gear = gear;
+        this.autoWield = autoWield && gear != null;
+        this.wieldMargin = wieldMargin;
         this.angband = angband;
         this.out = out;
         this.games = games;
@@ -398,11 +418,23 @@ public final class BcPlay {
         ItemActions.Resolved resolved = ItemActions.resolve(s.screen, action);
         int[] keys = resolved.keys();
         if (Arrays.stream(action).anyMatch(ItemActions::isItem)) g.itemActions++;
+        String gearNote = null;
+        if (gear != null && resolved.ok()) {
+            GearAdjust adj = adjustGearAction(s.screen, action, keys);
+            if (adj != null) {
+                keys = adj.keys;
+                gearNote = adj.note;
+                if (adj.blocked) g.gearBlocked++;
+                else if (adj.repicked) g.gearRepicked++;
+            }
+        }
         g.before(s.screen, keys == action ? described : described + " -> " + ActionCodec.describe(keys));
         if (!resolved.ok()) {
             g.unresolved++;
             g.note("item not found (" + resolved.note() + "); sending Esc");
             keys = new int[] {Keys.ESCAPE};
+        } else if (gearNote != null) {
+            g.note(gearNote);
         } else if (resolved.substitutions() > 0) {
             g.substitutions += resolved.substitutions();
             g.spellSubstitutions += resolved.spellSubstitutions();
@@ -417,6 +449,7 @@ public final class BcPlay {
                 g.unchanged = 0;
             }
             if (autoStudy && !s.screen.isDead()) study(s);
+            if (autoWield && !s.screen.isDead()) autoWield(s);
         } catch (IOException e) {
             g.outcome = "crashed";
             g.cause = e.getMessage();
@@ -476,8 +509,184 @@ public final class BcPlay {
 
     /** Actions to wait after a study attempt that taught nothing (e.g. too dark, no light). */
     private static final int STUDY_RETRY_AFTER = 50;
+    private static final int WIELD_RETRY_AFTER = 25;
+    private static final float BLOCK_DOWNGRADE_MARGIN = 0.15f;
     private static final Pattern STUDY = Pattern.compile("Study \\((\\d+)\\)");
     private static final Pattern MENU_LETTER = Pattern.compile("(?<=^|\\s)([a-zA-Z])\\) ");
+
+    private record GearAdjust(int[] keys, boolean blocked, boolean repicked, String note) {}
+
+    /**
+     * Uses {@link GearEvaluator} to improve item-letter resolution for wearable items:
+     * <ul>
+     *   <li>on {@code w <kind>}: picks the highest-scoring copy of that kind in the pack, appends
+     *       the best ring slot if needed, and blocks swaps that do not beat the currently equipped
+     *       item (stops downgrades and torch/cloak re-wield loops);</li>
+     *   <li>on {@code d <kind>} or store {@code s <kind>} with multiple copies: picks the
+     *       lowest-scoring copy so better enchanted/ego/artifact copies are kept.</li>
+     * </ul>
+     */
+    private GearAdjust adjustGearAction(Snapshot sc, int[] symbolic, int[] resolvedKeys) {
+        if (symbolic.length != resolvedKeys.length) return null;
+        boolean store = ItemActions.inStore(sc);
+        List<ItemActions.Selection> sels = ItemActions.selections(symbolic, store);
+        if (sels.isEmpty()) return null;
+        ItemCatalog ic = ItemCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        ItemActions.Pack pack = ItemActions.Pack.of(sc);
+
+        for (ItemActions.Selection x : sels) {
+            if (x.source() != ItemActions.Source.INVENTORY || !ItemActions.isItem(symbolic[x.pos()])) continue;
+            int id = ItemActions.itemId(symbolic[x.pos()]);
+            if (!ic.isWearable(id)) continue;
+            int cmd = symbolic[x.command()];
+            if (cmd != 'w' && cmd != 'd' && !(store && cmd == 's')) continue;
+
+            List<Integer> letters = pack.findAll(ItemActions.Source.INVENTORY, id);
+            if (letters.isEmpty()) continue;
+
+            List<Integer> validLetters = new ArrayList<>();
+            List<GearItem> items = new ArrayList<>();
+            for (int letter : letters) {
+                String line = invLine(sc, letter);
+                GearItem gi = line != null ? gc.parse(line) : null;
+                if (gi != null) {
+                    validLetters.add(letter);
+                    items.add(gi);
+                }
+            }
+            if (items.isEmpty()) continue;
+
+            if (cmd == 'w') {
+                // Score every matching copy against what's currently worn in its slot
+                int bestIdx = -1;
+                GearEvaluator.UpgradeResult bestUp = null;
+                for (int i = 0; i < items.size(); i++) {
+                    GearItem gi = items.get(i);
+                    if (gi.unknown || gi.isDigger()) continue; // allow probing unknown items or digging
+                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(sc, gi);
+                    if (bestUp == null || up.delta() > bestUp.delta()) {
+                        bestUp = up;
+                        bestIdx = i;
+                    }
+                }
+                if (bestUp == null) continue;
+                GearItem bestItem = items.get(bestIdx);
+                int bestLetter = validLetters.get(bestIdx);
+                if (bestUp.delta() <= BLOCK_DOWNGRADE_MARGIN) {
+                    return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
+                            String.format("gear-scorer blocked w %s (delta %+.2f)", bestItem.raw, bestUp.delta()));
+                }
+                boolean changed = bestLetter != resolvedKeys[x.pos()];
+                int[] out = changed ? resolvedKeys.clone() : resolvedKeys;
+                out[x.pos()] = bestLetter;
+                if (changed) {
+                    return new GearAdjust(out, false, true,
+                            String.format("gear-scorer picked (%c) %s (delta %+.2f)", (char) bestLetter, bestItem.raw, bestUp.delta()));
+                }
+            } else if (items.size() > 1) {
+                // Drop or sell: when multiple copies share a base kind, pick the lowest-scoring one
+                int worstIdx = 0;
+                float worstScore = Float.POSITIVE_INFINITY;
+                for (int i = 0; i < items.size(); i++) {
+                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(sc, items.get(i));
+                    if (up.newScore() < worstScore) {
+                        worstScore = up.newScore();
+                        worstIdx = i;
+                    }
+                }
+                int worstLetter = validLetters.get(worstIdx);
+                if (worstLetter != resolvedKeys[x.pos()]) {
+                    int[] out = resolvedKeys.clone();
+                    out[x.pos()] = worstLetter;
+                    // Also update any matching inscription slot earlier in "{<item>...<Enter>d<item>"
+                    for (ItemActions.Selection prev : sels) {
+                        if (prev.pos() != x.pos() && prev.source() == ItemActions.Source.INVENTORY
+                                && symbolic[prev.pos()] == symbolic[x.pos()]) {
+                            out[prev.pos()] = worstLetter;
+                        }
+                    }
+                    return new GearAdjust(out, false, true,
+                            String.format("gear-scorer %c picked worst (%c) %s (score %+.2f)",
+                                    (char) cmd, (char) worstLetter, items.get(worstIdx).raw, worstScore));
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Proactively wields a known, non-cursed, non-digger wearable item from the pack when it
+     * clearly beats what is currently equipped ({@code delta > wieldMargin}, or {@code > 0} into
+     * an empty slot). Mirrors {@link #study(Slot)}.
+     */
+    private void autoWield(Slot s) throws IOException {
+        Game g = s.game;
+        Snapshot sc = s.screen;
+        if (g.actions < g.nextWieldAt || !waitsForCommand(sc) || ItemActions.inStore(sc)) return;
+        if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return;
+
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = gc.parseEquipment(sc);
+        GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
+
+        int bestLetter = 0;
+        GearItem bestItem = null;
+        GearEvaluator.UpgradeResult bestUp = null;
+        for (int y = 1; y < Snapshot.ROWS; y++) {
+            String r = sc.panelRow(Snapshot.INVEN, y);
+            char c = r.charAt(0);
+            if (r.charAt(1) != ')' || c >= 128 || !Character.isLetter(c)) continue;
+            GearItem gi = gc.parse(r.substring(3));
+            if (gi == null || gi.unknown || gi.cursed || gi.isDigger()) continue;
+            if (gi.slot == GearProps.SLOT_LIGHT) {
+                GearItem curLight = eq[GearProps.EQ_LIGHT];
+                boolean sameLight = curLight.present && curLight.kindId == gi.kindId
+                        && curLight.egoId == gi.egoId && curLight.artId == gi.artId;
+                if (sameLight && curLight.fuelTurns >= 500) continue;
+            }
+            GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
+            boolean emptyTarget = !eq[up.eqSlot()].present;
+            float threshold = emptyTarget ? 0.0f : wieldMargin;
+            if (up.delta() > threshold && (bestUp == null || up.delta() > bestUp.delta())) {
+                bestUp = up;
+                bestItem = gi;
+                bestLetter = c;
+            }
+        }
+        if (bestItem == null) return;
+
+        int turnBefore = sc.stat(Snapshot.TURN);
+        StringBuilder keys = new StringBuilder().append('w').append((char) bestLetter);
+        sc = s.env.step('w', bestLetter);
+        if (sc.row(0).contains("Replace which ring")) {
+            char ringLetter = GearProps.EQUIP_LETTERS[bestUp.eqSlot()];
+            keys.append(ringLetter);
+            sc = s.env.step(ringLetter);
+        }
+        if (!waitsForCommand(sc) && !sc.isDead() && sc.row(0).matches(".*(which|Really|Inven:|Equip:|ESC).*")) {
+            keys.append("<Esc>");
+            sc = s.env.step(Keys.ESCAPE);
+        }
+        s.screen = sc;
+        g.observe(sc);
+        if (sc.stat(Snapshot.TURN) != turnBefore) {
+            g.autoWielded++;
+            g.note(String.format("auto-wield %s (%s, delta %+.2f): %s",
+                    keys, bestItem.raw, bestUp.delta(), sc.row(0).strip()));
+        } else {
+            g.nextWieldAt = g.actions + WIELD_RETRY_AFTER;
+            g.note(String.format("auto-wield %s did not equip (%s): %s", keys, bestItem.raw, sc.row(0).strip()));
+        }
+    }
+
+    private static String invLine(Snapshot s, int letter) {
+        for (int y = 1; y < Snapshot.ROWS; y++) {
+            String r = s.panelRow(Snapshot.INVEN, y);
+            if (r.charAt(0) == letter && r.charAt(1) == ')') return r.substring(3).strip();
+        }
+        return null;
+    }
 
     /**
      * Learns a spell if the game shows that one can be learned and is waiting for a command:
@@ -601,7 +810,8 @@ public final class BcPlay {
     private final class Game {
         static final String CSV_HEADER = "game,race,class,outcome,actions,game_turns,max_depth,max_clvl,max_exp,gold,"
                 + "frozen_actions,escapes,directions_sent,directions_dropped,truncated,item_actions,item_substitutions,"
-                + "items_not_found,spell_substitutions,throw_list_switches,spells_studied,study_failed,seconds,cause";
+                + "items_not_found,spell_substitutions,throw_list_switches,spells_studied,study_failed,"
+                + "gear_blocked,gear_repicked,auto_wielded,seconds,cause";
         final int id;
         final String race, cls;
         final long startNanos = System.nanoTime();
@@ -610,6 +820,7 @@ public final class BcPlay {
         char[] lastChars;
         int directionsSent, directionsDropped, truncated, itemActions, substitutions, unresolved;
         int studied, studyFailed, nextStudyAt, spellSubstitutions, throwSwitches;
+        int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
         String outcome, cause = "", lastMessage = "";
         long seconds;
         final PrintWriter keyLog;
@@ -690,7 +901,8 @@ public final class BcPlay {
                     String.valueOf(maxExp), String.valueOf(gold), String.valueOf(frozenTotal), String.valueOf(escapes),
                     String.valueOf(directionsSent), String.valueOf(directionsDropped), String.valueOf(truncated),
                     String.valueOf(itemActions), String.valueOf(substitutions), String.valueOf(unresolved),
-                    String.valueOf(spellSubstitutions), String.valueOf(throwSwitches), String.valueOf(studied), String.valueOf(studyFailed), String.valueOf(seconds), quote(cause));
+                    String.valueOf(spellSubstitutions), String.valueOf(throwSwitches), String.valueOf(studied), String.valueOf(studyFailed),
+                    String.valueOf(gearBlocked), String.valueOf(gearRepicked), String.valueOf(autoWielded), String.valueOf(seconds), quote(cause));
         }
 
         String summaryLine() {
@@ -728,6 +940,11 @@ public final class BcPlay {
         if (autoStudy) {
             sb.append(String.format("auto-study: spells learned %,d, attempts that learned nothing %,d%n",
                     g.stream().mapToLong(x -> x.studied).sum(), g.stream().mapToLong(x -> x.studyFailed).sum()));
+        }
+        if (gear != null) {
+            sb.append(String.format("gear-scorer: downgrades blocked %,d, copies repicked %,d, auto-wielded %,d%n",
+                    g.stream().mapToLong(x -> x.gearBlocked).sum(), g.stream().mapToLong(x -> x.gearRepicked).sum(),
+                    g.stream().mapToLong(x -> x.autoWielded).sum()));
         }
         Map<String, Integer> causes = new HashMap<>();
         for (Game x : g) if ("died".equals(x.outcome)) causes.merge(x.cause, 1, Integer::sum);

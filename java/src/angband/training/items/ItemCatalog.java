@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,6 +35,13 @@ public final class ItemCatalog {
     private static final Map<String, Integer> USE_COMMAND = Map.of(
             "potion", (int) 'q', "scroll", (int) 'r', "staff", (int) 'u', "wand", (int) 'a',
             "rod", (int) 'z', "food", (int) 'E', "mushroom", (int) 'E');
+
+    /** Item types that can be worn or wielded ('w'), matching Angband's tval_is_wearable() / wield_slot(). */
+    private static final Set<String> WEARABLE_TYPES = Set.of(
+            "bow", "digger", "hafted", "polearm", "sword",
+            "boots", "gloves", "helm", "crown", "shield", "cloak",
+            "soft armor", "hard armor", "dragon armor",
+            "light", "amulet", "ring");
 
     private static final Pattern WEIGHT = Pattern.compile("\\s+\\d+\\.\\d lb\\s*$");
     private static final Pattern INSCRIPTION = Pattern.compile("\\s*\\{[^}]*(\\}|$)");
@@ -196,6 +204,11 @@ public final class ItemCatalog {
     /** The key that uses an item of this type (q, r, u, a, z, E), or 0 if there is none. */
     public int useCommand(int id) {
         return USE_COMMAND.getOrDefault(types[id], 0);
+    }
+
+    /** True if an item of this type can be worn or wielded ('w'). */
+    public boolean isWearable(int id) {
+        return WEARABLE_TYPES.contains(types[id]);
     }
 
     /**

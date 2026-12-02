@@ -10,11 +10,11 @@ import ai.djl.training.ParameterStore;
 import ai.djl.util.PairList;
 
 /** Lookup table from INT64 ids [...] to vectors [..., dim]. */
-final class IdEmbedding extends AbstractBlock {
+public final class IdEmbedding extends AbstractBlock {
     private final int vocab, dim;
     private final Parameter weight;
 
-    IdEmbedding(int vocab, int dim) {
+    public IdEmbedding(int vocab, int dim) {
         this.vocab = vocab;
         this.dim = dim;
         weight = addParameter(Parameter.builder().setName("weight").setType(Parameter.Type.WEIGHT).build());

@@ -33,9 +33,9 @@ import java.util.List;
  * to a known item kind stay letters too.
  *
  * <p>{@link #available} gives the item masks for sampling. Besides keeping to items that are
- * there, they keep the player's own spell books: cast and study ('m', 'G') only take books the
- * class casts from, throw and ignore ('v', 'k') never take them, and drop and sell ('d', 's')
- * only take spare copies.
+ * there, they keep to items the command accepts: wear/wield ('w') only takes wearable kinds,
+ * cast and study ('m', 'G') only take books the class casts from, throw and ignore ('v', 'k')
+ * never take the class's own books, and drop and sell ('d', 's') only take spare copies of them.
  */
 public final class ItemActions {
 
@@ -264,6 +264,8 @@ public final class ItemActions {
                 int c = cat.useCommand(got);
                 if (c == 0) return failed(keys, "can't " + Keys.describe(cmd) + " " + cat.name(got));
                 if (c != cmd) edits.add(new Edit(x.command, x.command + 1, new int[] {c}));
+            } else if (cmd == 'w' && !cat.isWearable(got)) {
+                return failed(keys, "can't wield " + cat.name(got));
             }
             if (got != id) {
                 subs++;
@@ -326,6 +328,7 @@ public final class ItemActions {
      * @param inventory items in the inventory
      * @param usable items a use command can take: usable kinds in the inventory, or with a
      *        substitute there or a spell substitute that can be cast
+     * @param wearable wearable/wieldable items in the inventory ('w')
      * @param books spell books in the inventory that cast and study can take: the class's own
      *        books, or any book for a class without spells or an unknown class
      * @param anyBooks spell books in the inventory (browse)
@@ -333,23 +336,25 @@ public final class ItemActions {
      * @param droppable inventory items except the last copy of a class book (drop, sell)
      * @param quiver ammo in the quiver
      * @param fireable ammo in the quiver or with a substitute there
+     * @param wearableQuiver wearable/wieldable items in the quiver ('w|', e.g. throwing weapons)
      * @param spells the spells panel, for the spell letter after "m" + book
      */
-    public record Available(boolean store, Pack pack, boolean[] inventory, boolean[] usable, boolean[] books,
-            boolean[] anyBooks, boolean[] unthrowable, boolean[] droppable, boolean[] quiver, boolean[] fireable,
-            SpellPanel.Spells spells) {
+    public record Available(boolean store, Pack pack, boolean[] inventory, boolean[] usable, boolean[] wearable,
+            boolean[] books, boolean[] anyBooks, boolean[] unthrowable, boolean[] droppable, boolean[] quiver,
+            boolean[] fireable, boolean[] wearableQuiver, SpellPanel.Spells spells) {
         /** Items that may follow these keys of an action: null unless an item prompt is next. */
         public boolean[] after(int[] keys, int len) {
             Selection x = expected(keys, len, store);
             if (x == null) return null;
             int cmd = keys[x.command()];
             return switch (x.source()) {
-                case QUIVER -> cmd == 'f' ? fireable : quiver;
+                case QUIVER -> cmd == 'f' ? fireable : cmd == 'w' ? wearableQuiver : quiver;
                 case INVENTORY -> {
                     if (store) yield cmd == 's' ? droppable : inventory;
                     if (cmd >= 0x80) yield inventory;
                     if (USE_COMMANDS.indexOf(cmd) >= 0) yield usable;
                     yield switch (cmd) {
+                        case 'w' -> wearable;
                         case 'm', 'G' -> books;
                         case 'b' -> anyBooks;
                         case 'v', 'k' -> unthrowable;
@@ -410,7 +415,8 @@ public final class ItemActions {
         boolean[] inv = present(pack.inventory), quiver = present(pack.quiver);
         int n = cat.size();
         SpellPanel.Spells spells = SpellPanel.spells(s);
-        boolean[] usable = withSubstitutes(inv), books = new boolean[n], anyBooks = new boolean[n];
+        boolean[] usable = withSubstitutes(inv), wearable = new boolean[n], wearableQuiver = new boolean[n];
+        boolean[] books = new boolean[n], anyBooks = new boolean[n];
         boolean[] unthrowable = inv.clone(), droppable = inv.clone();
         boolean castsFromAny = false;
         int[] copies = new int[n];
@@ -425,6 +431,8 @@ public final class ItemActions {
                     }
                 }
             }
+            wearable[id] = inv[id] && cat.isWearable(id);
+            wearableQuiver[id] = quiver[id] && cat.isWearable(id);
             anyBooks[id] = inv[id] && cat.type(id).endsWith(" book");
             boolean own = cat.isClassBook(cls, id);
             castsFromAny |= own;
@@ -435,8 +443,8 @@ public final class ItemActions {
             }
         }
         if (!castsFromAny) books = anyBooks;
-        return new Available(inStore(s), pack, inv, usable, books, anyBooks, unthrowable, droppable, quiver,
-                withSubstitutes(quiver), spells);
+        return new Available(inStore(s), pack, inv, usable, wearable, books, anyBooks, unthrowable, droppable, quiver,
+                withSubstitutes(quiver), wearableQuiver, spells);
     }
 
     private static boolean[] present(int[] slots) {
@@ -536,6 +544,18 @@ public final class ItemActions {
             for (int c = 'a'; c <= 'z'; c++) if (inventory[c] == id) return c;
             for (int c = 'A'; c <= 'Z'; c++) if (inventory[c] == id) return c;
             return 0;
+        }
+
+        /** All letters or quiver digits matching this item kind, in pack order. */
+        public List<Integer> findAll(Source src, int id) {
+            List<Integer> out = new ArrayList<>();
+            if (src == Source.QUIVER) {
+                for (int i = 0; i < quiver.length; i++) if (quiver[i] == id) out.add('0' + i);
+                return out;
+            }
+            for (int c = 'a'; c <= 'z'; c++) if (inventory[c] == id) out.add(c);
+            for (int c = 'A'; c <= 'Z'; c++) if (inventory[c] == id) out.add(c);
+            return out;
         }
     }
 }
