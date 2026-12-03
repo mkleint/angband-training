@@ -4,11 +4,14 @@ import angband.training.AngbandEnv;
 import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.gear.GearCatalog;
+import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearEvaluator;
 import angband.training.gear.GearProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
+import angband.training.store.StoreController;
+import angband.training.store.StoreScreen;
 
 import ai.djl.Device;
 import ai.djl.Model;
@@ -97,16 +100,19 @@ public final class BcPlay {
                                      copy on w/d/s and block downgrades
                   --auto-wield       with --gear-model, automatically wield clear upgrades in pack
                   --wield-margin X   minimum score gain for --auto-wield (default 0.75)
+                  --store-model PATH optional StoreController run dir or store-NNNN.params to handle
+                                     buying, selling and exiting inside stores
+                  --leave-bias X     logit bias added to LEAVE in --store-model (default 0.0)
                   --seed S           (default 1)
                 """);
         System.exit(2);
     }
 
     public static void main(String[] args) throws Exception {
-        Path modelPath = null, gearModelPath = null, out = null, angband = Path.of("../angband");
+        Path modelPath = null, gearModelPath = null, storeModelPath = null, out = null, angband = Path.of("../angband");
         int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
         double temperature = 1.0;
-        float wieldMargin = 0.75f;
+        float wieldMargin = 0.75f, leaveBias = 0.0f;
         String device = "mps";
         boolean fixed = false, autoStudy = true, autoWield = false;
         long seed = 1;
@@ -116,6 +122,8 @@ public final class BcPlay {
                 case "--gear-model" -> gearModelPath = Path.of(args[++i]);
                 case "--auto-wield" -> autoWield = true;
                 case "--wield-margin" -> wieldMargin = Float.parseFloat(args[++i]);
+                case "--store-model" -> storeModelPath = Path.of(args[++i]);
+                case "--leave-bias" -> leaveBias = Float.parseFloat(args[++i]);
                 case "--games" -> games = Integer.parseInt(args[++i]);
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
@@ -143,10 +151,12 @@ public final class BcPlay {
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         try (Model model = loadModel(modelPath, dev);
-             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, dev) : null) {
+             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, dev) : null;
+             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, dev) : null) {
             if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, autoWield, wieldMargin);
-            new BcPlay(model, gear, autoWield, wieldMargin, angband, out, games, parallel, maxActions, stuck, escapeAfter,
-                    temperature, record, recordScreens, fixed, autoStudy, seed).run();
+            if (storeCtrl != null) System.out.printf("store model %s (leave-bias=%.2f)%n", storeModelPath, leaveBias);
+            new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, games, parallel,
+                    maxActions, stuck, escapeAfter, temperature, record, recordScreens, fixed, autoStudy, seed).run();
         }
     }
 
@@ -172,6 +182,8 @@ public final class BcPlay {
     private final GearEvaluator gear;
     private final boolean autoWield;
     private final float wieldMargin;
+    private final StoreController storeCtrl;
+    private final float leaveBias;
     private final Path angband, out;
     private final int games, parallel, maxActions, stuck, escapeAfter, record, recordScreens;
     private final double temperature;
@@ -181,7 +193,8 @@ public final class BcPlay {
     private final List<Game> finished = new ArrayList<>();
     private int started;
 
-    private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin, Path angband, Path out,
+    private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
+            StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
             int recordScreens, boolean fixed, boolean autoStudy, long seed) {
         this.model = model;
@@ -189,6 +202,8 @@ public final class BcPlay {
         this.gear = gear;
         this.autoWield = autoWield && gear != null;
         this.wieldMargin = wieldMargin;
+        this.storeCtrl = storeCtrl;
+        this.leaveBias = leaveBias;
         this.angband = angband;
         this.out = out;
         this.games = games;
@@ -336,8 +351,14 @@ public final class BcPlay {
             float[] l = logits.toFloatArray();
             for (int i = 0; i < p; i++) {
                 if (done[i]) continue;
-                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]),
-                        avail[i].blockedLetters(prefix[i], len[i]));
+                boolean[] blocked = avail[i].blockedLetters(prefix[i], len[i]);
+                if (k == 0 && storeCtrl != null && slots[i].game.justExitedStore(slots[i].screen)) {
+                    // Block stay-still/re-enter ('5', ',', Enter) on a shop door we just finished with
+                    if (blocked == null) blocked = new boolean[128];
+                    blocked['5'] = true;
+                    blocked[','] = true;
+                }
+                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked);
                 if (t == ActionCodec.EOS) {
                     done[i] = true;
                 } else {
@@ -411,6 +432,17 @@ public final class BcPlay {
     private void act(Slot s, int[] action) {
         Game g = s.game;
         if (g == null) return;
+        if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
+            try {
+                handleStore(s);
+                if (autoStudy && !s.screen.isDead()) study(s);
+                if (autoWield && !s.screen.isDead()) autoWield(s);
+            } catch (IOException e) {
+                g.outcome = "crashed";
+                g.cause = e.getMessage();
+            }
+            return;
+        }
         String described = ActionCodec.describe(action);
         synchronized (actionCounts) {
             actionCounts.merge(described, 1, Integer::sum);
@@ -448,6 +480,7 @@ public final class BcPlay {
                 g.escapes++;
                 g.unchanged = 0;
             }
+            if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
             if (autoStudy && !s.screen.isDead()) study(s);
             if (autoWield && !s.screen.isDead()) autoWield(s);
         } catch (IOException e) {
@@ -680,6 +713,81 @@ public final class BcPlay {
         }
     }
 
+    private static final int MAX_STORE_TX = 25;
+
+    /**
+     * Handles an entire visit to a real store using {@link StoreController} (Module B):
+     * repeatedly chooses {@code BUY}, {@code SELL}, or {@code LEAVE}, executes exact Angband 4.2
+     * store prompts, and exits cleanly to town when done.
+     */
+    private void handleStore(Slot s) throws IOException {
+        Game g = s.game;
+        Snapshot sc = s.screen;
+        GearCatalog gc = GearCatalog.get();
+        g.storeVisits++;
+        for (int tx = 0; tx < MAX_STORE_TX && !sc.isDead(); tx++) {
+            StoreScreen store = StoreScreen.parse(sc);
+            if (store == null) break;
+            GearItem[] eq = gc.parseEquipment(sc);
+            CharContext ctx = g.charContext(sc);
+            StoreController.Decision dec = storeCtrl.choose(store, eq, ctx, gear, leaveBias);
+            if (dec.action() == StoreController.Action.LEAVE) {
+                g.note(String.format("store-ctrl [%s]: %s", StoreScreen.STORE_NAMES[store.storeType], dec));
+                break;
+            }
+            int goldBefore = sc.stat(Snapshot.AU);
+            String invBefore = sc.panelText(Snapshot.INVEN);
+            if (dec.action() == StoreController.Action.BUY) {
+                sc = s.env.step(dec.letter(), 'p');
+                for (int p = 0; p < 3 && StoreScreen.isRealStore(sc); p++) {
+                    String r0 = sc.row(0);
+                    if (r0.contains("Quantity") || r0.contains("Buy ") || r0.contains("accept")) {
+                        sc = s.env.step(Keys.ENTER);
+                    } else {
+                        break;
+                    }
+                }
+                if (sc.row(0).contains("Quantity") || sc.row(0).contains("accept") || sc.row(0).contains("ESC")) {
+                    sc = s.env.step(Keys.ESCAPE);
+                }
+                boolean changed = sc.stat(Snapshot.AU) != goldBefore || !sc.panelText(Snapshot.INVEN).equals(invBefore);
+                g.note(String.format("store-ctrl [%s]: %s -> %s (%s)",
+                        StoreScreen.STORE_NAMES[store.storeType], dec, changed ? "ok" : "no-op", sc.row(0).strip()));
+                s.screen = sc;
+                g.observe(sc);
+                if (!changed) break;
+                g.storeBuys++;
+            } else {
+                sc = s.env.step('s', dec.letter());
+                for (int p = 0; p < 3 && StoreScreen.isRealStore(sc); p++) {
+                    String r0 = sc.row(0);
+                    if (r0.contains("Quantity") || r0.contains("Sell ") || r0.contains("Give ") || r0.contains("accept")) {
+                        sc = s.env.step(Keys.ENTER);
+                    } else {
+                        break;
+                    }
+                }
+                if (sc.row(0).contains("Sell which") || sc.row(0).contains("Give which")
+                        || sc.row(0).contains("Quantity") || sc.row(0).contains("accept") || sc.row(0).contains("ESC")) {
+                    sc = s.env.step(Keys.ESCAPE);
+                }
+                boolean changed = sc.stat(Snapshot.AU) != goldBefore || !sc.panelText(Snapshot.INVEN).equals(invBefore);
+                g.note(String.format("store-ctrl [%s]: %s -> %s (%s)",
+                        StoreScreen.STORE_NAMES[store.storeType], dec, changed ? "ok" : "no-op", sc.row(0).strip()));
+                s.screen = sc;
+                g.observe(sc);
+                if (!changed) break;
+                g.storeSells++;
+            }
+        }
+        for (int e = 0; e < 4 && StoreScreen.isRealStore(sc) && !sc.isDead(); e++) {
+            sc = s.env.step(Keys.ESCAPE);
+        }
+        s.screen = sc;
+        g.observe(sc);
+        g.markStoreExited(sc);
+    }
+
     private static String invLine(Snapshot s, int letter) {
         for (int y = 1; y < Snapshot.ROWS; y++) {
             String r = s.panelRow(Snapshot.INVEN, y);
@@ -811,7 +919,7 @@ public final class BcPlay {
         static final String CSV_HEADER = "game,race,class,outcome,actions,game_turns,max_depth,max_clvl,max_exp,gold,"
                 + "frozen_actions,escapes,directions_sent,directions_dropped,truncated,item_actions,item_substitutions,"
                 + "items_not_found,spell_substitutions,throw_list_switches,spells_studied,study_failed,"
-                + "gear_blocked,gear_repicked,auto_wielded,seconds,cause";
+                + "gear_blocked,gear_repicked,auto_wielded,store_visits,store_buys,store_sells,seconds,cause";
         final int id;
         final String race, cls;
         final long startNanos = System.nanoTime();
@@ -821,6 +929,10 @@ public final class BcPlay {
         int directionsSent, directionsDropped, truncated, itemActions, substitutions, unresolved;
         int studied, studyFailed, nextStudyAt, spellSubstitutions, throwSwitches;
         int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
+        int storeVisits, storeBuys, storeSells;
+        final float[] lastSidebarStats = new float[5];
+        boolean hasSidebarStats;
+        int exitedStoreTurn = Integer.MIN_VALUE, exitedStoreGold = Integer.MIN_VALUE, exitedStoreInvenHash = 0;
         String outcome, cause = "", lastMessage = "";
         long seconds;
         final PrintWriter keyLog;
@@ -832,6 +944,7 @@ public final class BcPlay {
             cls = first.row(3).substring(0, 12).trim();
             startTurn = lastTurn = first.stat(Snapshot.TURN);
             lastChars = first.chars();
+            cacheSidebar(first);
             if (recorded) {
                 keyLog = new PrintWriter(Files.newBufferedWriter(out.resolve(String.format("game-%03d-keys.txt", id))));
                 keyLog.println("action\tturn\tdepth\tclvl\thp\tkeys\tmessage");
@@ -875,14 +988,51 @@ public final class BcPlay {
             maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
             maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
             gold = s.stat(Snapshot.AU);
+            cacheSidebar(s);
         }
 
-        /** Takes in a screen reached without a model action (auto-study), so the next action compares with it. */
+        /** Takes in a screen reached without a model action (auto-study/auto-wield/store), so the next action compares with it. */
         void observe(Snapshot s) {
             lastTurn = s.stat(Snapshot.TURN);
             lastChars = s.chars();
             maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
             maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
+            gold = s.stat(Snapshot.AU);
+            cacheSidebar(s);
+        }
+
+        void cacheSidebar(Snapshot s) {
+            if (s.row(8).startsWith("STR:")) {
+                CharContext c = GearCatalog.parseCharContext(s);
+                lastSidebarStats[0] = c.str();
+                lastSidebarStats[1] = c.intel();
+                lastSidebarStats[2] = c.wis();
+                lastSidebarStats[3] = c.dex();
+                lastSidebarStats[4] = c.con();
+                hasSidebarStats = true;
+            }
+        }
+
+        CharContext charContext(Snapshot s) {
+            CharContext c = GearCatalog.parseCharContext(s);
+            if (c.hasSidebarStats() || !hasSidebarStats) return c;
+            return new CharContext(c.race(), c.cls(), c.clvl(), c.depth(), c.maxDepth(),
+                    c.mhp(), c.msp(), c.au(), c.caster(),
+                    lastSidebarStats[0], lastSidebarStats[1], lastSidebarStats[2],
+                    lastSidebarStats[3], lastSidebarStats[4], true, c.burdenLb());
+        }
+
+        void markStoreExited(Snapshot s) {
+            exitedStoreTurn = s.stat(Snapshot.TURN);
+            exitedStoreGold = s.stat(Snapshot.AU);
+            exitedStoreInvenHash = s.panelText(Snapshot.INVEN).hashCode();
+        }
+
+        boolean justExitedStore(Snapshot s) {
+            return exitedStoreTurn != Integer.MIN_VALUE
+                    && s.stat(Snapshot.TURN) == exitedStoreTurn
+                    && s.stat(Snapshot.AU) == exitedStoreGold
+                    && s.panelText(Snapshot.INVEN).hashCode() == exitedStoreInvenHash;
         }
 
         void finish() throws IOException {
@@ -902,7 +1052,9 @@ public final class BcPlay {
                     String.valueOf(directionsSent), String.valueOf(directionsDropped), String.valueOf(truncated),
                     String.valueOf(itemActions), String.valueOf(substitutions), String.valueOf(unresolved),
                     String.valueOf(spellSubstitutions), String.valueOf(throwSwitches), String.valueOf(studied), String.valueOf(studyFailed),
-                    String.valueOf(gearBlocked), String.valueOf(gearRepicked), String.valueOf(autoWielded), String.valueOf(seconds), quote(cause));
+                    String.valueOf(gearBlocked), String.valueOf(gearRepicked), String.valueOf(autoWielded),
+                    String.valueOf(storeVisits), String.valueOf(storeBuys), String.valueOf(storeSells),
+                    String.valueOf(seconds), quote(cause));
         }
 
         String summaryLine() {
@@ -945,6 +1097,11 @@ public final class BcPlay {
             sb.append(String.format("gear-scorer: downgrades blocked %,d, copies repicked %,d, auto-wielded %,d%n",
                     g.stream().mapToLong(x -> x.gearBlocked).sum(), g.stream().mapToLong(x -> x.gearRepicked).sum(),
                     g.stream().mapToLong(x -> x.autoWielded).sum()));
+        }
+        if (storeCtrl != null) {
+            sb.append(String.format("store-ctrl: visits %,d, buys %,d, sells %,d%n",
+                    g.stream().mapToLong(x -> x.storeVisits).sum(), g.stream().mapToLong(x -> x.storeBuys).sum(),
+                    g.stream().mapToLong(x -> x.storeSells).sum()));
         }
         Map<String, Integer> causes = new HashMap<>();
         for (Game x : g) if ("died".equals(x.outcome)) causes.merge(x.cause, 1, Integer::sum);

@@ -16,6 +16,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -118,36 +119,53 @@ public final class GearPairExtractor {
         System.out.printf("done in %.1fs%n", (System.nanoTime() - t0) / 1e9);
     }
 
+    private static final int WRITE_BATCH = 512;
+
+    @FunctionalInterface
+    private interface PairSink {
+        void writeBatch(List<GearPair> batch) throws IOException;
+    }
+
     private static void extractSplit(List<Path> files, Path dest, int threads, int dropKeepPct, String label)
             throws Exception {
+        Path tmp = dest.resolveSibling(dest.getFileName() + ".tmp");
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Math.min(threads, Math.max(1, files.size()))));
         AtomicInteger doneFiles = new AtomicInteger();
         long[] counts = new long[NUM_SOURCES];
-        long[] decisions = {0};
-        try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(
-                new GZIPOutputStream(Files.newOutputStream(dest), 65536)))) {
-            out.writeInt(MAGIC);
-            List<Future<FileResult>> futures = new ArrayList<>();
-            for (Path f : files) {
-                futures.add(pool.submit(() -> {
-                    FileResult r = extractFile(f, dropKeepPct);
-                    int n = doneFiles.incrementAndGet();
-                    if (n % 10 == 0 || n == files.size()) {
-                        System.err.printf("  [%s] %d/%d files...%n", label, n, files.size());
+        long decisions = 0;
+        boolean ok = false;
+        try {
+            try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(
+                    new GZIPOutputStream(Files.newOutputStream(tmp), 65536), 65536))) {
+                out.writeInt(MAGIC);
+                PairSink sink = batch -> {
+                    synchronized (out) {
+                        for (GearPair p : batch) {
+                            writePair(out, p);
+                            counts[p.source]++;
+                        }
                     }
-                    return r;
-                }));
-            }
-            for (Future<FileResult> fut : futures) {
-                FileResult r = fut.get();
-                decisions[0] += r.decisions;
-                for (GearPair p : r.pairs) {
-                    writePair(out, p);
-                    counts[p.source]++;
+                };
+                List<Future<Long>> futures = new ArrayList<>(files.size());
+                for (Path f : files) {
+                    futures.add(pool.submit(() -> {
+                        long dec = extractFile(f, dropKeepPct, sink);
+                        int n = doneFiles.incrementAndGet();
+                        if (n % 10 == 0 || n == files.size()) {
+                            System.err.printf("  [%s] %d/%d files...%n", label, n, files.size());
+                        }
+                        return dec;
+                    }));
+                }
+                for (Future<Long> fut : futures) {
+                    decisions += fut.get();
                 }
             }
+            Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
+            ok = true;
         } finally {
             pool.shutdownNow();
+            if (!ok) Files.deleteIfExists(tmp);
         }
         long total = 0;
         for (long c : counts) total += c;
@@ -157,14 +175,12 @@ public final class GearPairExtractor {
             sb.append(SOURCE_NAMES[i]).append('=').append(String.format("%,d", counts[i]));
         }
         System.out.printf("%s: %,d pairs from %,d decisions -> %s (%s)%n",
-                label, total, decisions[0], dest, sb);
+                label, total, decisions, dest, sb);
     }
 
-    private record FileResult(long decisions, List<GearPair> pairs) {}
-
-    private static FileResult extractFile(Path file, int dropKeepPct) {
+    private static long extractFile(Path file, int dropKeepPct, PairSink sink) throws IOException {
         GearCatalog gc = GearCatalog.get();
-        List<GearPair> pairs = new ArrayList<>();
+        List<GearPair> pairs = new ArrayList<>(WRITE_BATCH);
         long decisions = 0;
         long lastLife = -1;
         float[] lastStats = new float[5];
@@ -172,9 +188,23 @@ public final class GearPairExtractor {
         Set<String> seenInLife = new HashSet<>();
         int dropCounter = 0;
 
-        try (TraceReader tr = new TraceReader(file)) {
-            TraceReader.Record rec;
-            while ((rec = tr.next()) != null) {
+        TraceReader tr;
+        try {
+            tr = new TraceReader(file);
+        } catch (IOException e) {
+            System.err.println("warning: error reading " + file + ": " + e.getMessage());
+            return 0;
+        }
+        try (tr) {
+            while (true) {
+                TraceReader.Record rec;
+                try {
+                    rec = tr.next();
+                } catch (IOException e) {
+                    System.err.println("warning: error reading " + file + ": " + e.getMessage());
+                    break;
+                }
+                if (rec == null) break;
                 decisions++;
                 if (rec.life() != lastLife) {
                     lastLife = rec.life();
@@ -222,7 +252,7 @@ public final class GearPairExtractor {
                         if (eqSlot < 0) continue;
                         GearItem old = eq[eqSlot];
                         if (old.unknown || sameItem(bought, old)) continue;
-                        emit(pairs, seenInLife, SRC_BUY_GEAR, eqSlot, bought, old, eq, charCtx(s, lastStats, hasLastStats));
+                        emit(pairs, seenInLife, SRC_BUY_GEAR, eqSlot, bought, old, eq, charCtx(s, lastStats, hasLastStats), sink);
                     } else if (c == 's' && i + 1 < k.length && k[i + 1] != 'p') {
                         // Store sell: s<invLetter>
                         String invDesc = invDesc(s, k[i + 1]);
@@ -237,7 +267,7 @@ public final class GearPairExtractor {
                         if (eqSlot < 0) continue;
                         GearItem worn = eq[eqSlot];
                         if (!worn.present || worn.unknown || sameItem(worn, sold)) continue;
-                        emit(pairs, seenInLife, SRC_SELL_GEAR, eqSlot, worn, sold, eq, charCtx(s, lastStats, hasLastStats));
+                        emit(pairs, seenInLife, SRC_SELL_GEAR, eqSlot, worn, sold, eq, charCtx(s, lastStats, hasLastStats), sink);
                     }
                     continue;
                 }
@@ -254,14 +284,14 @@ public final class GearPairExtractor {
                     GearItem old = eq[eqSlot];
                     if (old.unknown) continue;
                     if (!old.present) {
-                        emit(pairs, seenInLife, SRC_WIELD_EMPTY, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats));
+                        emit(pairs, seenInLife, SRC_WIELD_EMPTY, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats), sink);
                     } else if (cand.slot == GearProps.SLOT_LIGHT) {
                         boolean diffKind = cand.kindId != old.kindId || cand.egoId != old.egoId || cand.artId != old.artId;
                         if (diffKind || cand.fuelTurns > old.fuelTurns + 500) {
-                            emit(pairs, seenInLife, SRC_LIGHT_SWAP, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats));
+                            emit(pairs, seenInLife, SRC_LIGHT_SWAP, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats), sink);
                         }
                     } else if (!sameItem(cand, old)) {
-                        emit(pairs, seenInLife, SRC_WIELD_SWAP, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats));
+                        emit(pairs, seenInLife, SRC_WIELD_SWAP, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats), sink);
                     }
                 } else if (c == 'd' || c == '{') {
                     // Use ItemActions.selections to catch both plain 'd' and '{<x>borg ignore<Enter>d<x>'
@@ -280,18 +310,20 @@ public final class GearPairExtractor {
                         if (eqSlot < 0) continue;
                         GearItem worn = eq[eqSlot];
                         if (!worn.present || worn.unknown || sameItem(worn, dropped)) continue;
-                        emit(pairs, seenInLife, SRC_DROP_GEAR, eqSlot, worn, dropped, eq, charCtx(s, lastStats, hasLastStats));
+                        emit(pairs, seenInLife, SRC_DROP_GEAR, eqSlot, worn, dropped, eq, charCtx(s, lastStats, hasLastStats), sink);
                     }
                 }
             }
-        } catch (IOException e) {
-            System.err.println("warning: error reading " + file + ": " + e.getMessage());
         }
-        return new FileResult(decisions, pairs);
+        if (!pairs.isEmpty()) {
+            sink.writeBatch(pairs);
+            pairs.clear();
+        }
+        return decisions;
     }
 
     private static void emit(List<GearPair> pairs, Set<String> seenInLife, int src, int eqSlot,
-            GearItem winner, GearItem loser, GearItem[] eq, CharContext ctx) {
+            GearItem winner, GearItem loser, GearItem[] eq, CharContext ctx, PairSink sink) throws IOException {
         String wStr = winner.present ? winner.raw : "";
         String lStr = loser.present ? loser.raw : "";
         String dedupKey = src + "|" + eqSlot + "|" + wStr + "|" + lStr;
@@ -302,6 +334,10 @@ public final class GearPairExtractor {
             if (i != eqSlot) other[j++] = eq[i].present ? eq[i].raw : "";
         }
         pairs.add(new GearPair(src, eqSlot, wStr, lStr, other, ctx));
+        if (pairs.size() >= WRITE_BATCH) {
+            sink.writeBatch(pairs);
+            pairs.clear();
+        }
     }
 
     private static CharContext charCtx(Snapshot s, float[] lastStats, boolean hasLastStats) {

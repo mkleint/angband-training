@@ -147,6 +147,98 @@ public final class GearEvaluator implements AutoCloseable {
                 : new UpgradeResult(GearProps.EQ_LEFT, scL[0], scL[1], dL);
     }
 
+    /**
+     * Batched version of {@link #evaluateUpgrade(CharContext, GearItem[], GearItem)}: evaluates
+     * every non-null wearable item in {@code candidates} in a single batched forward pass.
+     * Null entries in {@code candidates} produce null entries in the returned array.
+     */
+    public synchronized UpgradeResult[] evaluateUpgradesBatch(CharContext ctx, GearItem[] eq, List<GearItem> candidates) {
+        int nCand = candidates.size();
+        UpgradeResult[] out = new UpgradeResult[nCand];
+        // Collect (candIdx, eqSlot) evaluation jobs
+        int[] jobCand = new int[nCand * 2];
+        int[] jobSlot = new int[nCand * 2];
+        int m = 0;
+        for (int i = 0; i < nCand; i++) {
+            GearItem g = candidates.get(i);
+            if (g == null || !g.present) continue;
+            if (g.slot == GearProps.SLOT_RING) {
+                jobCand[m] = i; jobSlot[m++] = GearProps.EQ_RIGHT;
+                jobCand[m] = i; jobSlot[m++] = GearProps.EQ_LEFT;
+            } else {
+                jobCand[m] = i; jobSlot[m++] = GearProps.primaryEquipSlot(g.slot);
+            }
+        }
+        if (m == 0) return out;
+
+        int ID = GearFeatureEncoder.ITEM_DIM, IND = GearFeatureEncoder.INTERACT_DIM;
+        int KD = GearFeatureEncoder.KIT_AGG_DIM, CD = GearFeatureEncoder.CHAR_DIM;
+        int K = GearFeatureEncoder.NUM_OTHER;
+
+        float[] othF = new float[m * K * ID];
+        long[] othId = new long[m * K * 3];
+        float[] kitA = new float[m * KD];
+        float[] charF = new float[m * CD];
+        long[] race = new long[m], cls = new long[m];
+        long rVal = GearFeatureEncoder.clampRace(ctx.race()), cVal = GearFeatureEncoder.clampClass(ctx.cls());
+
+        float[] candF = new float[2 * m * ID];
+        long[] candId = new long[2 * m * 3];
+        float[] candInt = new float[2 * m * IND];
+        long[] kitState = new long[3];
+
+        for (int j = 0; j < m; j++) {
+            int eqSlot = jobSlot[j];
+            GearItem cand = candidates.get(jobCand[j]);
+            GearItem old = eq[eqSlot];
+            GearItem[] other = GearFeatureEncoder.otherEquip(eq, eqSlot);
+            for (int k = 0; k < K; k++) {
+                GearFeatureEncoder.encodeItem(other[k], othF, (j * K + k) * ID);
+                GearFeatureEncoder.encodeItemIds(other[k], othId, (j * K + k) * 3);
+            }
+            GearFeatureEncoder.encodeKitAgg(other, kitA, j * KD, kitState);
+            GearFeatureEncoder.encodeChar(ctx, GearProps.EQUIP_TO_SLOT[eqSlot], charF, j * CD);
+            race[j] = rVal;
+            cls[j] = cVal;
+
+            int newIdx = j, oldIdx = m + j;
+            GearFeatureEncoder.encodeItem(cand, candF, newIdx * ID);
+            GearFeatureEncoder.encodeItemIds(cand, candId, newIdx * 3);
+            GearFeatureEncoder.encodeInteract(cand, kitState, candInt, newIdx * IND);
+            GearFeatureEncoder.encodeItem(old, candF, oldIdx * ID);
+            GearFeatureEncoder.encodeItemIds(old, candId, oldIdx * 3);
+            GearFeatureEncoder.encodeInteract(old, kitState, candInt, oldIdx * IND);
+        }
+
+        float[] scores;
+        try (NDManager sub = model.getNDManager().newSubManager(dev)) {
+            NDArray ctxEmb = scorer.encodeContext(ps,
+                    sub.create(othF, new Shape(m, K, ID)),
+                    sub.create(othId, new Shape(m, K, 3)),
+                    sub.create(kitA, new Shape(m, KD)),
+                    sub.create(charF, new Shape(m, CD)),
+                    sub.create(race, new Shape(m)),
+                    sub.create(cls, new Shape(m)),
+                    false);
+            NDArray ctx2 = ai.djl.ndarray.NDArrays.concat(new ai.djl.ndarray.NDList(ctxEmb, ctxEmb), 0);
+            NDArray sc = scorer.scoreCandidates(ps,
+                    sub.create(candF, new Shape(2L * m, ID)),
+                    sub.create(candId, new Shape(2L * m, 3)),
+                    sub.create(candInt, new Shape(2L * m, IND)),
+                    ctx2, false);
+            scores = sc.toFloatArray();
+        }
+
+        for (int j = 0; j < m; j++) {
+            int ci = jobCand[j];
+            float ns = scores[j], os = scores[m + j], d = ns - os;
+            if (out[ci] == null || d > out[ci].delta()) {
+                out[ci] = new UpgradeResult(jobSlot[j], ns, os, d);
+            }
+        }
+        return out;
+    }
+
     public record UpgradeResult(int eqSlot, float newScore, float oldScore, float delta) {}
 
     @Override

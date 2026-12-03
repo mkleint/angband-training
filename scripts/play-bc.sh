@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx4g}
 
-value_opts=" --games --parallel --max-actions --stuck --escape-after --temperature --device --angband --out --record --record-screens --seed --model --gear-model --wield-margin "
+value_opts=" --games --parallel --max-actions --stuck --escape-after --temperature --device --angband --out --record --record-screens --seed --model --gear-model --wield-margin --store-model --leave-bias "
 out="" model="" prev=""
 args=()
 for a in "$@"; do

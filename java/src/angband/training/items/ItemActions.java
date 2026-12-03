@@ -106,7 +106,7 @@ public final class ItemActions {
             int cmd = i, c = k[i];
             Source src;
             if (store) {
-                if (c != 's' || (i + 1 < n && k[i + 1] == 'p')) break;
+                if (c != 's') break;
                 src = Source.INVENTORY;
             } else if (c < 0x80 && INVENTORY_COMMANDS.indexOf(c) >= 0) {
                 src = Source.INVENTORY;
