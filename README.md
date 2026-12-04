@@ -21,7 +21,11 @@ scripts/build-angband.sh   build ../angband with Borg + curses + headless (Makef
 scripts/collect.sh         run N headless Borgs that write traces, restarting them as needed
 scripts/status.sh          progress, rate, ETA and disk use of a collection run
 scripts/train-bc.sh        train the behavior-cloning model (see HANDOVER.md section 4a)
+scripts/train-gear.sh      extract gear pairs and train GearScorer (Module A)
+scripts/train-store.sh     extract store decisions and train StorePolicy (Module B)
 scripts/play-bc.sh         play games with a trained model; reports depth, level, causes of death
+scripts/eval-sweep.sh      run a grid of BcPlay configs (temps, switches, ablations) into comparison.{txt,csv}
+scripts/pipeline.sh        end-to-end dependency-ordered rebuild (collect -> bc -> gear -> store -> eval-sweep)
 config/borg-overrides.txt  appended to the stock borg.txt (random respawn, no map dumps)
 java/                      dependency-free Java 17+ tools (also a Maven project: see pom.xml)
   Snapshot, Keys           the shared binary layout and keycodes
