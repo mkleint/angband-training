@@ -24,7 +24,8 @@ import java.util.List;
 public final class BcDataCheck {
 
     public static void main(String[] args) throws Exception {
-        int lanes = 32, steps = 32, batches = 200, show = 3;
+        int lanes = 32, steps = 64, batches = 200, show = 3;
+        float earlyFrac = BatchLoader.DEFAULT_EARLY_FRAC;
         String device = "mps";
         boolean val = false;
         List<Path> roots = new ArrayList<>();
@@ -33,8 +34,9 @@ public final class BcDataCheck {
                 case "--lanes" -> lanes = Integer.parseInt(args[++i]);
                 case "--steps" -> steps = Integer.parseInt(args[++i]);
                 case "--batches" -> batches = Integer.parseInt(args[++i]);
-                case "--device" -> device = args[++i];
+                case "--early-frac" -> earlyFrac = Float.parseFloat(args[++i]);
                 case "--show" -> show = Integer.parseInt(args[++i]);
+                case "--device" -> device = args[++i];
                 case "--val" -> val = true;
                 default -> roots.add(Path.of(args[i]));
             }
@@ -48,15 +50,19 @@ public final class BcDataCheck {
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         long masked = 0, resets = 0, steps0 = 0;
-        int lastPanels = 0;
+        int lastFullPanels = 0, lastSpellPanels = 0;
         long[] lengths = new long[ActionCodec.MAX_LEN + 1];
         float[] min = new float[ObservationEncoder.STATS], max = new float[ObservationEncoder.STATS];
         Arrays.fill(min, Float.MAX_VALUE);
         Arrays.fill(max, -Float.MAX_VALUE);
         long[] tokenCounts = new long[ActionCodec.VOCAB];
+        double weightSum = 0;
 
         long t0 = System.nanoTime(), loaderNanos = 0, deviceNanos = 0;
-        try (BatchLoader loader = new BatchLoader(val ? valid : train, lanes, steps, 1);
+        try (BatchLoader loader = new BatchLoader(val ? valid : train, lanes, steps, 1,
+                        BatchLoader.DEFAULT_MAX_FROZEN_RUN, val ? 0 : BatchLoader.DEFAULT_DEATH_TAIL,
+                        BatchLoader.DEFAULT_NON_MOVE_WEIGHT, BatchLoader.DEFAULT_DANGER_MULT,
+                        !val, val ? 0.0f : earlyFrac, BatchLoader.DEFAULT_EARLY_MAX_LEV, 4);
                 NDManager manager = NDManager.newBaseManager(dev)) {
             Batch first = loader.next();
             System.out.printf("first batch after %.1f s (lanes start at random offsets)%n", (System.nanoTime() - t0) / 1e9);
@@ -71,7 +77,7 @@ public final class BcDataCheck {
                     NDArray out = nd.get(BatchTensors.ACTION_OUT);
                     if (k == 0) {
                         for (NDArray x : nd) {
-                            System.out.printf("  %-12s %-16s %-6s %s%n", x.getName(), x.getShape(), x.getDataType(), x.getDevice());
+                            System.out.printf("  %-18s %-18s %-6s %s%n", x.getName(), x.getShape(), x.getDataType(), x.getDevice());
                         }
                     }
                     out.sum().getLong(); // wait for the copy to finish
@@ -82,10 +88,12 @@ public final class BcDataCheck {
                     deviceNanos += d - c;
                 }
 
-                lastPanels = b.panelCount;
+                lastFullPanels = b.fullPanelCount;
+                lastSpellPanels = b.spellPanelCount;
                 for (int i = 0; i < b.size(); i++) {
                     steps0++;
                     if (b.actionMask[i] == 0) masked++;
+                    else weightSum += b.actionWeight[i];
                     if (b.reset[i] != 0) resets++;
                     int off = i * ActionCodec.MAX_LEN, n = 0;
                     while (n < ActionCodec.MAX_LEN && b.actionOut[off + n] != ActionCodec.PAD) {
@@ -105,7 +113,9 @@ public final class BcDataCheck {
             System.out.printf("steady state: waiting for loader %.1f ms/batch, copy to %s %.1f ms/batch -> %,.0f decisions/s%n",
                     loaderNanos / 1e6 / (batches - 1), dev, deviceNanos / 1e6 / (batches - 1),
                     (batches - 1) * (double) lanes * steps / ((loaderNanos + deviceNanos) / 1e9));
-            System.out.printf("distinct panels per batch (last): %d of %d%n", lastPanels, lanes * steps * Snapshot.PANELS);
+            System.out.printf("distinct panels (last): full %d/%d, spells %d/%d; mean actionWeight %.3f%n",
+                    lastFullPanels, lanes * steps * ObservationEncoder.FULL_PANELS,
+                    lastSpellPanels, lanes * steps, weightSum / Math.max(1, steps0 - masked));
             System.out.printf("masked (dead, too long or unknown key): %.2f%%, rejected actions: %,d, resets: %,d, epoch %d%n",
                     100.0 * masked / steps0, loader.tooLongActions(), resets, loader.epoch());
             System.out.println("filter: " + loader.filterReport());
@@ -116,8 +126,13 @@ public final class BcDataCheck {
             if (lengths[n] > 0) System.out.printf("  %2d: %.3f%%%n", n, 100.0 * lengths[n] / steps0);
         }
         System.out.println("stats ranges:");
-        String[] names = {"depth", "max_depth", "lev", "max_lev", "exp", "max_exp", "hp", "mhp", "sp", "msp",
-            "au", "food", "dead", "has_@", "caster"};
+        String[] names = {
+                "depth", "max_depth", "lev", "max_lev", "exp", "max_exp", "hp", "mhp", "sp", "msp",
+                "au", "food", "dead", "has_@", "caster",
+                "poisoned", "cut", "stun", "blind", "confused", "afraid", "paralyzed", "halluc",
+                "amnesiac", "speed", "recall", "study_rdy", "dtrap", "ac", "mon_hp",
+                "delta_hp", "delta_sp", "delta_dep", "cur_on_@"
+        };
         for (int s = 0; s < ObservationEncoder.STATS; s++) {
             System.out.printf("  %-10s %7.3f .. %7.3f%n", names[s], min[s], max[s]);
         }
@@ -193,29 +208,36 @@ public final class BcDataCheck {
                 }
                 System.out.println(sb);
             }
-            for (int p = 0; p < Snapshot.PANELS; p++) {
+            for (int p = 0; p < ObservationEncoder.FULL_PANELS; p++) {
                 System.out.println("[" + Snapshot.PANEL_NAMES[p] + "]");
                 for (int y = 0; y < Snapshot.ROWS; y++) {
-                    String row = idRow(b.panelChars, b.panelIndex[i * Snapshot.PANELS + p] * Snapshot.CELLS + y * Snapshot.COLS).stripTrailing();
+                    String row = idRow(b.fullPanelChars, b.fullPanelIndex[i * ObservationEncoder.FULL_PANELS + p] * Snapshot.CELLS + y * Snapshot.COLS, Snapshot.COLS).stripTrailing();
                     if (!row.isEmpty()) System.out.println("  " + row);
                 }
             }
+            System.out.println("[" + Snapshot.PANEL_NAMES[Snapshot.SPELLS] + "]");
+            int sBase = b.spellPanelIndex[i] * ObservationEncoder.SPELL_ENTRIES * ObservationEncoder.SPELL_WIDTH;
+            for (int e = 0; e < ObservationEncoder.SPELL_ENTRIES; e++) {
+                String row = idRow(b.spellPanelChars, sBase + e * ObservationEncoder.SPELL_WIDTH, ObservationEncoder.SPELL_WIDTH).stripTrailing();
+                if (!row.isEmpty()) System.out.println("  " + row);
+            }
             int so = i * ObservationEncoder.STATS;
-            System.out.printf("depth %.0f  lev %.0f  hp %.2f  race %d  class %d%n",
-                    b.stats[so] * 50, b.stats[so + 2] * 50, b.stats[so + 6], b.race[i], b.cls[i]);
+            System.out.printf("depth %.0f  lev %.0f  hp %.2f  ac %.0f  race %d  class %d  weight %.2f%n",
+                    b.stats[so] * 50, b.stats[so + 2] * 50, b.stats[so + 6], b.stats[so + ObservationEncoder.CORE_STATS + StatusParser.IDX_AC] * 100,
+                    b.race[i], b.cls[i], b.actionWeight[i]);
             System.out.println("target: " + ActionCodec.describe(ActionCodec.decode(b.actionOut, i * ActionCodec.MAX_LEN))
                     + "   decoder input starts with BOS: " + (b.actionIn[i * ActionCodec.MAX_LEN] == ActionCodec.BOS));
         }
     }
 
     private static String screenRow(Batch b, int i, int y) {
-        return idRow(b.screenChars, i * Snapshot.CELLS + y * Snapshot.COLS);
+        return idRow(b.screenChars, i * Snapshot.CELLS + y * Snapshot.COLS, Snapshot.COLS);
     }
 
-    /** Decodes one 80-column row of char ids starting at off. */
-    private static String idRow(byte[] ids, int off) {
+    /** Decodes one row of char ids starting at off. */
+    private static String idRow(byte[] ids, int off, int width) {
         StringBuilder sb = new StringBuilder();
-        for (int x = 0; x < Snapshot.COLS; x++) {
+        for (int x = 0; x < width; x++) {
             int id = ids[off + x];
             sb.append(id == ObservationEncoder.CHAR_OTHER ? '?' : (char) (id + 0x20));
         }

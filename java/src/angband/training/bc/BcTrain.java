@@ -1,7 +1,5 @@
 package angband.training.bc;
 
-import angband.training.Snapshot;
-
 import ai.djl.Device;
 import ai.djl.Model;
 import ai.djl.ndarray.NDArray;
@@ -13,12 +11,17 @@ import ai.djl.ndarray.types.Shape;
 import ai.djl.nn.Parameter;
 import ai.djl.training.DefaultTrainingConfig;
 import ai.djl.training.GradientCollector;
+import ai.djl.training.ParameterStore;
 import ai.djl.training.Trainer;
 import ai.djl.training.loss.Loss;
 import ai.djl.training.optimizer.Optimizer;
 import ai.djl.training.tracker.Tracker;
 import ai.djl.util.Pair;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.file.Files;
@@ -27,6 +30,7 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -34,7 +38,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 /**
- * Trains {@link BcPolicy} to reproduce the Borg's key sequences.
+ * Trains {@link BcPolicyV2} to reproduce the Borg's key sequences with cosine LR decay,
+ * action-importance weighting, and death-tail trimming.
  *
  * <p>Usage: BcTrain [options] traces-or-dirs... (see {@link #usage()}). Writes metrics.csv,
  * train.log-style output on stdout and checkpoints bc-NNNN.params to the output directory.
@@ -44,20 +49,31 @@ public final class BcTrain {
     private static void usage() {
         System.err.println("""
                 usage: BcTrain [options] <trace files or directories>...
-                  --out DIR          output directory (default runs/bc-<timestamp>)
-                  --device mps|cpu   (default mps)
-                  --decisions N      stop after N more training decisions (default 10000000)
-                  --lanes B          parallel trace streams per batch (default 32)
-                  --steps T          decisions per lane per batch (default 32)
-                  --lr X             Adam learning rate (default 3e-4)
-                  --log-every N      batches between log lines (default 50)
-                  --val-every N      batches between validation runs (default 1000)
-                  --val-batches N    batches per validation run (default 50)
-                  --val-percent P    files held out for validation (default 5)
-                  --save-every N     batches between checkpoints (default 2000)
-                  --resume DIR       load the latest bc-*.params from DIR first and continue its
-                                     batch numbering (checkpoints, metrics.csv); Adam state is not kept
-                  --seed S           (default 1)
+                  --out DIR               output directory (default runs/bc-<timestamp>)
+                  --device mps|cpu        (default mps)
+                  --decisions N           stop after N more training decisions (default 10000000)
+                  --total-decisions N     total schedule horizon for cosine LR decay (default = decisions + resumed)
+                  --lanes B               parallel trace streams per batch (default 32)
+                  --steps T               decisions per lane per batch / BPTT length (default 64)
+                  --lr X                  peak Adam learning rate (default 3e-4)
+                  --min-lr X              minimum cosine learning rate (default 1e-5; set == lr for fixed)
+                  --warmup-batches N      linear warmup batches from 0 to peak lr (default 1000)
+                  --death-tail N          drop last N decisions before each Borg death (default 50; 0 disables)
+                  --no-loop-filter        disable BorgLoopFilter (time-advancing rest/tunnel/repeat loop filter)
+                  --early-frac F          fraction of lanes dedicated to early-game lives (default 0.25; 0 disables)
+                  --early-max-lev L       max character level for early-game lanes (default 8)
+                  --ema-decay D           per-batch EMA weight decay saved as bc-ema-NNNN.params (default 0.9995; 0 disables)
+                  --ema-every N           batches between EMA updates (default 10)
+                  --non-move-weight W     loss weight for non-movement/multi-key decisions (default 1.0)
+                  --danger-mult M         extra loss multiplier when low HP or bad status (default 1.0)
+                  --log-every N           batches between log lines (default 50)
+                  --val-every N           batches between validation runs (default 1000)
+                  --val-batches N         batches per validation run (default 50)
+                  --val-percent P         files held out for validation (default 5)
+                  --save-every N          batches between checkpoints (default 2000)
+                  --resume DIR            load the latest bc-*.params from DIR first and continue its
+                                          batch numbering (checkpoints, metrics.csv, cosine LR schedule)
+                  --seed S                (default 1)
                 """);
         System.exit(2);
     }
@@ -65,8 +81,18 @@ public final class BcTrain {
     public static void main(String[] args) throws Exception {
         String device = "mps";
         long decisions = 10_000_000L;
-        int lanes = 32, steps = 32, logEvery = 50, valEvery = 1000, valBatches = 50, valPercent = 5, saveEvery = 2000;
-        float lr = 3e-4f;
+        long totalDecisions = -1L;
+        int lanes = 32, steps = 64, logEvery = 50, valEvery = 1000, valBatches = 50, valPercent = 5, saveEvery = 2000;
+        int warmupBatches = 1000;
+        int deathTail = BatchLoader.DEFAULT_DEATH_TAIL;
+        boolean filterLoops = true;
+        float earlyFrac = BatchLoader.DEFAULT_EARLY_FRAC;
+        int earlyMaxLev = BatchLoader.DEFAULT_EARLY_MAX_LEV;
+        double emaDecay = 0.9995;
+        int emaEvery = 10;
+        float lr = 3e-4f, minLr = 1e-5f;
+        float nonMoveWeight = BatchLoader.DEFAULT_NON_MOVE_WEIGHT;
+        float dangerMult = BatchLoader.DEFAULT_DANGER_MULT;
         long seed = 1;
         Path out = null, resume = null;
         List<Path> roots = new ArrayList<>();
@@ -75,9 +101,20 @@ public final class BcTrain {
                 case "--out" -> out = Path.of(args[++i]);
                 case "--device" -> device = args[++i];
                 case "--decisions" -> decisions = Long.parseLong(args[++i].replace("_", ""));
+                case "--total-decisions" -> totalDecisions = Long.parseLong(args[++i].replace("_", ""));
                 case "--lanes" -> lanes = Integer.parseInt(args[++i]);
                 case "--steps" -> steps = Integer.parseInt(args[++i]);
                 case "--lr" -> lr = Float.parseFloat(args[++i]);
+                case "--min-lr" -> minLr = Float.parseFloat(args[++i]);
+                case "--warmup-batches" -> warmupBatches = Integer.parseInt(args[++i]);
+                case "--death-tail" -> deathTail = Integer.parseInt(args[++i]);
+                case "--no-loop-filter" -> filterLoops = false;
+                case "--early-frac" -> earlyFrac = Float.parseFloat(args[++i]);
+                case "--early-max-lev" -> earlyMaxLev = Integer.parseInt(args[++i]);
+                case "--ema-decay" -> emaDecay = Double.parseDouble(args[++i]);
+                case "--ema-every" -> emaEvery = Integer.parseInt(args[++i]);
+                case "--non-move-weight" -> nonMoveWeight = Float.parseFloat(args[++i]);
+                case "--danger-mult" -> dangerMult = Float.parseFloat(args[++i]);
                 case "--log-every" -> logEvery = Integer.parseInt(args[++i]);
                 case "--val-every" -> valEvery = Integer.parseInt(args[++i]);
                 case "--val-batches" -> valBatches = Integer.parseInt(args[++i]);
@@ -97,7 +134,6 @@ public final class BcTrain {
             out = Path.of("runs", "bc-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
         }
         Files.createDirectories(out);
-        // The checkpoint name carries the batch count; continue from it so chunked runs keep one numbering.
         long firstBatch = resume == null ? 0 : latestBatch(resume);
         boolean csvHeader = firstBatch == 0 || Files.notExists(out.resolve("metrics.csv"));
         seed += firstBatch;
@@ -107,21 +143,28 @@ public final class BcTrain {
         List<Path> valFiles = BatchLoader.split(all, true, valPercent);
         if (trainFiles.isEmpty()) throw new IllegalArgumentException("no training trace files under " + roots);
         Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n"
+                + "policy: BcPolicyV2 (hidden=" + BcPolicyV2.HIDDEN + ", decoder=" + BcPolicyV2.DECODER
+                + ", stats=" + ObservationEncoder.STATS + ")\n"
                 + "train files (" + trainFiles.size() + "):\n" + join(trainFiles)
                 + "validation files (" + valFiles.size() + "):\n" + join(valFiles),
                 StandardOpenOption.CREATE, resume == null ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND,
                 StandardOpenOption.WRITE);
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
-        long batches = (decisions + (long) lanes * steps - 1) / ((long) lanes * steps);
-        System.out.printf("device %s, %d train / %d validation files, %,d batches of %dx%d, output %s%n",
-                dev, trainFiles.size(), valFiles.size(), batches, lanes, steps, out);
+        long batchSize = (long) lanes * steps;
+        long batches = (decisions + batchSize - 1) / batchSize;
+        long totalBatches = totalDecisions > 0
+                ? (totalDecisions + batchSize - 1) / batchSize
+                : (firstBatch + batches);
+        CosineSchedule schedule = new CosineSchedule(firstBatch, warmupBatches, totalBatches, lr, minLr);
+
+        System.out.printf("BcPolicyV2 on %s, %d train / %d val files, %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d), loopFilter=%s, output %s%n",
+                dev, trainFiles.size(), valFiles.size(), batches, lanes, steps, lr, minLr, warmupBatches, totalBatches,
+                emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, filterLoops, out);
 
         try (Model model = Model.newInstance("bc", dev)) {
-            model.setBlock(new BcPolicy());
+            model.setBlock(new BcPolicyV2());
             if (resume != null) {
-                // Must happen before the trainer exists: it caches the parameter arrays.
-                // Pass the epoch explicitly: DJL's default lookup matches only 4-digit epochs (\d{4}).
                 model.load(resume, "bc", Map.of("epoch", String.valueOf(firstBatch)));
                 String loaded = model.getProperty("Epoch");
                 if (!String.valueOf(firstBatch).equals(loaded)) {
@@ -130,24 +173,17 @@ public final class BcTrain {
                 System.out.println("resumed from " + resume + " batch " + loaded);
             }
             DefaultTrainingConfig config = new DefaultTrainingConfig(Loss.l2Loss()) // loss computed below
-                    .optOptimizer(Optimizer.adam().optLearningRateTracker(Tracker.fixed(lr)).optClipGrad(1f).build())
+                    .optOptimizer(Optimizer.adam().optLearningRateTracker(schedule).optClipGrad(1f).build())
                     .optDevices(new Device[] {dev});
             try (Trainer trainer = model.newTrainer(config);
                     PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("metrics.csv"),
                             StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                             csvHeader ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND))) {
-                int L = ActionCodec.MAX_LEN, C = ObservationEncoder.CROP;
-                trainer.initialize(new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS),
-                        new Shape(lanes, steps, Snapshot.ROWS, Snapshot.COLS),
-                        new Shape(lanes * steps * Snapshot.PANELS, Snapshot.ROWS, Snapshot.COLS),
-                        new Shape(lanes * steps * Snapshot.PANELS, Snapshot.ROWS, Snapshot.COLS),
-                        new Shape(lanes, steps, Snapshot.PANELS), new Shape(lanes, steps, C, C),
-                        new Shape(lanes, steps, C, C), new Shape(lanes, steps, ObservationEncoder.STATS),
-                        new Shape(lanes, steps), new Shape(lanes, steps), new Shape(lanes, steps, L),
-                        new Shape(lanes, steps), new Shape(lanes, BcPolicy.HIDDEN), new Shape(lanes, BcPolicy.HIDDEN));
+                trainer.initialize(BcPolicyV2.initShapes(lanes, steps));
                 long params = 0;
                 for (Pair<String, Parameter> p : model.getBlock().getParameters()) params += p.getValue().getArray().size();
                 System.out.printf("parameters: %,d%n", params);
+                EmaWeights ema = emaDecay > 0 ? EmaWeights.init(model, resume, firstBatch, emaDecay) : null;
                 if (csvHeader) csv.println("batch,decisions,split,loss,token_acc,action_acc,first_key_acc,decisions_per_s");
 
                 NDManager root = trainer.getManager();
@@ -155,8 +191,12 @@ public final class BcTrain {
                 Lanes val = new Lanes(root, lanes);
                 Metrics m = new Metrics();
                 long start = System.nanoTime(), lastLog = start;
-                try (BatchLoader loader = new BatchLoader(trainFiles, lanes, steps, seed);
-                        BatchLoader valLoader = valFiles.isEmpty() ? null : new BatchLoader(valFiles, lanes, steps, seed + 1)) {
+                try (BatchLoader loader = new BatchLoader(trainFiles, lanes, steps, seed,
+                                BatchLoader.DEFAULT_MAX_FROZEN_RUN, deathTail, nonMoveWeight, dangerMult,
+                                filterLoops, earlyFrac, earlyMaxLev, 4);
+                        BatchLoader valLoader = valFiles.isEmpty() ? null : new BatchLoader(valFiles, lanes, steps, seed + 1,
+                                BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
+                                false, 0.0f, earlyMaxLev, 4)) {
                     long lastBatch = firstBatch + batches;
                     for (long b = firstBatch + 1; b <= lastBatch; b++) {
                         Batch batch = loader.next();
@@ -168,8 +208,9 @@ public final class BcTrain {
                             NDList outputs;
                             NDArray stats;
                             try (GradientCollector gc = trainer.newGradientCollector()) {
-                                outputs = trainer.forward(BcPolicy.inputs(nd, actionIn, train.h(sub), train.c(sub)));
-                                NDArray[] lossAndStats = loss(outputs.get(0), target, nd.get(BatchTensors.ACTION_MASK));
+                                outputs = trainer.forward(BcPolicyV2.inputs(nd, actionIn, train.h(sub), train.c(sub)));
+                                NDArray[] lossAndStats = loss(outputs.get(0), target,
+                                        nd.get(BatchTensors.ACTION_MASK), nd.get(BatchTensors.ACTION_WEIGHT));
                                 gc.backward(lossAndStats[0]);
                                 stats = lossAndStats[1];
                             }
@@ -178,14 +219,19 @@ public final class BcTrain {
                             m.add(stats.toFloatArray());
                             m.decisions += batch.size();
                         }
+                        if (ema != null && (b % emaEvery == 0 || b == lastBatch)) {
+                            ema.update(model, b);
+                        }
 
                         if (b % logEvery == 0 || b == lastBatch) {
                             long now = System.nanoTime();
                             double rate = m.decisions * 1e9 / (now - lastLog);
-                            long done = b * lanes * steps;
+                            long done = b * batchSize;
+                            float curLr = schedule.atGlobalStep(b);
                             System.out.printf("batch %,d  decisions %,d  loss %.4f  token %.4f  action %.4f  first-key %.4f"
-                                            + "  %,.0f dec/s  epoch %d  rss %.1fG  %s%n", b, done, m.loss(), m.tokenAcc(),
-                                    m.actionAcc(), m.firstAcc(), rate, loader.epoch(), rssGb(), elapsed(start));
+                                            + "  lr %.2e  %,.0f dec/s  epoch %d  rss %.1fG  %s%n",
+                                    b, done, m.loss(), m.tokenAcc(), m.actionAcc(), m.firstAcc(),
+                                    curLr, rate, loader.epoch(), rssGb(), elapsed(start));
                             csv.printf("%d,%d,train,%.5f,%.5f,%.5f,%.5f,%.0f%n", b, done, m.loss(), m.tokenAcc(),
                                     m.actionAcc(), m.firstAcc(), rate);
                             csv.flush();
@@ -193,10 +239,12 @@ public final class BcTrain {
                             lastLog = now;
                         }
                         if (valLoader != null && (b % valEvery == 0 || b == lastBatch)) {
-                            Metrics v = validate(trainer, valLoader, val, valBatches);
-                            System.out.printf("  validation  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
-                                    v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
-                            csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * lanes * steps, v.loss(),
+                            Metrics v = ema != null
+                                    ? ema.validate(dev, valLoader, val, valBatches)
+                                    : validate(trainer, valLoader, val, valBatches);
+                            System.out.printf("  validation%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                    ema != null ? " (ema)" : "", v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                            csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, v.loss(),
                                     v.tokenAcc(), v.actionAcc(), v.firstAcc());
                             csv.flush();
                             lastLog = System.nanoTime();
@@ -205,6 +253,12 @@ public final class BcTrain {
                             model.setProperty("Epoch", String.valueOf(b));
                             model.save(out, "bc");
                             System.out.println("  saved " + out.resolve(String.format("bc-%04d.params", b)));
+                            if (ema != null) {
+                                ema.save(out, b);
+                                System.out.println("  saved " + out.resolve(String.format("bc-ema-%04d.params", b)));
+                            }
+                            System.out.println("  loader: " + loader.filterReport());
+                            lastLog = System.nanoTime();
                         }
                     }
                 }
@@ -222,8 +276,10 @@ public final class BcTrain {
                 int len = maxActionLength(batch);
                 NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
                 NDArray target = nd.get(BatchTensors.ACTION_OUT).get(":, :, :" + len);
-                NDList outputs = trainer.evaluate(BcPolicy.inputs(nd, actionIn, state.h(sub), state.c(sub)));
-                m.add(loss(outputs.get(0), target, nd.get(BatchTensors.ACTION_MASK))[1].toFloatArray());
+                NDList outputs = trainer.evaluate(BcPolicyV2.inputs(nd, actionIn, state.h(sub), state.c(sub)));
+                // Validation uses unweighted actionMask so metrics stay comparable across runs.
+                NDArray mask = nd.get(BatchTensors.ACTION_MASK);
+                m.add(loss(outputs.get(0), target, mask, mask)[1].toFloatArray());
                 state.update(outputs.get(1), outputs.get(2));
             }
         }
@@ -231,24 +287,59 @@ public final class BcTrain {
     }
 
     /**
-     * Masked token cross-entropy. Returns {loss, stats} where stats (no gradient) is
-     * [loss*tokens, tokens, correct tokens, actions, correct actions, correct first keys].
-     * Accuracies are teacher-forced: each key is predicted given the Borg's previous keys.
+     * Weighted masked token cross-entropy. Optimization loss uses {@code actionWeight} (upweighting
+     * non-movement and danger decisions); reported {@code stats} are unweighted cross-entropy and
+     * accuracies so train/val metrics stay directly comparable.
+     *
+     * <p>Returns {@code {weightedLoss, stats}} where stats (no gradient) is
+     * {@code [unweightedLossSum, tokens, correctTokens, actions, correctActions, correctFirstKeys]}.
      */
-    static NDArray[] loss(NDArray logits, NDArray target, NDArray actionMask) {
-        NDArray tokenMask = target.neq(ActionCodec.PAD).toType(DataType.FLOAT32, false).mul(actionMask.expandDims(-1));
+    static NDArray[] loss(NDArray logits, NDArray target, NDArray actionMask, NDArray actionWeight) {
+        NDArray notPad = target.neq(ActionCodec.PAD).toType(DataType.FLOAT32, false);
+        NDArray tokenMask = notPad.mul(actionMask.expandDims(-1));
+        NDArray tokenWeight = notPad.mul(actionWeight.expandDims(-1));
         NDArray picked = logits.logSoftmax(-1).gather(target.expandDims(-1), -1).squeeze(-1);
-        NDArray tokens = tokenMask.sum();
-        NDArray lossSum = picked.mul(tokenMask).sum().neg();
-        NDArray loss = lossSum.div(tokens.maximum(1));
 
+        NDArray weightedLoss = picked.mul(tokenWeight).sum().neg().div(tokenWeight.sum().maximum(1));
+
+        NDArray tokens = tokenMask.sum();
+        NDArray unweightedLossSum = picked.stopGradient().mul(tokenMask).sum().neg();
         NDArray correct = logits.stopGradient().argMax(-1).eq(target).toType(DataType.FLOAT32, false).mul(tokenMask);
         NDArray wrongPerAction = tokenMask.sub(correct).sum(new int[] {-1});
         NDArray actionsOk = wrongPerAction.eq(0).toType(DataType.FLOAT32, false).mul(actionMask);
         NDArray firstOk = correct.get(":, :, 0");
-        NDArray stats = NDArrays.stack(new NDList(lossSum.stopGradient(), tokens, correct.sum(), actionMask.sum(),
+        NDArray stats = NDArrays.stack(new NDList(unweightedLossSum, tokens, correct.sum(), actionMask.sum(),
                 actionsOk.sum(), firstOk.sum()));
-        return new NDArray[] {loss, stats};
+        return new NDArray[] {weightedLoss, stats};
+    }
+
+    /** Linear warmup followed by cosine decay, anchored on global batch index across chunks. */
+    private static final class CosineSchedule implements Tracker {
+        private final long offset, warmup, total;
+        private final float peakLr, minLr;
+
+        CosineSchedule(long offset, long warmup, long total, float peakLr, float minLr) {
+            this.offset = offset;
+            this.warmup = Math.max(0, warmup);
+            this.total = Math.max(offset + 1, total);
+            this.peakLr = peakLr;
+            this.minLr = Math.min(minLr, peakLr);
+        }
+
+        @Override
+        public float getNewValue(int numUpdate) {
+            return atGlobalStep(offset + numUpdate);
+        }
+
+        float atGlobalStep(long step) {
+            if (warmup > 0 && step < warmup) {
+                return peakLr * (float) (step + 1) / (float) warmup;
+            }
+            if (minLr >= peakLr) return peakLr;
+            long decaySteps = Math.max(1, total - warmup);
+            double progress = Math.min(1.0, Math.max(0.0, (double) (step - warmup) / decaySteps));
+            return (float) (minLr + 0.5 * (peakLr - minLr) * (1.0 + Math.cos(Math.PI * progress)));
+        }
     }
 
     /** Longest action (tokens incl. EOS) in the batch, so the decoder skips all-PAD positions. */
@@ -273,8 +364,8 @@ public final class BcTrain {
 
         Lanes(NDManager parent, int lanes) {
             manager = parent.newSubManager();
-            h = manager.zeros(new Shape(lanes, BcPolicy.HIDDEN));
-            c = manager.zeros(new Shape(lanes, BcPolicy.HIDDEN));
+            h = manager.zeros(new Shape(lanes, BcPolicyV2.HIDDEN));
+            c = manager.zeros(new Shape(lanes, BcPolicyV2.HIDDEN));
         }
 
         NDArray h(NDManager sub) {
@@ -319,14 +410,143 @@ public final class BcTrain {
         double firstAcc() { return firstOk / Math.max(actions, 1); }
     }
 
+    /**
+     * CPU-side exponential moving average of model weights (~48 MB RAM, zero GPU memory overhead).
+     * Smooths out per-lane recency spikes at high LR. Never mutates the live training model's MPS
+     * tensors in place (saving uses a temporary CPU model; validation uses a temporary no-grad
+     * model on the target device).
+     */
+    private static final class EmaWeights {
+        private final double perBatchDecay;
+        private final Map<String, float[]> shadow = new LinkedHashMap<>();
+        private long lastUpdateBatch;
+
+        private EmaWeights(double perBatchDecay, long firstBatch) {
+            this.perBatchDecay = perBatchDecay;
+            this.lastUpdateBatch = firstBatch;
+        }
+
+        static EmaWeights init(Model model, Path resumeDir, long firstBatch, double perBatchDecay)
+                throws Exception {
+            EmaWeights ema = new EmaWeights(perBatchDecay, firstBatch);
+            Path emaFile = resumeDir != null
+                    ? resumeDir.resolve(String.format("bc-ema-%04d.params", firstBatch)) : null;
+            if (emaFile != null && Files.exists(emaFile)) {
+                try (Model tmp = Model.newInstance("bc-ema", Device.cpu())) {
+                    tmp.setBlock(new BcPolicyV2());
+                    tmp.load(resumeDir, "bc-ema", Map.of("epoch", String.valueOf(firstBatch)));
+                    for (Pair<String, Parameter> p : tmp.getBlock().getParameters()) {
+                        ema.shadow.put(p.getKey(), p.getValue().getArray().toFloatArray());
+                    }
+                }
+                System.out.println("resumed EMA weights from " + emaFile);
+            } else {
+                for (Pair<String, Parameter> p : model.getBlock().getParameters()) {
+                    ema.shadow.put(p.getKey(), toFloatArrayScoped(p.getValue().getArray()));
+                }
+            }
+            return ema;
+        }
+
+        /**
+         * Reads a float array without leaking DJL's temporary CPU tensor/sub-manager onto the
+         * parameter's long-lived NDManager when the parameter resides on MPS/GPU.
+         */
+        private static float[] toFloatArrayScoped(NDArray arr) {
+            try (NDManager sub = arr.getManager().newSubManager()) {
+                arr.tempAttach(sub);
+                return arr.toFloatArray();
+            }
+        }
+
+        void update(Model model, long globalBatch) {
+            long delta = Math.max(1, globalBatch - lastUpdateBatch);
+            lastUpdateBatch = globalBatch;
+            // Warm up EMA decay early in training so shadow weights don't lag random init.
+            double effDecay = Math.min(perBatchDecay, (1.0 + globalBatch) / (10.0 + globalBatch));
+            float beta = (float) Math.pow(effDecay, delta);
+            float alpha = 1f - beta;
+            for (Pair<String, Parameter> p : model.getBlock().getParameters()) {
+                float[] s = shadow.get(p.getKey());
+                float[] w = toFloatArrayScoped(p.getValue().getArray());
+                for (int i = 0; i < s.length; i++) {
+                    s[i] = beta * s[i] + alpha * w[i];
+                }
+            }
+        }
+
+        private byte[] serializeCpu() throws IOException {
+            try (Model tmp = Model.newInstance("bc-ema", Device.cpu())) {
+                BcPolicyV2 blk = new BcPolicyV2();
+                tmp.setBlock(blk);
+                blk.initialize(tmp.getNDManager(), DataType.FLOAT32, BcPolicyV2.initShapes(1, 1));
+                for (Pair<String, Parameter> p : blk.getParameters()) {
+                    p.getValue().getArray().set(shadow.get(p.getKey()));
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream(50 * 1024 * 1024);
+                blk.saveParameters(new DataOutputStream(baos));
+                return baos.toByteArray();
+            }
+        }
+
+        void save(Path outDir, long epoch) throws IOException {
+            try (Model tmp = Model.newInstance("bc-ema", Device.cpu())) {
+                BcPolicyV2 blk = new BcPolicyV2();
+                tmp.setBlock(blk);
+                blk.initialize(tmp.getNDManager(), DataType.FLOAT32, BcPolicyV2.initShapes(1, 1));
+                for (Pair<String, Parameter> p : blk.getParameters()) {
+                    p.getValue().getArray().set(shadow.get(p.getKey()));
+                }
+                tmp.setProperty("Epoch", String.valueOf(epoch));
+                tmp.save(outDir, "bc-ema");
+            }
+        }
+
+        Metrics validate(Device dev, BatchLoader loader, Lanes state, int batches) throws Exception {
+            Metrics m = new Metrics();
+            byte[] raw = serializeCpu();
+            try (Model eval = Model.newInstance("bc-ema", dev)) {
+                BcPolicyV2 blk = new BcPolicyV2();
+                eval.setBlock(blk);
+                NDManager evalMgr = eval.getNDManager();
+                blk.loadParameters(evalMgr, new DataInputStream(new ByteArrayInputStream(raw)));
+                ParameterStore ps = new ParameterStore(evalMgr, false);
+                for (int k = 0; k < batches; k++) {
+                    Batch batch = loader.next();
+                    try (NDManager sub = evalMgr.newSubManager()) {
+                        NDList nd = BatchTensors.toNDList(sub, batch);
+                        int len = maxActionLength(batch);
+                        NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
+                        NDArray target = nd.get(BatchTensors.ACTION_OUT).get(":, :, :" + len);
+                        NDList outputs = blk.forward(ps, BcPolicyV2.inputs(nd, actionIn, state.h(sub), state.c(sub)), false);
+                        NDArray mask = nd.get(BatchTensors.ACTION_MASK);
+                        m.add(loss(outputs.get(0), target, mask, mask)[1].toFloatArray());
+                        state.update(outputs.get(1), outputs.get(2));
+                    }
+                }
+            }
+            return m;
+        }
+    }
+
     /** Batch count in the newest bc-N.params of a run directory. */
     static long latestBatch(Path dir) throws IOException {
-        Pattern p = Pattern.compile("bc-(\\d+)\\.params");
+        return latestBatch(dir, "bc");
+    }
+
+    /** Batch count in the newest {@code <prefix>-N.params} of a run directory, or -1 if none. */
+    static long latestBatchOrNone(Path dir, String prefix) throws IOException {
+        Pattern p = Pattern.compile(Pattern.quote(prefix) + "-(\\d+)\\.params");
         try (Stream<Path> files = Files.list(dir)) {
             return files.map(f -> p.matcher(f.getFileName().toString())).filter(Matcher::matches)
-                    .mapToLong(m -> Long.parseLong(m.group(1))).max()
-                    .orElseThrow(() -> new IllegalArgumentException("no bc-*.params in " + dir));
+                    .mapToLong(m -> Long.parseLong(m.group(1))).max().orElse(-1L);
         }
+    }
+
+    static long latestBatch(Path dir, String prefix) throws IOException {
+        long batch = latestBatchOrNone(dir, prefix);
+        if (batch < 0) throw new IllegalArgumentException("no " + prefix + "-*.params in " + dir);
+        return batch;
     }
 
     /** Resident memory of this process in GB (MPS and libtorch memory is native, not Java heap); -1 if unknown. */

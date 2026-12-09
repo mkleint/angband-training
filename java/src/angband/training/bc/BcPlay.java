@@ -96,6 +96,7 @@ public final class BcPlay {
                   --record-screens N screens kept before the end of a recorded game (default 300)
                   --fixed            play Human Warriors instead of random characters
                   --no-auto-study    let the model learn spells itself instead of studying automatically
+                  --raw              when --model is a directory, load bc-*.params instead of bc-ema-*.params
                   --gear-model PATH  optional GearScorer run dir or gear-NNNN.params to pick best/worst
                                      copy on w/d/s and block downgrades
                   --auto-wield       with --gear-model, automatically wield clear upgrades in pack
@@ -114,7 +115,7 @@ public final class BcPlay {
         double temperature = 1.0;
         float wieldMargin = 0.75f, leaveBias = 0.0f;
         String device = "mps";
-        boolean fixed = false, autoStudy = true, autoWield = false;
+        boolean fixed = false, autoStudy = true, autoWield = false, rawWeights = false;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -137,6 +138,7 @@ public final class BcPlay {
                 case "--record-screens" -> recordScreens = Integer.parseInt(args[++i]);
                 case "--fixed" -> fixed = true;
                 case "--no-auto-study" -> autoStudy = false;
+                case "--raw" -> rawWeights = true;
                 case "--seed" -> seed = Long.parseLong(args[++i]);
                 default -> usage();
             }
@@ -150,7 +152,7 @@ public final class BcPlay {
         Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n");
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
-        try (Model model = loadModel(modelPath, dev);
+        try (Model model = loadModel(modelPath, dev, rawWeights);
              GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, dev) : null;
              StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, dev) : null) {
             if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, autoWield, wieldMargin);
@@ -160,25 +162,38 @@ public final class BcPlay {
         }
     }
 
-    /** Loads a run directory's latest checkpoint, or the given bc-NNNN.params file. */
+    /** Loads a run directory's latest checkpoint (preferring bc-ema-*.params), or a given .params file. */
     static Model loadModel(Path path, Device dev) throws Exception {
+        return loadModel(path, dev, false);
+    }
+
+    static Model loadModel(Path path, Device dev, boolean rawWeights) throws Exception {
         Model model = Model.newInstance("bc", dev);
-        model.setBlock(new BcPolicy());
+        model.setBlock(new BcPolicyV2());
+        String prefix;
         if (Files.isDirectory(path)) {
             // Pass the epoch explicitly: DJL's default lookup matches only 4-digit epochs (\d{4}).
-            long batch = BcTrain.latestBatch(path);
-            model.load(path, "bc", Map.of("epoch", String.valueOf(batch)));
+            long emaBatch = rawWeights ? -1L : BcTrain.latestBatchOrNone(path, "bc-ema");
+            if (emaBatch >= 0) {
+                prefix = "bc-ema";
+                model.load(path, prefix, Map.of("epoch", String.valueOf(emaBatch)));
+            } else {
+                prefix = "bc";
+                long batch = BcTrain.latestBatch(path);
+                model.load(path, prefix, Map.of("epoch", String.valueOf(batch)));
+            }
         } else {
             Matcher m = Pattern.compile("(.+)-(\\d+)\\.params").matcher(path.getFileName().toString());
             if (!m.matches()) throw new IllegalArgumentException("expected a run directory or <prefix>-NNNN.params: " + path);
-            model.load(path.toAbsolutePath().getParent(), m.group(1), Map.of("epoch", m.group(2)));
+            prefix = m.group(1);
+            model.load(path.toAbsolutePath().getParent(), prefix, Map.of("epoch", m.group(2)));
         }
-        System.out.printf("model %s (batch %s) on %s%n", path, model.getProperty("Epoch"), dev);
+        System.out.printf("model %s (BcPolicyV2, %s batch %s) on %s%n", path, prefix, model.getProperty("Epoch"), dev);
         return model;
     }
 
     private final Model model;
-    private final BcPolicy policy;
+    private final BcPolicyV2 policy;
     private final GearEvaluator gear;
     private final boolean autoWield;
     private final float wieldMargin;
@@ -198,7 +213,7 @@ public final class BcPlay {
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
             int recordScreens, boolean fixed, boolean autoStudy, long seed) {
         this.model = model;
-        this.policy = (BcPolicy) model.getBlock();
+        this.policy = (BcPolicyV2) model.getBlock();
         this.gear = gear;
         this.autoWield = autoWield && gear != null;
         this.wieldMargin = wieldMargin;
@@ -222,6 +237,7 @@ public final class BcPlay {
     /** One game slot: an Angband process and the game currently played in it. */
     private final class Slot {
         final AngbandEnv env;
+        final ObservationEncoder.StepState stepState = new ObservationEncoder.StepState();
         Game game;
         Snapshot screen;
         boolean reset = true;
@@ -235,33 +251,36 @@ public final class BcPlay {
         ExecutorService pool = Executors.newFixedThreadPool(parallel);
         Slot[] slots = new Slot[parallel];
         long start = System.nanoTime(), lastReport = start;
-        try (PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("games.csv")))) {
+        try (PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("games.csv")));
+             NDManager stateManager = model.getNDManager().newSubManager()) {
             csv.println(Game.CSV_HEADER);
             for (int i = 0; i < parallel; i++) slots[i] = new Slot(i);
             parallelFor(pool, slots, s -> startGame(s));
 
             NDManager root = model.getNDManager();
             ParameterStore ps = new ParameterStore(root, false);
-            NDManager stateManager = root.newSubManager();
-            NDArray h = stateManager.zeros(new Shape(parallel, BcPolicy.HIDDEN));
-            NDArray c = stateManager.zeros(new Shape(parallel, BcPolicy.HIDDEN));
+            NDArray h = stateManager.zeros(new Shape(parallel, BcPolicyV2.HIDDEN));
+            NDArray c = stateManager.zeros(new Shape(parallel, BcPolicyV2.HIDDEN));
             while (Arrays.stream(slots).anyMatch(s -> s.game != null)) {
                 int[][] actions;
                 try (NDManager sub = root.newSubManager()) {
                     Batch b = new Batch(parallel, 1);
                     for (int i = 0; i < parallel; i++) {
-                        ObservationEncoder.encode(slots[i].screen, b, i);
-                        b.reset[i] = slots[i].reset || slots[i].game == null ? 1 : 0;
+                        boolean reset = slots[i].reset || slots[i].game == null;
+                        if (reset) slots[i].stepState.reset();
+                        ObservationEncoder.encode(slots[i].screen, slots[i].stepState, reset, b, i);
+                        b.reset[i] = reset ? 1 : 0;
                         slots[i].reset = false;
                     }
                     NDList nd = BatchTensors.toNDList(sub, b);
-                    NDList core = policy.core(ps, BcPolicy.inputs(nd, nd.get(BatchTensors.ACTION_IN), h, c), false);
-                    actions = decode(sub, ps, core.get(0), slots);
+                    // Move previous h/c into sub so LSTM intermediates land on sub and old h/c are freed on sub.close().
+                    h.attach(sub);
+                    c.attach(sub);
+                    NDList core = policy.core(ps, BcPolicyV2.inputs(nd, nd.get(BatchTensors.ACTION_IN), h, c), false);
+                    actions = decode(sub, ps, core.get(0), core.get(3), core.get(4), slots);
                     NDArray nh = core.get(1), nc = core.get(2);
                     nh.attach(stateManager);
                     nc.attach(stateManager);
-                    h.close();
-                    c.close();
                     h = nh;
                     c = nc;
                 }
@@ -293,8 +312,6 @@ public final class BcPlay {
                     lastReport = now;
                 }
             }
-            h.close();
-            c.close();
         } finally {
             pool.shutdownNow();
             for (Slot s : slots) if (s != null) s.env.close();
@@ -319,16 +336,17 @@ public final class BcPlay {
             s.screen = s.env.reset();
             s.game = new Game(id, s.screen, id <= record);
             s.reset = true;
+            s.stepState.reset();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
     }
 
     /**
-     * Decodes one action per slot from the context [P, HIDDEN]: re-runs the decoder on the
-     * growing key prefix until every slot has produced EOS.
+     * Decodes one action per slot from the context [P, HIDDEN] and entity memory [P, 96, 64]:
+     * re-runs the decoder on the growing key prefix until every slot has produced EOS.
      */
-    private int[][] decode(NDManager m, ParameterStore ps, NDArray core, Slot[] slots) {
+    private int[][] decode(NDManager m, ParameterStore ps, NDArray core, NDArray mem, NDArray memMask, Slot[] slots) {
         int p = slots.length, maxLen = ActionCodec.MAX_LEN;
         int[][] tokens = new int[p][maxLen];
         int[] len = new int[p];
@@ -346,17 +364,14 @@ public final class BcPlay {
                 in[i * (k + 1)] = ActionCodec.BOS;
                 for (int j = 0; j < k; j++) in[i * (k + 1) + j + 1] = tokens[i][j];
             }
-            NDArray logits = policy.decode(ps, core, m.create(in, new Shape(p, k + 1)), false)
+            NDArray logits = policy.decode(ps, core, mem, memMask, m.create(in, new Shape(p, k + 1)), false)
                     .get(":, " + k + ", :");
             float[] l = logits.toFloatArray();
             for (int i = 0; i < p; i++) {
                 if (done[i]) continue;
                 boolean[] blocked = avail[i].blockedLetters(prefix[i], len[i]);
-                if (k == 0 && storeCtrl != null && slots[i].game.justExitedStore(slots[i].screen)) {
-                    // Block stay-still/re-enter ('5', ',', Enter) on a shop door we just finished with
-                    if (blocked == null) blocked = new boolean[128];
-                    blocked['5'] = true;
-                    blocked[','] = true;
+                if (k == 0 && storeCtrl != null) {
+                    blocked = slots[i].game.blockStoreReentry(slots[i].screen, blocked);
                 }
                 int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked);
                 if (t == ActionCodec.EOS) {
@@ -432,6 +447,7 @@ public final class BcPlay {
     private void act(Slot s, int[] action) {
         Game g = s.game;
         if (g == null) return;
+        Snapshot preScreen = s.screen;
         if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
             try {
                 handleStore(s);
@@ -441,6 +457,7 @@ public final class BcPlay {
                 g.outcome = "crashed";
                 g.cause = e.getMessage();
             }
+            s.stepState.update(preScreen);
             return;
         }
         String described = ActionCodec.describe(action);
@@ -488,6 +505,7 @@ public final class BcPlay {
             g.cause = e.getMessage();
             return;
         }
+        s.stepState.update(preScreen);
         if (s.screen.isDead()) {
             g.outcome = "died";
             g.cause = deathCause(s);
@@ -679,7 +697,12 @@ public final class BcPlay {
                 if (sameLight && curLight.fuelTurns >= 500) continue;
             }
             GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
-            boolean emptyTarget = !eq[up.eqSlot()].present;
+            int eqSlot = up.eqSlot();
+            // Prevent A<->B auto-wield oscillation on the same slot
+            if (g.actions - g.lastAutoWieldAction[eqSlot] < 20) continue;
+            String giKey = gi.kindId + ":" + gi.egoId + ":" + gi.artId;
+            if (giKey.equals(g.recentlyRemovedKey[eqSlot]) && g.actions - g.lastAutoWieldAction[eqSlot] < 250) continue;
+            boolean emptyTarget = !eq[eqSlot].present;
             float threshold = emptyTarget ? 0.0f : wieldMargin;
             if (up.delta() > threshold && (bestUp == null || up.delta() > bestUp.delta())) {
                 bestUp = up;
@@ -689,11 +712,13 @@ public final class BcPlay {
         }
         if (bestItem == null) return;
 
+        int eqSlot = bestUp.eqSlot();
+        GearItem prevEq = eq[eqSlot];
         int turnBefore = sc.stat(Snapshot.TURN);
         StringBuilder keys = new StringBuilder().append('w').append((char) bestLetter);
         sc = s.env.step('w', bestLetter);
         if (sc.row(0).contains("Replace which ring")) {
-            char ringLetter = GearProps.EQUIP_LETTERS[bestUp.eqSlot()];
+            char ringLetter = GearProps.EQUIP_LETTERS[eqSlot];
             keys.append(ringLetter);
             sc = s.env.step(ringLetter);
         }
@@ -705,6 +730,9 @@ public final class BcPlay {
         g.observe(sc);
         if (sc.stat(Snapshot.TURN) != turnBefore) {
             g.autoWielded++;
+            g.lastAutoWieldAction[eqSlot] = g.actions;
+            g.recentlyRemovedKey[eqSlot] = prevEq.present
+                    ? (prevEq.kindId + ":" + prevEq.egoId + ":" + prevEq.artId) : null;
             g.note(String.format("auto-wield %s (%s, delta %+.2f): %s",
                     keys, bestItem.raw, bestUp.delta(), sc.row(0).strip()));
         } else {
@@ -929,10 +957,14 @@ public final class BcPlay {
         int directionsSent, directionsDropped, truncated, itemActions, substitutions, unresolved;
         int studied, studyFailed, nextStudyAt, spellSubstitutions, throwSwitches;
         int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
+        final int[] lastAutoWieldAction = new int[GearProps.NUM_EQUIP];
+        final String[] recentlyRemovedKey = new String[GearProps.NUM_EQUIP];
         int storeVisits, storeBuys, storeSells;
         final float[] lastSidebarStats = new float[5];
         boolean hasSidebarStats;
         int exitedStoreTurn = Integer.MIN_VALUE, exitedStoreGold = Integer.MIN_VALUE, exitedStoreInvenHash = 0;
+        final Map<Integer, Integer> recentStoreDoors = new HashMap<>(); // (y*100+x) -> actions when exited
+        int storeCooldownGold = Integer.MIN_VALUE, storeCooldownLevel = -1;
         String outcome, cause = "", lastMessage = "";
         long seconds;
         final PrintWriter keyLog;
@@ -940,6 +972,7 @@ public final class BcPlay {
 
         Game(int id, Snapshot first, boolean recorded) throws IOException {
             this.id = id;
+            Arrays.fill(lastAutoWieldAction, -1000);
             race = first.row(1).substring(0, 12).trim();
             cls = first.row(3).substring(0, 12).trim();
             startTurn = lastTurn = first.stat(Snapshot.TURN);
@@ -1026,6 +1059,14 @@ public final class BcPlay {
             exitedStoreTurn = s.stat(Snapshot.TURN);
             exitedStoreGold = s.stat(Snapshot.AU);
             exitedStoreInvenHash = s.panelText(Snapshot.INVEN).hashCode();
+            if (s.stat(Snapshot.DEPTH) == 0) {
+                int[] at = ObservationEncoder.findPlayer(s);
+                if (at != null) {
+                    recentStoreDoors.put(at[1] * 100 + at[0], actions);
+                    storeCooldownGold = s.stat(Snapshot.AU);
+                    storeCooldownLevel = s.stat(Snapshot.LEV);
+                }
+            }
         }
 
         boolean justExitedStore(Snapshot s) {
@@ -1033,6 +1074,46 @@ public final class BcPlay {
                     && s.stat(Snapshot.TURN) == exitedStoreTurn
                     && s.stat(Snapshot.AU) == exitedStoreGold
                     && s.panelText(Snapshot.INVEN).hashCode() == exitedStoreInvenHash;
+        }
+
+        /**
+         * Blocks re-entering a shop door we recently left in town until gold/level/depth changes
+         * or 120 actions elapse, preventing town store-bounce loops.
+         */
+        boolean[] blockStoreReentry(Snapshot s, boolean[] blocked) {
+            if (s.stat(Snapshot.DEPTH) > 0) {
+                if (!recentStoreDoors.isEmpty()) recentStoreDoors.clear();
+                return blocked;
+            }
+            if (recentStoreDoors.isEmpty() && !justExitedStore(s)) return blocked;
+            if (s.stat(Snapshot.AU) != storeCooldownGold || s.stat(Snapshot.LEV) != storeCooldownLevel) {
+                recentStoreDoors.clear();
+            }
+            if (justExitedStore(s)) {
+                if (blocked == null) blocked = new boolean[128];
+                blocked['5'] = true;
+                blocked[','] = true;
+            }
+            int[] at = ObservationEncoder.findPlayer(s);
+            if (at == null || recentStoreDoors.isEmpty()) return blocked;
+            int px = at[0], py = at[1];
+            recentStoreDoors.values().removeIf(a -> actions - a >= 120);
+            if (recentStoreDoors.containsKey(py * 100 + px)) {
+                if (blocked == null) blocked = new boolean[128];
+                blocked['5'] = true;
+                blocked[','] = true;
+            }
+            // Block stepping directly back onto a recently exited shop door
+            int[] dirs = {'1', '2', '3', '4', '6', '7', '8', '9'};
+            int[] dxs = {-1, 0, 1, -1, 1, -1, 0, 1};
+            int[] dys = {1, 1, 1, 0, 0, -1, -1, -1};
+            for (int i = 0; i < dirs.length; i++) {
+                if (recentStoreDoors.containsKey((py + dys[i]) * 100 + (px + dxs[i]))) {
+                    if (blocked == null) blocked = new boolean[128];
+                    blocked[dirs[i]] = true;
+                }
+            }
+            return blocked;
         }
 
         void finish() throws IOException {

@@ -25,14 +25,15 @@ MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/
 JAVA_OPTS=${JAVA_OPTS:--Xmx8g}
 CHUNK=${CHUNK:-20000000}
 
-# Find --out, --decisions, --resume and whether any trace path was given (options below take a value).
-value_opts=" --out --device --decisions --lanes --steps --lr --log-every --val-every --val-batches --val-percent --save-every --resume --seed "
-out="" decisions=10000000 resume="" paths=0 prev=""
+# Find --out, --decisions, --total-decisions, --resume and whether any trace path was given (options below take a value).
+value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --seed "
+out="" decisions=10000000 total_decisions="" resume="" paths=0 prev=""
 args=()
 for a in "$@"; do
     case "$prev" in
         --out) out=$a ;;
         --decisions) decisions=${a//_/} ;;
+        --total-decisions) total_decisions=${a//_/} ;;
         --resume) resume=$a ;;
     esac
     if [[ "$prev" != --decisions && "$prev" != --resume && "$a" != --decisions && "$a" != --resume ]]; then args+=("$a"); fi
@@ -40,6 +41,9 @@ for a in "$@"; do
     if [[ "$a" == --* ]]; then prev=$a; else prev=""; fi
 done
 if [[ $paths -eq 0 ]]; then args+=(data); fi
+if [[ -z "$total_decisions" && -z "$resume" ]]; then
+    args+=(--total-decisions "$decisions")
+fi
 if [[ -z "$out" ]]; then
     out="runs/bc-$(date +%Y%m%d-%H%M%S)"
     args=(--out "$out" "${args[@]}")

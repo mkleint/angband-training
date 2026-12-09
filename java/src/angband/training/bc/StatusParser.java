@@ -1,0 +1,180 @@
+package angband.training.bc;
+
+import angband.training.Snapshot;
+
+/**
+ * Fast, allocation-minimal parser for Angband 4.2 status flags (Row 23) and sidebar combat cues
+ * (AC, speed, tracked monster health bar in Cols 0..12).
+ *
+ * <p>All strings match {@code angband/lib/gamedata/player_timed.txt} and
+ * {@code angband/src/ui-display.c}.
+ */
+public final class StatusParser {
+
+    /** Number of parsed status/sidebar floats written by {@link #parse}. */
+    public static final int COUNT = 15;
+
+    public static final int IDX_POISONED = 0;
+    public static final int IDX_CUT = 1;
+    public static final int IDX_STUN = 2;
+    public static final int IDX_BLIND = 3;
+    public static final int IDX_CONFUSED = 4;
+    public static final int IDX_AFRAID = 5;
+    public static final int IDX_PARALYZED = 6;
+    public static final int IDX_HALLUC = 7;
+    public static final int IDX_AMNESIAC = 8;
+    public static final int IDX_SPEED = 9;
+    public static final int IDX_RECALL = 10;
+    public static final int IDX_STUDY_READY = 11;
+    public static final int IDX_DTRAP = 12;
+    public static final int IDX_AC = 13;
+    public static final int IDX_MON_HP = 14;
+
+    private static final int COLOUR_WHITE = 1;
+
+    private StatusParser() {
+    }
+
+    /**
+     * Parses Row 23 status flags and sidebar AC/speed/monster-health into
+     * {@code out[off .. off + COUNT)}.
+     *
+     * @return true if the character currently has a dangerous status effect (poison, cut, stun,
+     *         blind, confused, afraid, paralyzed)
+     */
+    public static boolean parse(Snapshot s, float[] out, int off) {
+        String bar = s.row(Snapshot.ROWS - 1);
+
+        float poisoned = bar.contains("Poisoned") ? 1f : 0f;
+        float cut = parseCut(bar);
+        float stun = parseStun(bar);
+        float blind = bar.contains("Blind") ? 1f : 0f;
+        float confused = bar.contains("Confused") ? 1f : 0f;
+        float afraid = (bar.contains("Afraid") || bar.contains("Terror")) ? 1f : 0f;
+        float paralyzed = bar.contains("Paralyzed") ? 1f : 0f;
+        float halluc = bar.contains("Halluc") ? 1f : 0f;
+        float amnesiac = bar.contains("Amnesiac") ? 1f : 0f;
+        float recall = bar.contains("Recall") ? 1f : 0f;
+        float studyReady = parseStudyReady(s, bar);
+        float dtrap = bar.contains("DTrap") ? 1f : 0f;
+
+        float ac = 0f;
+        float speed = 0f;
+        boolean foundSpeed = false;
+        float monHp = -1f;
+
+        // Sidebar is in rows 12..22, cols 0..12.
+        for (int y = 12; y <= 22; y++) {
+            String row = s.row(y);
+            if (ac == 0f && row.startsWith("Cur AC")) {
+                ac = clamp(parseTrailingInt(row, 6, 12) / 100f, 0f, 3f);
+            } else if (!foundSpeed && (row.startsWith("Fast (") || row.startsWith("Slow ("))) {
+                int sp = parseSignedInt(row, 6, 12);
+                speed = clamp(sp / 20f, -2f, 2f);
+                foundSpeed = true;
+            } else if (monHp < 0f && row.charAt(0) == '[' && row.charAt(11) == ']') {
+                int filled = 0;
+                boolean valid = true;
+                for (int x = 1; x <= 10; x++) {
+                    char ch = row.charAt(x);
+                    if (ch == '*') {
+                        filled++;
+                    } else if (ch != '-') {
+                        valid = false;
+                        break;
+                    }
+                }
+                if (valid) monHp = filled / 10f;
+            }
+        }
+        if (!foundSpeed) {
+            if (bar.contains("Haste")) speed = 0.5f;
+            else if (bar.contains("Slow")) speed = -0.5f;
+        }
+
+        out[off + IDX_POISONED] = poisoned;
+        out[off + IDX_CUT] = cut;
+        out[off + IDX_STUN] = stun;
+        out[off + IDX_BLIND] = blind;
+        out[off + IDX_CONFUSED] = confused;
+        out[off + IDX_AFRAID] = afraid;
+        out[off + IDX_PARALYZED] = paralyzed;
+        out[off + IDX_HALLUC] = halluc;
+        out[off + IDX_AMNESIAC] = amnesiac;
+        out[off + IDX_SPEED] = speed;
+        out[off + IDX_RECALL] = recall;
+        out[off + IDX_STUDY_READY] = studyReady;
+        out[off + IDX_DTRAP] = dtrap;
+        out[off + IDX_AC] = ac;
+        out[off + IDX_MON_HP] = monHp;
+
+        return poisoned > 0f || cut >= 0.30f || stun > 0f || blind > 0f
+                || confused > 0f || afraid > 0f || paralyzed > 0f;
+    }
+
+    private static float parseCut(String bar) {
+        if (bar.contains("Mortal Wound")) return 1.0f;
+        if (bar.contains("Deep Gash")) return 0.90f;
+        if (bar.contains("Severe Cut")) return 0.75f;
+        if (bar.contains("Nasty Cut")) return 0.60f;
+        if (bar.contains("Bad Cut")) return 0.45f;
+        if (bar.contains("Light Cut")) return 0.30f;
+        if (bar.contains("Graze")) return 0.15f;
+        return 0f;
+    }
+
+    private static float parseStun(String bar) {
+        if (bar.contains("Knocked Out")) return 1.0f;
+        if (bar.contains("Heavy Stun")) return 0.75f;
+        if (bar.contains("Stun")) return 0.40f;
+        return 0f;
+    }
+
+    private static float parseStudyReady(Snapshot s, String bar) {
+        int idx = bar.indexOf("Study (");
+        if (idx < 0) return 0f;
+        return s.attrAt(idx, Snapshot.ROWS - 1) == COLOUR_WHITE ? 1f : 0f;
+    }
+
+    private static int parseTrailingInt(String s, int from, int to) {
+        int end = Math.min(to, s.length());
+        int val = 0;
+        boolean neg = false, seen = false;
+        for (int i = from; i < end; i++) {
+            char c = s.charAt(i);
+            if (!seen && c == '-') {
+                neg = true;
+            } else if (c >= '0' && c <= '9') {
+                val = val * 10 + (c - '0');
+                seen = true;
+            } else if (seen) {
+                break;
+            }
+        }
+        return neg ? -val : val;
+    }
+
+    private static int parseSignedInt(String s, int from, int to) {
+        int end = Math.min(to, s.length());
+        int val = 0;
+        boolean neg = false, seen = false;
+        for (int i = from; i < end; i++) {
+            char c = s.charAt(i);
+            if (!seen && c == '-') {
+                neg = true;
+            } else if (!seen && c == '+') {
+                neg = false;
+            } else if (c >= '0' && c <= '9') {
+                val = val * 10 + (c - '0');
+                seen = true;
+            } else if (seen) {
+                break;
+            }
+        }
+        return neg ? -val : val;
+    }
+
+    private static float clamp(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+}

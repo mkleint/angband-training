@@ -29,7 +29,10 @@ public final class BcExamples {
         "chp", "mhp", "csp", "msp", "au", "turn", "food", "race", "class", "is_dead"};
     private static final String[] FEATURE_NAMES = {"depth/50", "max_depth/50", "lev/50", "max_lev/50",
         "log1p(exp)/16", "log1p(max_exp)/16", "chp/mhp (-1..1)", "log1p(mhp)/8", "csp/msp (0..1)",
-        "log1p(msp)/8", "log1p(au)/16", "food/20000 (0..2)", "is_dead", "has_@", "caster (msp>0)"};
+        "log1p(msp)/8", "log1p(au)/16", "food/20000 (0..2)", "is_dead", "has_@", "caster (msp>0)",
+        "poisoned", "cut_severity", "stun_severity", "blind", "confused", "afraid", "paralyzed",
+        "halluc", "amnesiac", "speed/20", "recall", "study_ready", "dtrap", "ac/100", "mon_hp_bar",
+        "delta_hp", "delta_sp", "delta_depth", "cursor_on_@"};
     /** Angband colour letters (z-color.h), index = attr. */
     private static final String COLOUR_LETTERS = "dwsorgbuDWPyRGBUpvtmYiTVIMzZ";
     private static final String[] COLOUR_NAMES = {"dark", "white", "slate", "orange", "red", "green", "blue",
@@ -263,7 +266,7 @@ public final class BcExamples {
         if (shown < ActionCodec.MAX_LEN) md.append("| ").append(shown).append("..31 | 0 | PAD | 0 | PAD |\n");
         md.append('\n');
 
-        md.append("### `stats` (FLOAT32 [15])\n\n| # | feature | value |\n|---:|---|---:|\n");
+        md.append("### `stats` (FLOAT32 [" + ObservationEncoder.STATS + "])\n\n| # | feature | value |\n|---:|---|---:|\n");
         for (int i = 0; i < ObservationEncoder.STATS; i++) {
             md.append("| ").append(i).append(" | ").append(FEATURE_NAMES[i]).append(" | ")
                     .append(String.format("%.4f", b.stats[i])).append(" |\n");
@@ -293,20 +296,20 @@ public final class BcExamples {
                 .append("<details><summary>screenAttrs ids</summary>\n\n```text\n")
                 .append(idGrid(b.screenAttrs, Snapshot.ROWS, Snapshot.COLS)).append("```\n</details>\n\n");
 
-        md.append("### `panelChars` / `panelAttrs` (INT64 [U, 24, 80]), `panelIndex` (INT64 [" + Snapshot.PANELS + "])\n\n");
-        md.append("A batch stores each distinct panel once (`panelChars` / `panelAttrs`, U of them) and "
-                + "`panelIndex` points each step's inventory, equipment, monster list and spells panels at one of them; "
-                + "here `panelIndex` = ").append(java.util.Arrays.toString(java.util.Arrays.copyOf(b.panelIndex, Snapshot.PANELS)))
-                .append(". Same id scheme as the screen. Only the rows up to the last non-blank one are shown "
-                + "(the rest are spaces: char id 0).\n\n");
-        for (int q = 0; q < Snapshot.PANELS; q++) {
-            int rows = panelRows(s, q), off = b.panelIndex[q] * Snapshot.CELLS;
+        md.append("### `fullPanelChars` / `fullPanelAttrs` (INT64 [Uf, 24, 80]), `fullPanelIndex` (INT64 [3])\n\n");
+        md.append("A batch stores each distinct full-width panel (inventory, equipment, monster list) once and "
+                + "`fullPanelIndex` points to them; here `fullPanelIndex` = ")
+                .append(java.util.Arrays.toString(java.util.Arrays.copyOf(b.fullPanelIndex, ObservationEncoder.FULL_PANELS)))
+                .append(". The spells panel is unpacked into 48 half-width entries (`[Us, 48, 40]`, `spellPanelIndex` = ")
+                .append(b.spellPanelIndex[0]).append(").\n\n");
+        for (int q = 0; q < ObservationEncoder.FULL_PANELS; q++) {
+            int rows = panelRows(s, q), off = b.fullPanelIndex[q] * Snapshot.CELLS;
             if (rows == 0) continue;
-            byte[] pc = java.util.Arrays.copyOfRange(b.panelChars, off, off + rows * Snapshot.COLS);
-            byte[] pa = java.util.Arrays.copyOfRange(b.panelAttrs, off, off + rows * Snapshot.COLS);
-            md.append("<details><summary>panelChars[").append(q).append("] ids (").append(Snapshot.PANEL_NAMES[q])
+            byte[] pc = java.util.Arrays.copyOfRange(b.fullPanelChars, off, off + rows * Snapshot.COLS);
+            byte[] pa = java.util.Arrays.copyOfRange(b.fullPanelAttrs, off, off + rows * Snapshot.COLS);
+            md.append("<details><summary>fullPanelChars[").append(q).append("] ids (").append(Snapshot.PANEL_NAMES[q])
                     .append(")</summary>\n\n```text\n").append(idGrid(pc, rows, Snapshot.COLS)).append("```\n</details>\n\n")
-                    .append("<details><summary>panelAttrs[").append(q).append("] ids (").append(Snapshot.PANEL_NAMES[q])
+                    .append("<details><summary>fullPanelAttrs[").append(q).append("] ids (").append(Snapshot.PANEL_NAMES[q])
                     .append(")</summary>\n\n```text\n").append(idGrid(pa, rows, Snapshot.COLS)).append("```\n</details>\n\n");
         }
         return md.toString();

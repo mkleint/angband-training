@@ -3,9 +3,11 @@ package angband.training.bc;
 import angband.training.Snapshot;
 
 /**
- * Turns a {@link Snapshot} into model inputs: the whole screen and the panels (inventory,
- * equipment, monster list, spells) as char/colour ids, a crop of the map centred on the player,
- * normalised status values and race/class ids.
+ * Turns a {@link Snapshot} (plus optional per-lane/per-game {@link StepState}) into model inputs:
+ * the whole 24x80 screen, split deduplicated panels (full-width INVEN/EQUIP/MONLIST and 48-entry
+ * half-width SPELLS with non-empty row masks), a 21x21 map crop centred on {@code @}, map/cursor
+ * coordinates for CoordConv, 36 normalised stats (core + Row-23 status flags + sidebar + step
+ * deltas), race/class ids, and previous-action tokens.
  */
 public final class ObservationEncoder {
     /** Char ids: printable ASCII 0x20..0x7E map to 0..94. */
@@ -19,8 +21,41 @@ public final class ObservationEncoder {
     /** Map area of the 80x24 main screen (ROW_MAP = 1, bottom status line, COL_MAP = 13). */
     static final int MAP_TOP = 1, MAP_BOTTOM = Snapshot.ROWS - 2, MAP_LEFT = 13;
 
-    public static final int STATS = 15;
+    /** Spells panel packs two 40-char columns per 24 rows = 48 spell entries. */
+    public static final int SPELL_ENTRIES = Snapshot.ROWS * 2; // 48
+    public static final int SPELL_WIDTH = Snapshot.COLS / 2;   // 40
+    public static final int FULL_PANELS = 3; // INVEN, EQUIP, MONLIST
+
+    /** Number of map/cursor metadata floats: playerY, playerX, hasAt, cursorY, cursorX. */
+    public static final int MAP_META = 5;
+
+    /** 15 core + 15 StatusParser + 4 step-delta/prompt cues = 34. */
+    public static final int CORE_STATS = 15;
+    public static final int DELTA_OFFSET = CORE_STATS + StatusParser.COUNT; // 30
+    public static final int STATS = DELTA_OFFSET + 4; // 34
+
     public static final int RACE_VOCAB = 16, CLASS_VOCAB = 16;
+
+    /** Per-lane (training) / per-game (live play) temporal state for safe delta features. */
+    public static final class StepState {
+        boolean hasPrev;
+        int prevChp, prevCsp, prevDepth;
+
+        public void reset() {
+            hasPrev = false;
+            prevChp = 0;
+            prevCsp = 0;
+            prevDepth = 0;
+        }
+
+        /** Updates temporal state after observing {@code s}. */
+        public void update(Snapshot s) {
+            hasPrev = true;
+            prevChp = s.stat(Snapshot.CHP);
+            prevCsp = s.stat(Snapshot.CSP);
+            prevDepth = s.stat(Snapshot.DEPTH);
+        }
+    }
 
     private ObservationEncoder() {
     }
@@ -33,8 +68,17 @@ public final class ObservationEncoder {
         return a < ATTR_OTHER ? a : ATTR_OTHER;
     }
 
-    /** Encodes the snapshot into step i of the batch (i = lane * steps + t). */
-    public static void encode(Snapshot s, Batch b, int i) {
+    /** Convenience overload without temporal state (e.g. single-frame examples). */
+    public static boolean encode(Snapshot s, Batch b, int i) {
+        return encode(s, null, true, b, i);
+    }
+
+    /**
+     * Encodes the snapshot into step {@code i} of the batch ({@code i = lane * steps + t}).
+     *
+     * @return true if the character is currently in a dangerous state (low HP or bad status effect)
+     */
+    public static boolean encode(Snapshot s, StepState prev, boolean reset, Batch b, int i) {
         int screenOff = i * Snapshot.CELLS;
         for (int y = 0; y < Snapshot.ROWS; y++) {
             for (int x = 0; x < Snapshot.COLS; x++) {
@@ -44,17 +88,45 @@ public final class ObservationEncoder {
             }
         }
 
+        // Full-width panels: INVEN (0), EQUIP (1), MONLIST (2)
         byte[] pc = new byte[Snapshot.CELLS], pa = new byte[Snapshot.CELLS];
-        for (int p = 0; p < Snapshot.PANELS; p++) {
+        float[] rowMask = new float[Snapshot.ROWS];
+        for (int p = 0; p < FULL_PANELS; p++) {
             for (int y = 0; y < Snapshot.ROWS; y++) {
+                boolean nonBlank = false;
                 for (int x = 0; x < Snapshot.COLS; x++) {
-                    pc[y * Snapshot.COLS + x] = (byte) charId(s.panelCharAt(p, x, y));
+                    char ch = s.panelCharAt(p, x, y);
+                    if (ch != ' ' && ch != 0) nonBlank = true;
+                    pc[y * Snapshot.COLS + x] = (byte) charId(ch);
                     pa[y * Snapshot.COLS + x] = (byte) attrId(s.panelAttrAt(p, x, y));
                 }
+                rowMask[y] = nonBlank ? 1f : 0f;
             }
-            b.panelIndex[i * Snapshot.PANELS + p] = b.internPanel(pc, pa);
+            b.fullPanelIndex[i * FULL_PANELS + p] = b.internFullPanel(pc, pa, rowMask);
         }
 
+        // Spells panel (3): two 40-char columns per 24 rows -> 48 spell entries of width 40
+        byte[] sc = new byte[SPELL_ENTRIES * SPELL_WIDTH];
+        byte[] sa = new byte[SPELL_ENTRIES * SPELL_WIDTH];
+        float[] spellMask = new float[SPELL_ENTRIES];
+        for (int colHalf = 0; colHalf < 2; colHalf++) {
+            int xBase = colHalf * SPELL_WIDTH;
+            for (int y = 0; y < Snapshot.ROWS; y++) {
+                int entry = colHalf * Snapshot.ROWS + y;
+                boolean nonBlank = false;
+                int base = entry * SPELL_WIDTH;
+                for (int x = 0; x < SPELL_WIDTH; x++) {
+                    char ch = s.panelCharAt(Snapshot.SPELLS, xBase + x, y);
+                    if (ch != ' ' && ch != 0) nonBlank = true;
+                    sc[base + x] = (byte) charId(ch);
+                    sa[base + x] = (byte) attrId(s.panelAttrAt(Snapshot.SPELLS, xBase + x, y));
+                }
+                spellMask[entry] = nonBlank ? 1f : 0f;
+            }
+        }
+        b.spellPanelIndex[i] = b.internSpellPanel(sc, sa, spellMask);
+
+        // Player position & 21x21 tactical crop
         int[] at = findPlayer(s);
         int cropOff = i * CROP * CROP;
         for (int dy = 0; dy < CROP; dy++) {
@@ -72,18 +144,31 @@ public final class ObservationEncoder {
             }
         }
 
-        int mhp = s.stat(Snapshot.MHP), msp = s.stat(Snapshot.MSP);
+        // Map/cursor metadata for GPU CoordConv over body rows 1..22 (bodyY = y - 1 in 0..21)
+        int mo = i * MAP_META;
+        b.mapMeta[mo] = at != null ? (at[1] - MAP_TOP) : -1f;
+        b.mapMeta[mo + 1] = at != null ? at[0] : -1f;
+        b.mapMeta[mo + 2] = at != null ? 1f : 0f;
+        int cy = s.cursorY(), cx = s.cursorX();
+        b.mapMeta[mo + 3] = (cy >= MAP_TOP && cy <= MAP_BOTTOM) ? (cy - MAP_TOP) : -1f;
+        b.mapMeta[mo + 4] = (cy >= MAP_TOP && cy <= MAP_BOTTOM && cx >= 0 && cx < Snapshot.COLS) ? cx : -1f;
+
+        // Core stats (0..14)
+        int chp = s.stat(Snapshot.CHP), mhp = s.stat(Snapshot.MHP);
+        int csp = s.stat(Snapshot.CSP), msp = s.stat(Snapshot.MSP);
+        int depth = s.stat(Snapshot.DEPTH);
+        float hpRatio = mhp > 0 ? clamp((float) chp / mhp, -1, 1) : 0;
         float[] f = b.stats;
         int o = i * STATS;
-        f[o] = s.stat(Snapshot.DEPTH) / 50f;
+        f[o] = depth / 50f;
         f[o + 1] = s.stat(Snapshot.MAX_DEPTH) / 50f;
         f[o + 2] = s.stat(Snapshot.LEV) / 50f;
         f[o + 3] = s.stat(Snapshot.MAX_LEV) / 50f;
         f[o + 4] = log(s.stat(Snapshot.EXP)) / 16f;
         f[o + 5] = log(s.stat(Snapshot.MAX_EXP)) / 16f;
-        f[o + 6] = mhp > 0 ? clamp((float) s.stat(Snapshot.CHP) / mhp, -1, 1) : 0;
+        f[o + 6] = hpRatio;
         f[o + 7] = log(mhp) / 8f;
-        f[o + 8] = msp > 0 ? clamp((float) s.stat(Snapshot.CSP) / msp, 0, 1) : 0;
+        f[o + 8] = msp > 0 ? clamp((float) csp / msp, 0, 1) : 0;
         f[o + 9] = log(msp) / 8f;
         f[o + 10] = log(s.stat(Snapshot.AU)) / 16f;
         f[o + 11] = clamp(s.stat(Snapshot.FOOD) / 20000f, 0, 2);
@@ -91,8 +176,25 @@ public final class ObservationEncoder {
         f[o + 13] = at != null ? 1 : 0;
         f[o + 14] = msp > 0 ? 1 : 0;
 
+        // Status & sidebar features (15..29)
+        boolean badStatus = StatusParser.parse(s, f, o + CORE_STATS);
+
+        // Step deltas & prompt cues (30..33)
+        boolean hasPrev = !reset && prev != null && prev.hasPrev;
+        float deltaHp = hasPrev && mhp > 0 ? clamp((float) (chp - prev.prevChp) / mhp, -1f, 1f) : 0f;
+        float deltaSp = hasPrev && msp > 0 ? clamp((float) (csp - prev.prevCsp) / msp, -1f, 1f) : 0f;
+        float deltaDepth = hasPrev ? clamp(depth - prev.prevDepth, -1f, 1f) : 0f;
+        boolean cursorOnPlayer = at != null && cx == at[0] && cy == at[1];
+
+        f[o + DELTA_OFFSET] = deltaHp;
+        f[o + DELTA_OFFSET + 1] = deltaSp;
+        f[o + DELTA_OFFSET + 2] = deltaDepth;
+        f[o + DELTA_OFFSET + 3] = cursorOnPlayer ? 1f : 0f;
+
         b.race[i] = (byte) Math.min(Math.max(s.stat(Snapshot.RACE), 0), RACE_VOCAB - 1);
         b.cls[i] = (byte) Math.min(Math.max(s.stat(Snapshot.CLASS), 0), CLASS_VOCAB - 1);
+
+        return badStatus || (mhp > 0 && hpRatio < 0.5f) || deltaHp <= -0.15f;
     }
 
     /** Position {x, y} of the player's '@' in the map area, or null (menus, stores). */

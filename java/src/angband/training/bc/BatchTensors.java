@@ -9,6 +9,7 @@ import ai.djl.ndarray.types.DataType;
 import ai.djl.ndarray.types.Shape;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 
 /**
  * Copies a {@link Batch} into DJL arrays on the manager's device. Id arrays become INT64 (what
@@ -19,45 +20,63 @@ import java.nio.ByteBuffer;
  */
 public final class BatchTensors {
     public static final String SCREEN_CHARS = "screenChars", SCREEN_ATTRS = "screenAttrs",
-            PANEL_CHARS = "panelChars", PANEL_ATTRS = "panelAttrs", PANEL_INDEX = "panelIndex",
-            CROP_CHARS = "cropChars", CROP_ATTRS = "cropAttrs", STATS = "stats", RACE = "race",
-            CLASS = "class", ACTION_IN = "actionIn", ACTION_OUT = "actionOut",
-            ACTION_MASK = "actionMask", RESET = "reset";
+            FULL_PANEL_CHARS = "fullPanelChars", FULL_PANEL_ATTRS = "fullPanelAttrs",
+            FULL_PANEL_MASK = "fullPanelMask", FULL_PANEL_INDEX = "fullPanelIndex",
+            SPELL_PANEL_CHARS = "spellPanelChars", SPELL_PANEL_ATTRS = "spellPanelAttrs",
+            SPELL_PANEL_MASK = "spellPanelMask", SPELL_PANEL_INDEX = "spellPanelIndex",
+            CROP_CHARS = "cropChars", CROP_ATTRS = "cropAttrs", MAP_META = "mapMeta",
+            STATS = "stats", RACE = "race", CLASS = "class",
+            ACTION_IN = "actionIn", ACTION_OUT = "actionOut",
+            ACTION_MASK = "actionMask", ACTION_WEIGHT = "actionWeight", RESET = "reset";
 
-    /** The distinct panels are padded to a multiple of this. */
-    public static final int PANEL_BUCKET = 64;
+    /** Distinct full panels are padded to a multiple of this so MPS reuses compiled kernels. */
+    public static final int FULL_PANEL_BUCKET = 64;
+    /** Distinct spell panels are padded to a multiple of this. */
+    public static final int SPELL_PANEL_BUCKET = 16;
 
     private BatchTensors() {
     }
 
-    /**
-     * Returns, in this order: screenChars [B,T,24,80], screenAttrs, panelChars [U,24,80] (the
-     * batch's distinct panels, padded to a multiple of {@link #PANEL_BUCKET}), panelAttrs,
-     * panelIndex [B,T,P] (into panelChars), cropChars [B,T,C,C],
-     * cropAttrs, stats [B,T,S] (float), race [B,T], class [B,T], actionIn [B,T,L],
-     * actionOut [B,T,L], actionMask [B,T] (float), reset [B,T] (float). Arrays are named.
-     */
     public static NDList toNDList(NDManager m, Batch b) {
         int B = b.lanes, T = b.steps, C = ObservationEncoder.CROP, L = ActionCodec.MAX_LEN;
-        // Few distinct shapes, so MPS can reuse its compiled kernels.
-        int u = Math.min(b.size() * Snapshot.PANELS, Math.max(1, (b.panelCount + PANEL_BUCKET - 1) / PANEL_BUCKET) * PANEL_BUCKET);
+        int uf = Math.min(b.size() * ObservationEncoder.FULL_PANELS,
+                Math.max(1, (b.fullPanelCount + FULL_PANEL_BUCKET - 1) / FULL_PANEL_BUCKET) * FULL_PANEL_BUCKET);
+        int us = Math.min(b.size(),
+                Math.max(1, (b.spellPanelCount + SPELL_PANEL_BUCKET - 1) / SPELL_PANEL_BUCKET) * SPELL_PANEL_BUCKET);
+        int spellCells = ObservationEncoder.SPELL_ENTRIES * ObservationEncoder.SPELL_WIDTH;
+
         NDList list = new NDList(
                 ids(m, b.screenChars, new Shape(B, T, Snapshot.ROWS, Snapshot.COLS)),
                 ids(m, b.screenAttrs, new Shape(B, T, Snapshot.ROWS, Snapshot.COLS)),
-                ids(m, b.panelChars, u * Snapshot.CELLS, new Shape(u, Snapshot.ROWS, Snapshot.COLS)),
-                ids(m, b.panelAttrs, u * Snapshot.CELLS, new Shape(u, Snapshot.ROWS, Snapshot.COLS)),
-                m.create(b.panelIndex, new Shape(B, T, Snapshot.PANELS)).toType(DataType.INT64, false),
+                ids(m, b.fullPanelChars, uf * Snapshot.CELLS, new Shape(uf, Snapshot.ROWS, Snapshot.COLS)),
+                ids(m, b.fullPanelAttrs, uf * Snapshot.CELLS, new Shape(uf, Snapshot.ROWS, Snapshot.COLS)),
+                floats(m, b.fullPanelMask, uf * Snapshot.ROWS, new Shape(uf, Snapshot.ROWS)),
+                m.create(b.fullPanelIndex, new Shape(B, T, ObservationEncoder.FULL_PANELS)).toType(DataType.INT64, false),
+                ids(m, b.spellPanelChars, us * spellCells,
+                        new Shape(us, ObservationEncoder.SPELL_ENTRIES, ObservationEncoder.SPELL_WIDTH)),
+                ids(m, b.spellPanelAttrs, us * spellCells,
+                        new Shape(us, ObservationEncoder.SPELL_ENTRIES, ObservationEncoder.SPELL_WIDTH)),
+                floats(m, b.spellPanelMask, us * ObservationEncoder.SPELL_ENTRIES,
+                        new Shape(us, ObservationEncoder.SPELL_ENTRIES)),
+                m.create(b.spellPanelIndex, new Shape(B, T)).toType(DataType.INT64, false),
                 ids(m, b.cropChars, new Shape(B, T, C, C)),
                 ids(m, b.cropAttrs, new Shape(B, T, C, C)),
+                m.create(b.mapMeta, new Shape(B, T, ObservationEncoder.MAP_META)),
                 m.create(b.stats, new Shape(B, T, ObservationEncoder.STATS)),
                 ids(m, b.race, new Shape(B, T)),
                 ids(m, b.cls, new Shape(B, T)),
                 m.create(b.actionIn, new Shape(B, T, L)).toType(DataType.INT64, false),
                 m.create(b.actionOut, new Shape(B, T, L)).toType(DataType.INT64, false),
                 m.create(b.actionMask, new Shape(B, T)),
+                m.create(b.actionWeight, new Shape(B, T)),
                 m.create(b.reset, new Shape(B, T)));
-        String[] names = {SCREEN_CHARS, SCREEN_ATTRS, PANEL_CHARS, PANEL_ATTRS, PANEL_INDEX, CROP_CHARS, CROP_ATTRS, STATS, RACE, CLASS,
-            ACTION_IN, ACTION_OUT, ACTION_MASK, RESET};
+        String[] names = {
+                SCREEN_CHARS, SCREEN_ATTRS,
+                FULL_PANEL_CHARS, FULL_PANEL_ATTRS, FULL_PANEL_MASK, FULL_PANEL_INDEX,
+                SPELL_PANEL_CHARS, SPELL_PANEL_ATTRS, SPELL_PANEL_MASK, SPELL_PANEL_INDEX,
+                CROP_CHARS, CROP_ATTRS, MAP_META, STATS, RACE, CLASS,
+                ACTION_IN, ACTION_OUT, ACTION_MASK, ACTION_WEIGHT, RESET
+        };
         for (int i = 0; i < names.length; i++) list.get(i).setName(names[i]);
         return list;
     }
@@ -70,5 +89,9 @@ public final class BatchTensors {
         ByteBuffer buf = ByteBuffer.allocateDirect(length);
         buf.put(data, 0, length).flip();
         return m.create(buf, shape, DataType.INT8).toType(DataType.INT64, false);
+    }
+
+    private static NDArray floats(NDManager m, float[] data, int length, Shape shape) {
+        return m.create(length == data.length ? data : Arrays.copyOf(data, length), shape);
     }
 }
