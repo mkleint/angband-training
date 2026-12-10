@@ -26,6 +26,7 @@ public final class BcDataCheck {
     public static void main(String[] args) throws Exception {
         int lanes = 32, steps = 64, batches = 200, show = 3;
         float earlyFrac = BatchLoader.DEFAULT_EARLY_FRAC;
+        int earlyMinDepth = BatchLoader.DEFAULT_EARLY_MIN_DEPTH;
         String device = "mps";
         boolean val = false;
         List<Path> roots = new ArrayList<>();
@@ -35,6 +36,7 @@ public final class BcDataCheck {
                 case "--steps" -> steps = Integer.parseInt(args[++i]);
                 case "--batches" -> batches = Integer.parseInt(args[++i]);
                 case "--early-frac" -> earlyFrac = Float.parseFloat(args[++i]);
+                case "--early-min-depth" -> earlyMinDepth = Integer.parseInt(args[++i]);
                 case "--show" -> show = Integer.parseInt(args[++i]);
                 case "--device" -> device = args[++i];
                 case "--val" -> val = true;
@@ -62,7 +64,7 @@ public final class BcDataCheck {
         try (BatchLoader loader = new BatchLoader(val ? valid : train, lanes, steps, 1,
                         BatchLoader.DEFAULT_MAX_FROZEN_RUN, val ? 0 : BatchLoader.DEFAULT_DEATH_TAIL,
                         BatchLoader.DEFAULT_NON_MOVE_WEIGHT, BatchLoader.DEFAULT_DANGER_MULT,
-                        !val, val ? 0.0f : earlyFrac, BatchLoader.DEFAULT_EARLY_MAX_LEV, 4);
+                        !val, val ? 0.0f : earlyFrac, BatchLoader.DEFAULT_EARLY_MAX_LEV, earlyMinDepth, 4);
                 NDManager manager = NDManager.newBaseManager(dev)) {
             Batch first = loader.next();
             System.out.printf("first batch after %.1f s (lanes start at random offsets)%n", (System.nanoTime() - t0) / 1e9);

@@ -296,4 +296,45 @@ Averaging `bc-40000..bc-48829` (zero retraining) immediately eliminated the rece
 - **Doubled lane diversity (`--lanes 32 --steps 64`, `--warmup-batches 1000`):** Same ~1,420 dec/s throughput on MPS with half the single-lane gradient dominance.
 - **Early-game lane stratification (`--early-frac 0.25 --early-max-lev 8` in `BatchLoader`):** 25% of lanes stream unbroken early-game lives from record 0 while `clvl <= 8` (bailing to the next file after 15k consecutive `clvl > 8` records), raising early-game exposure from ~3% to ~35%.
 
+---
+
+## 9. Experiment 3 Audit & Updated Next Steps (2026-12-11)
+
+Full 250M-decision v2 training (`runs/bc-20261206-164452`, val loss `0.173`, action acc `82.7%` via `bc-ema-122074.params`), retrained auxiliary modules (`gear-20261210-135609`, `store-20261210-140759`), and live play hardening (`b37f563`, `ae37503`) completed the initial Phase 3 rollout:
+
+| Sweep | Scope | Model + Modules | Best Config | `d_mean` | `d_p90` | `d_max` | `stuck%` | `starv%` |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| `sweep-20261204-102309` | 60 random | v1 (1.88B) + old gear/store | `full-leave+0.5` | 4.05 | 10.0 | 15 | 5.0% | 1.7% |
+| `sweep-20261209-064141` | 200 random | v2 (250M) + old gear/store | `full-leave+0.5` | 2.76 | 6.1 | 15 | 3.5% | 8.0% |
+| `sweep-20261210-061316` | 50 `--fixed` | v2 (250M) + old gear/store | `gear-autowield` / `full-t1.0` | 5.62 / 4.90 | 11.0 / 10.1 | 16 | 8.0% / 10.0% | 4.0% / 2.0% |
+| `sweep-20261210-190731` | 50 `--fixed` | v2 (250M) + **new** gear/store | `full-t1.0` | **6.00** | **13.0** | **24** | 6.0% | 8.0% |
+
+*(Note: `b37f563` and `ae37503` were committed on Dec 11 after `sweep-20261210-190731` finished and have not been swept yet.)*
+
+### Status Audit of Section 4 ("Paired Training & Live Fixes")
+
+| Item | Status | Assessment / What Still Needs Work |
+|---|---|---|
+| **Cosine LR schedule with warmup** | **Done** (`BcTrain.CosineSchedule`, `3e-4 → 1e-5`, warmup `1000`, global-batch resume) | Working well. Minor upgrade: `scripts/train-bc.sh` still defaults to `CHUNK=20M`, which reset Adam moments 11 times during `bc-20261206-164452`. Since training RSS stayed flat at `4.5–5.0 GB` across an 8h 50M chunk, bump default `CHUNK` to `50M–100M`. |
+| **Action-importance loss weighting** | **Implemented, tested, reverted to `1.0 / 1.0`** | **Do not re-enable broad `--non-move-weight`.** Exp 1 proved `2.5 × 1.5` badly miscalibrates `t=1.0` sampling (`R*` 40×, `T*` >100×, `<Esc>` spam). If poison/low-HP deaths remain after fixing death-tail trimming, prefer Borg-Oracle DAgger (or at most a mild danger-only `--danger-mult 1.25–1.5` with `--non-move-weight 1.0`). |
+| **Death-tail trimming (`K = 50`)** | **Implemented, but silently broken (`0 deaths` dropped!)** | **High-ROI fix.** `DeathTailFilter.java` waits for `r.snapshot().isDead()`, which **never appears** in v3 traces (`borg.c` never calls `borg_think()` while `player->is_dead`; `borg-trace.c` just increments `life` on respawn). `bc-20261206-164452/train.log` confirmed `death-tail: dropped 0 (0 deaths)` across all 250M steps. Fix: drop the buffered `K = 50` tail on `r.life() != bufLife` (guarding `lastMaxDepth < 100`), flushing only at file EOF. |
+| **Early-game stratified sampling** | **Implemented, but needs quality gating** | **Worth refining before next BC run.** Current `early-lanes` (`--early-frac 0.25 --early-max-lev 8`) raised `clvl <= 8` to ~35%, but (a) streams *all* early lives including doomed `clvl 1–3` Borg deaths (which were unfiltered due to the `DeathTailFilter` bug), and (b) always starts at record 0 of each file, oversampling each file's first life. Add a lightweight cached life manifest to sample only early segments from lives reaching `max_depth >= 5` (or `max_clvl >= 8`) across the whole file, and lower `--early-frac` to `0.15–0.20`. |
+| **Auto-wield oscillation + store re-entry loops (`BcPlay`)** | **Done & hardened (`817aa53`, `b37f563`, `ae37503`)** | Per-slot cooldown (20 acts), `recentlyRemovedKey` anti-ping-pong (250 acts), light/fuel-swapping guard, turnless gear-block loop breaker (`MAX_CONSECUTIVE_GEAR_BLOCKS = 4`), and 120-action `recentStoreDoors` cooldown. Minor optional polish: `blockStoreReentry` currently blocks single-key digits at `k == 0`, not `+dir`/`;dir` run prefixes. |
+
+### Prioritized Next Steps
+
+1. **Benchmark Dec 11 `BcPlay` fixes (`b37f563` + `ae37503`) with new Gear & Store models (no retraining):**
+   - Run a paired `--fixed` sweep (`--games 50 --seed 20`, comparing directly to `sweep-20261210-190731`) and a random-class sweep (`--games 60–200 --seed 1`, comparing to `sweep-20261209-064141` and `sweep-20261204-102309`) with `bc-20261206-164452` + `gear-20261210-135609` + `store-20261210-140759`.
+   - Confirm `auto-wield-anomalies.txt` is eliminated and check whether `stuck%` / `starv%` drop across Warriors, Hybrids, and Casters.
+   - Audit `store-20261210-140759` behavior if `store-only` or `starv%` lags (its qualitative probe showed `SELL 10 CLW (p=0.98)` at L1/80 AU and `BUY 40 Torches (p=0.93)` when already holding 5 torches).
+2. **~~Fix the BC data pipeline before any further BC training~~ — Done (2026-12-11):**
+   - **Fixed `DeathTailFilter.java`:** drops the buffered `K = 50` tail on mid-file `r.life() != bufLife` transitions (guarding `bufMaxDepth < 100`), flushing only on file EOF. Verified via `DeathTailFilterTest` and `BcDataCheck` (`death-tail: dropped 300 (6 deaths)` in 409k decisions vs `0` across 250M previously).
+   - **Added `LifeIndex.java` + quality-gated early-game lanes (`BatchLoader`, `BcTrain`, `BcDataCheck`):** scans/caches `<trace>.lives` sidecars (`0.02s` cached load across all 173 files / 2,069 lives / 244.5M records; 1,222/2,069 = 59.1% reach `maxDepth >= 5`, filtering out 847 early splats including 67.3% of class-2 lives). Early lanes (`--early-frac 0.20 --early-max-lev 8 --early-min-depth 5`) now start at a random qualifying life per file and fast-forward directly between qualifying lives via zero-allocation `TraceReader.skipRecords()`.
+   - **Bumped `CHUNK` in `scripts/train-bc.sh`** from `20M` → `50M` (and added `--early-min-depth` to `value_opts`).
+3. **Clean BC v2.1 polish vs. moving directly to Phase 4A (Borg-Oracle DAgger):**
+   - *Optional fast validation:* fine-tune `bc-20261206-164452` (or run a 50M–100M polish at lower LR, e.g. `1e-4 → 1e-5`) with the fixed `DeathTailFilter` + quality-gated early lanes to test whether unfiltered early deaths caused the random-class dip (`2.76` vs 50M SWA `3.08`).
+   - *Highest-leverage next milestone (Phase 4A — Borg-Oracle DAgger):* Pure offline BC is already near the Borg trace accuracy ceiling (`0.173` val loss, `82.7%` exact action acc) while still suffering covariate shift (temperature collapse at `t <= 0.8`, starvation/poison deaths, fragile casters). Recording `BcPolicyV2` rollouts and querying the Borg on visited states—especially recovery, low-HP/status, and early caster states—directly fixes out-of-distribution failures that offline loss weighting cannot.
+4. **Phase 4B (Post-DAgger):** Outcome-weighted self-play (AWR/ReST) or online PPO with KL-to-BC on top of `BcPolicyV2.core()`'s 768-dim LSTM.
+
+
 

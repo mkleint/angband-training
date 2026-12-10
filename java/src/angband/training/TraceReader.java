@@ -31,6 +31,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
     private final Process zstd;
     private final DataInputStream in;
     private final byte[] fixed = new byte[8 + Snapshot.BYTES + 8];
+    private long recordsRead;
 
     public TraceReader(Path path) throws IOException {
         this.path = path;
@@ -92,7 +93,62 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         ByteBuffer k = ByteBuffer.wrap(kb).order(ByteOrder.LITTLE_ENDIAN);
         int[] keys = new int[nkeys];
         for (int i = 0; i < nkeys; i++) keys[i] = k.getInt();
+        recordsRead++;
         return new Record(seq, life, snap, keys, qdir);
+    }
+
+    /** Number of raw trace records consumed so far (via {@link #next}, {@link #nextHeader}, or {@link #skipRecords}). */
+    public long recordsRead() {
+        return recordsRead;
+    }
+
+    /**
+     * Reads only the record header (seq, life, 16 stats) without allocating a {@link Snapshot} or
+     * key array, advancing past the full record. Writes {@code [seq, life]} into {@code seqLife}
+     * and the 16 stats into {@code statsOut}. Returns false at EOF (or truncated trailing record).
+     */
+    public boolean nextHeader(long[] seqLife, int[] statsOut) throws IOException {
+        try {
+            in.readFully(fixed);
+        } catch (EOFException e) {
+            return false;
+        }
+        ByteBuffer b = ByteBuffer.wrap(fixed).order(ByteOrder.LITTLE_ENDIAN);
+        seqLife[0] = Integer.toUnsignedLong(b.getInt(0));
+        seqLife[1] = Integer.toUnsignedLong(b.getInt(4));
+        for (int i = 0; i < Snapshot.NSTATS; i++) {
+            statsOut[i] = b.getInt(8 + i * 4);
+        }
+        int nkeys = Short.toUnsignedInt(b.getShort(8 + Snapshot.BYTES));
+        try {
+            if (nkeys > 0) in.skipNBytes((long) nkeys * 4);
+        } catch (EOFException e) {
+            return false;
+        }
+        recordsRead++;
+        return true;
+    }
+
+    /**
+     * Skips up to {@code count} raw records without allocating {@link Snapshot}s.
+     *
+     * @return the number of complete records skipped
+     */
+    public long skipRecords(long count) throws IOException {
+        long skipped = 0;
+        ByteBuffer b = ByteBuffer.wrap(fixed).order(ByteOrder.LITTLE_ENDIAN);
+        while (skipped < count) {
+            try {
+                in.readFully(fixed);
+                int nkeys = Short.toUnsignedInt(b.getShort(8 + Snapshot.BYTES));
+                if (nkeys > 0) in.skipNBytes((long) nkeys * 4);
+            } catch (EOFException e) {
+                break;
+            }
+            recordsRead++;
+            skipped++;
+        }
+        return skipped;
     }
 
     @Override

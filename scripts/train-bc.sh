@@ -17,16 +17,16 @@
 # position are not carried over; each chunk reshuffles its data with a different seed.
 #
 # env: MVN (maven binary), JAVA_OPTS (default -Xmx8g), CHUNK (decisions per java process,
-#      default 20000000, about 90 minutes)
+#      default 50000000, about 9-10 hours on M4 Pro MPS)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx8g}
-CHUNK=${CHUNK:-20000000}
+CHUNK=${CHUNK:-50000000}
 
 # Find --out, --decisions, --total-decisions, --resume and whether any trace path was given (options below take a value).
-value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --seed "
+value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --seed "
 out="" decisions=10000000 total_decisions="" resume="" paths=0 prev=""
 args=()
 for a in "$@"; do

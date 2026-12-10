@@ -60,8 +60,9 @@ public final class BcTrain {
                   --warmup-batches N      linear warmup batches from 0 to peak lr (default 1000)
                   --death-tail N          drop last N decisions before each Borg death (default 50; 0 disables)
                   --no-loop-filter        disable BorgLoopFilter (time-advancing rest/tunnel/repeat loop filter)
-                  --early-frac F          fraction of lanes dedicated to early-game lives (default 0.25; 0 disables)
+                  --early-frac F          fraction of lanes dedicated to early-game lives (default 0.20; 0 disables)
                   --early-max-lev L       max character level for early-game lanes (default 8)
+                  --early-min-depth D     min maxDepth a life must reach for early-game lanes (default 5; 0 = all)
                   --ema-decay D           per-batch EMA weight decay saved as bc-ema-NNNN.params (default 0.9995; 0 disables)
                   --ema-every N           batches between EMA updates (default 10)
                   --non-move-weight W     loss weight for non-movement/multi-key decisions (default 1.0)
@@ -88,6 +89,7 @@ public final class BcTrain {
         boolean filterLoops = true;
         float earlyFrac = BatchLoader.DEFAULT_EARLY_FRAC;
         int earlyMaxLev = BatchLoader.DEFAULT_EARLY_MAX_LEV;
+        int earlyMinDepth = BatchLoader.DEFAULT_EARLY_MIN_DEPTH;
         double emaDecay = 0.9995;
         int emaEvery = 10;
         float lr = 3e-4f, minLr = 1e-5f;
@@ -111,6 +113,7 @@ public final class BcTrain {
                 case "--no-loop-filter" -> filterLoops = false;
                 case "--early-frac" -> earlyFrac = Float.parseFloat(args[++i]);
                 case "--early-max-lev" -> earlyMaxLev = Integer.parseInt(args[++i]);
+                case "--early-min-depth" -> earlyMinDepth = Integer.parseInt(args[++i]);
                 case "--ema-decay" -> emaDecay = Double.parseDouble(args[++i]);
                 case "--ema-every" -> emaEvery = Integer.parseInt(args[++i]);
                 case "--non-move-weight" -> nonMoveWeight = Float.parseFloat(args[++i]);
@@ -158,9 +161,9 @@ public final class BcTrain {
                 : (firstBatch + batches);
         CosineSchedule schedule = new CosineSchedule(firstBatch, warmupBatches, totalBatches, lr, minLr);
 
-        System.out.printf("BcPolicyV2 on %s, %d train / %d val files, %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d), loopFilter=%s, output %s%n",
+        System.out.printf("BcPolicyV2 on %s, %d train / %d val files, %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
                 dev, trainFiles.size(), valFiles.size(), batches, lanes, steps, lr, minLr, warmupBatches, totalBatches,
-                emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, filterLoops, out);
+                emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, earlyMinDepth, filterLoops, out);
 
         try (Model model = Model.newInstance("bc", dev)) {
             model.setBlock(new BcPolicyV2());
@@ -193,10 +196,10 @@ public final class BcTrain {
                 long start = System.nanoTime(), lastLog = start;
                 try (BatchLoader loader = new BatchLoader(trainFiles, lanes, steps, seed,
                                 BatchLoader.DEFAULT_MAX_FROZEN_RUN, deathTail, nonMoveWeight, dangerMult,
-                                filterLoops, earlyFrac, earlyMaxLev, 4);
+                                filterLoops, earlyFrac, earlyMaxLev, earlyMinDepth, 4);
                         BatchLoader valLoader = valFiles.isEmpty() ? null : new BatchLoader(valFiles, lanes, steps, seed + 1,
                                 BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
-                                false, 0.0f, earlyMaxLev, 4)) {
+                                false, 0.0f, earlyMaxLev, 0, 4)) {
                     long lastBatch = firstBatch + batches;
                     for (long b = firstBatch + 1; b <= lastBatch; b++) {
                         Batch batch = loader.next();

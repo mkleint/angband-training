@@ -41,21 +41,23 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
     /** Default additional multiplier when the character is in danger (1.0 = unweighted). */
     public static final float DEFAULT_DANGER_MULT = 1.0f;
     /** Default fraction of lanes dedicated to early-game (clvl <= DEFAULT_EARLY_MAX_LEV) lives. */
-    public static final float DEFAULT_EARLY_FRAC = 0.25f;
+    public static final float DEFAULT_EARLY_FRAC = 0.20f;
     /** Default maximum character level emitted by early-game lanes. */
     public static final int DEFAULT_EARLY_MAX_LEV = 8;
-    /** After this many consecutive records above earlyMaxLev, an early lane moves to the next file. */
-    private static final int EARLY_SKIP_BAILOUT = 15_000;
+    /** Default minimum maxDepth a life must reach to be included in early-game lanes (0 = all lives). */
+    public static final int DEFAULT_EARLY_MIN_DEPTH = 5;
     /** Sequence jump larger than this (from dropped frozen/loop runs) resets the LSTM state. */
     private static final long SEQ_RESET_GAP = 20;
 
     private final List<Path> files;
-    private final int lanes, steps, maxFrozenRun, deathTail, earlyLanes, earlyMaxLev;
+    private final int lanes, steps, maxFrozenRun, deathTail, earlyLanes, earlyMaxLev, earlyMinDepth;
     private final boolean filterLoops;
     private final float nonMoveWeight, dangerMult;
     private final Random random;
     private final Deque<Path> queue = new ArrayDeque<>();
     private final Deque<Path> earlyQueue = new ArrayDeque<>();
+    private List<Path> earlyFiles = List.of();
+    private java.util.Map<Path, List<LifeIndex.Entry>> qualifyingByFile = java.util.Map.of();
     private final Lane[] laneState;
     private final FrozenTurnFilter.Stats filterStats = new FrozenTurnFilter.Stats();
     private final BorgLoopFilter.Stats loopStats = new BorgLoopFilter.Stats();
@@ -64,22 +66,31 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
     private final Thread producer;
     private volatile boolean closed;
     private volatile int epoch;
+    private volatile int totalLivesIndexed, qualifyingLivesIndexed;
     private volatile long tooLong, records, earlyRecords;
 
     public BatchLoader(List<Path> files, int lanes, int steps, long seed) {
         this(files, lanes, steps, seed, DEFAULT_MAX_FROZEN_RUN, DEFAULT_DEATH_TAIL,
-                DEFAULT_NON_MOVE_WEIGHT, DEFAULT_DANGER_MULT, true, 0.0f, DEFAULT_EARLY_MAX_LEV, 4);
+                DEFAULT_NON_MOVE_WEIGHT, DEFAULT_DANGER_MULT, true, 0.0f, DEFAULT_EARLY_MAX_LEV,
+                DEFAULT_EARLY_MIN_DEPTH, 4);
     }
 
     public BatchLoader(List<Path> files, int lanes, int steps, long seed,
             int maxFrozenRun, int deathTail, float nonMoveWeight, float dangerMult, int prefetch) {
         this(files, lanes, steps, seed, maxFrozenRun, deathTail, nonMoveWeight, dangerMult,
-                true, 0.0f, DEFAULT_EARLY_MAX_LEV, prefetch);
+                true, 0.0f, DEFAULT_EARLY_MAX_LEV, DEFAULT_EARLY_MIN_DEPTH, prefetch);
     }
 
     public BatchLoader(List<Path> files, int lanes, int steps, long seed,
             int maxFrozenRun, int deathTail, float nonMoveWeight, float dangerMult,
             boolean filterLoops, float earlyFrac, int earlyMaxLev, int prefetch) {
+        this(files, lanes, steps, seed, maxFrozenRun, deathTail, nonMoveWeight, dangerMult,
+                filterLoops, earlyFrac, earlyMaxLev, DEFAULT_EARLY_MIN_DEPTH, prefetch);
+    }
+
+    public BatchLoader(List<Path> files, int lanes, int steps, long seed,
+            int maxFrozenRun, int deathTail, float nonMoveWeight, float dangerMult,
+            boolean filterLoops, float earlyFrac, int earlyMaxLev, int earlyMinDepth, int prefetch) {
         if (files.isEmpty()) throw new IllegalArgumentException("no trace files");
         this.files = List.copyOf(files);
         this.lanes = lanes;
@@ -93,6 +104,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         if (earlyFrac > 0f && earlyFrac < 1f && lanes > 1) el = Math.max(1, Math.min(lanes - 1, el));
         this.earlyLanes = el;
         this.earlyMaxLev = Math.max(1, earlyMaxLev);
+        this.earlyMinDepth = Math.max(0, earlyMinDepth);
         this.random = new Random(seed);
         this.laneState = new Lane[lanes];
         for (int i = 0; i < lanes; i++) laneState[i] = new Lane(i < earlyLanes);
@@ -181,9 +193,10 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         sb.append(String.format("death-tail: dropped %,d (%d deaths)",
                 deathStats.droppedRecords, deathStats.deathsSeen));
         if (earlyLanes > 0) {
-            sb.append(String.format("; early-lanes: %d/%d (clvl<=%d: %,d / %,d = %.1f%%)",
-                    earlyLanes, lanes, earlyMaxLev, earlyRecords, records,
-                    100.0 * earlyRecords / Math.max(1, records)));
+            sb.append(String.format("; early-lanes: %d/%d (clvl<=%d, d>=%d: %,d / %,d = %.1f%%; %d/%d lives)",
+                    earlyLanes, lanes, earlyMaxLev, earlyMinDepth, earlyRecords, records,
+                    100.0 * earlyRecords / Math.max(1, records),
+                    qualifyingLivesIndexed, totalLivesIndexed));
         }
         return sb.toString();
     }
@@ -195,22 +208,72 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         for (Lane l : laneState) l.close();
     }
 
+    private void initEarlyIndex() {
+        java.util.Map<Path, List<LifeIndex.Entry>> all = LifeIndex.loadAll(files);
+        java.util.Map<Path, List<LifeIndex.Entry>> qual = new java.util.LinkedHashMap<>();
+        List<Path> withQual = new ArrayList<>();
+        int totalLives = 0, qualLives = 0;
+        for (Path f : files) {
+            List<LifeIndex.Entry> list = all.get(f);
+            if (list == null || list.isEmpty()) continue;
+            totalLives += list.size();
+            List<LifeIndex.Entry> kept = new ArrayList<>();
+            for (LifeIndex.Entry e : list) {
+                if (earlyMinDepth <= 0 || e.maxDepth() >= earlyMinDepth) {
+                    kept.add(e);
+                }
+            }
+            if (!kept.isEmpty()) {
+                qual.put(f, kept);
+                withQual.add(f);
+                qualLives += kept.size();
+            }
+        }
+        if (withQual.isEmpty()) {
+            // Fallback for tiny test traces with no deep lives: use all available lives.
+            System.err.printf("BatchLoader: no lives reached maxDepth >= %d; falling back to all %d lives for early lanes%n",
+                    earlyMinDepth, totalLives);
+            for (Path f : files) {
+                List<LifeIndex.Entry> list = all.get(f);
+                if (list != null && !list.isEmpty()) {
+                    qual.put(f, list);
+                    withQual.add(f);
+                    qualLives += list.size();
+                }
+            }
+        }
+        this.qualifyingByFile = qual;
+        this.earlyFiles = withQual;
+        this.totalLivesIndexed = totalLives;
+        this.qualifyingLivesIndexed = qualLives;
+    }
+
     private void produce() {
         try {
+            if (earlyLanes > 0) {
+                initEarlyIndex();
+            }
             long[] skips = new long[lanes];
+            int[] earlyStartIdx = new int[lanes];
             Path[] first = new Path[lanes];
             for (int i = 0; i < lanes; i++) {
                 if (laneState[i].earlyOnly) {
                     first[i] = nextEarlyFile();
-                    skips[i] = 0; // start at record 0 (clvl 1) so early-game lives aren't skipped
+                    List<LifeIndex.Entry> ql = qualifyingByFile.get(first[i]);
+                    earlyStartIdx[i] = ql.size() > 1 ? random.nextInt(ql.size()) : 0;
                 } else {
                     first[i] = nextFile();
                     long count = recordCount(first[i]);
                     skips[i] = count > 0 ? (long) (random.nextDouble() * count * 0.9) : 0;
                 }
             }
-            java.util.stream.IntStream.range(0, lanes).parallel()
-                    .forEach(i -> laneState[i].open(first[i], skips[i]));
+            java.util.stream.IntStream.range(0, lanes).parallel().forEach(i -> {
+                if (laneState[i].earlyOnly) {
+                    laneState[i].openEarly(first[i], earlyStartIdx[i]);
+                } else {
+                    laneState[i].open(first[i], skips[i]);
+                }
+            });
             while (!closed) {
                 Batch b = new Batch(lanes, steps);
                 for (int lane = 0; lane < lanes; lane++) {
@@ -299,7 +362,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
 
     private Path nextEarlyFile() {
         if (earlyQueue.isEmpty()) {
-            List<Path> shuffled = new ArrayList<>(files);
+            List<Path> shuffled = new ArrayList<>(earlyFiles);
             Collections.shuffle(shuffled, random);
             earlyQueue.addAll(shuffled);
         }
@@ -311,10 +374,12 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         TraceReader reader;
         Iterator<Record> it;
         Path file;
+        List<LifeIndex.Entry> qualifying;
+        int qIdx;
+        long targetLife = -1;
         long lastLife = -1;
         long lastSeq = -1;
         boolean startOfFile;
-        int deepSkipped;
         final ObservationEncoder.StepState stepState = new ObservationEncoder.StepState();
 
         Lane(boolean earlyOnly) {
@@ -322,46 +387,94 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         }
 
         Record next() {
+            int maxAttempts = Math.max(1, (earlyOnly ? earlyFiles.size() : files.size()) + 1);
             for (int attempts = 0; ; ) {
                 if (it == null) {
-                    open(earlyOnly ? nextEarlyFile() : nextFile(), 0);
+                    if (earlyOnly) {
+                        openEarly(nextEarlyFile(), 0);
+                    } else {
+                        open(nextFile(), 0);
+                    }
                     attempts++;
                 }
                 while (it.hasNext()) {
                     Record r = it.next();
                     if (!earlyOnly) return r;
-                    if (r.snapshot().stat(Snapshot.LEV) <= earlyMaxLev) {
-                        deepSkipped = 0;
+                    if (r.life() == targetLife && r.snapshot().stat(Snapshot.LEV) <= earlyMaxLev) {
                         return r;
                     }
-                    if (++deepSkipped >= EARLY_SKIP_BAILOUT) {
-                        break; // deep marathon run; move to next file starting at clvl 1
+                    if (r.life() < targetLife) {
+                        continue;
+                    }
+                    long minNextLife = r.life() == targetLife ? targetLife + 1 : r.life();
+                    while (qIdx < qualifying.size() && qualifying.get(qIdx).life() < minNextLife) {
+                        qIdx++;
+                    }
+                    if (qIdx >= qualifying.size()) {
+                        break;
+                    }
+                    LifeIndex.Entry nextEntry = qualifying.get(qIdx);
+                    targetLife = nextEntry.life();
+                    if (r.life() == targetLife) {
+                        if (r.snapshot().stat(Snapshot.LEV) <= earlyMaxLev) {
+                            return r;
+                        }
+                        continue;
+                    }
+                    long toSkip = nextEntry.startRec() - reader.recordsRead();
+                    if (toSkip > 0) {
+                        try {
+                            reader.skipRecords(toSkip);
+                        } catch (IOException e) {
+                            throw new UncheckedIOException(e);
+                        }
+                        initFilters();
                     }
                 }
                 close();
-                if (attempts > files.size() + 1) {
+                if (attempts > maxAttempts) {
                     throw new IllegalStateException("all trace files are empty" + (earlyOnly ? " (for early-game filter)" : ""));
                 }
             }
         }
 
-        /** Opens a file, skipping its first {@code skip} records without filtering them. */
+        /** Opens a file, skipping its first {@code skip} records without decoding them. */
         void open(Path f, long skip) {
             file = f;
+            qualifying = null;
+            qIdx = 0;
+            targetLife = -1;
             try {
                 reader = new TraceReader(file);
-                for (long s = 0; s < skip && reader.next() != null; s++) {
-                    // skip
-                }
+                if (skip > 0) reader.skipRecords(skip);
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
+            initFilters();
+        }
+
+        /** Opens a file for an early-game lane starting at qualifying life {@code startQualIdx}. */
+        void openEarly(Path f, int startQualIdx) {
+            file = f;
+            qualifying = qualifyingByFile.get(f);
+            qIdx = Math.min(startQualIdx, qualifying.size() - 1);
+            LifeIndex.Entry entry = qualifying.get(qIdx);
+            targetLife = entry.life();
+            try {
+                reader = new TraceReader(file);
+                if (entry.startRec() > 0) reader.skipRecords(entry.startRec());
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            initFilters();
+        }
+
+        private void initFilters() {
             Iterator<Record> pipe = new FrozenTurnFilter(reader.iterator(), maxFrozenRun, filterStats);
             if (filterLoops) pipe = new BorgLoopFilter(pipe, loopStats);
             it = deathTail > 0 ? new DeathTailFilter(pipe, deathTail, deathStats) : pipe;
             startOfFile = true;
             lastSeq = -1;
-            deepSkipped = 0;
             stepState.reset();
         }
 
@@ -375,6 +488,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
             }
             reader = null;
             it = null;
+            qualifying = null;
         }
     }
 
