@@ -383,6 +383,9 @@ public final class BcPlay {
                 if (k == 0 && storeCtrl != null) {
                     blocked = slots[i].game.blockStoreReentry(slots[i].screen, blocked);
                 }
+                if (gear != null) {
+                    blocked = slots[i].game.blockTurnlessGearCmds(slots[i].screen, prefix[i], len[i], blocked);
+                }
                 int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked, slots[i].game.rng);
                 if (t == ActionCodec.EOS) {
                     done[i] = true;
@@ -476,12 +479,16 @@ public final class BcPlay {
         if (Arrays.stream(action).anyMatch(ItemActions::isItem)) g.itemActions++;
         String gearNote = null;
         if (gear != null && resolved.ok()) {
-            GearAdjust adj = adjustGearAction(s.screen, action, keys);
+            GearAdjust adj = adjustGearAction(s.screen, action, keys, g);
             if (adj != null) {
                 keys = adj.keys;
                 gearNote = adj.note;
-                if (adj.blocked) g.gearBlocked++;
-                else if (adj.repicked) g.gearRepicked++;
+                if (adj.blocked) {
+                    g.gearBlocked++;
+                    g.recordGearBlock(s.screen.stat(Snapshot.TURN), adj.blockedCmd);
+                } else if (adj.repicked) {
+                    g.gearRepicked++;
+                }
             }
         }
         g.before(s.screen, keys == action ? described : described + " -> " + ActionCodec.describe(keys));
@@ -569,10 +576,12 @@ public final class BcPlay {
     private static final int STUDY_RETRY_AFTER = 50;
     private static final int WIELD_RETRY_AFTER = 25;
     private static final float BLOCK_DOWNGRADE_MARGIN = 0.15f;
+    private static final int MAX_CONSECUTIVE_GEAR_BLOCKS = 4;
+    private static final long NO_FUEL_MASK = 1L << GearProps.flagIndex("NO_FUEL");
     private static final Pattern STUDY = Pattern.compile("Study \\((\\d+)\\)");
     private static final Pattern MENU_LETTER = Pattern.compile("(?<=^|\\s)([a-zA-Z])\\) ");
 
-    private record GearAdjust(int[] keys, boolean blocked, boolean repicked, String note) {}
+    private record GearAdjust(int[] keys, boolean blocked, boolean repicked, int blockedCmd, String note) {}
 
     /**
      * Uses {@link GearEvaluator} to improve item-letter resolution for wearable items:
@@ -584,11 +593,13 @@ public final class BcPlay {
      *       lowest-scoring copy so better enchanted/ego/artifact copies are kept.</li>
      * </ul>
      */
-    private GearAdjust adjustGearAction(Snapshot sc, int[] symbolic, int[] resolvedKeys) {
+    private GearAdjust adjustGearAction(Snapshot sc, int[] symbolic, int[] resolvedKeys, Game g) {
         if (symbolic.length != resolvedKeys.length) return null;
         boolean store = ItemActions.inStore(sc);
         List<ItemActions.Selection> sels = ItemActions.selections(symbolic, store);
         if (sels.isEmpty()) return null;
+        boolean allowBlock = !(g.consecutiveGearBlocks >= MAX_CONSECUTIVE_GEAR_BLOCKS
+                && sc.stat(Snapshot.TURN) == g.gearBlockTurn);
         ItemCatalog ic = ItemCatalog.get();
         GearCatalog gc = GearCatalog.get();
         ItemActions.Pack pack = ItemActions.Pack.of(sc);
@@ -596,19 +607,21 @@ public final class BcPlay {
         for (ItemActions.Selection x : sels) {
             int cmd = symbolic[x.command()];
             if (!store && cmd == 't' && x.source() == ItemActions.Source.EQUIPMENT) {
-                int eqSlot = equipSlotForLetter(resolvedKeys[x.pos()]);
-                if (eqSlot >= 0) {
-                    GearItem[] eq = gc.parseEquipment(sc);
-                    GearItem worn = eq[eqSlot];
-                    if (worn.present && !worn.cursed && !worn.isDigger()) {
-                        GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
-                        GearItem empty = GearItem.empty(GearProps.EQUIP_TO_SLOT[eqSlot]);
-                        float[] scores = gear.scoreSlot(ctx, eq, eqSlot, List.of(empty, worn));
-                        float delta = scores[0] - scores[1];
-                        if (delta <= BLOCK_DOWNGRADE_MARGIN) {
-                            return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
-                                    String.format("gear-scorer blocked t (%c) %s (delta %+.2f)",
-                                            (char) resolvedKeys[x.pos()], worn.raw, delta));
+                if (allowBlock) {
+                    int eqSlot = equipSlotForLetter(resolvedKeys[x.pos()]);
+                    if (eqSlot >= 0) {
+                        GearItem[] eq = gc.parseEquipment(sc);
+                        GearItem worn = eq[eqSlot];
+                        if (worn.present && !worn.cursed && !worn.isDigger()) {
+                            GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
+                            GearItem empty = GearItem.empty(GearProps.EQUIP_TO_SLOT[eqSlot]);
+                            float[] scores = gear.scoreSlot(ctx, eq, eqSlot, List.of(empty, worn));
+                            float delta = scores[0] - scores[1];
+                            if (delta <= BLOCK_DOWNGRADE_MARGIN) {
+                                return new GearAdjust(new int[] {Keys.ESCAPE}, true, false, 't',
+                                        String.format("gear-scorer blocked t (%c) %s (delta %+.2f)",
+                                                (char) resolvedKeys[x.pos()], worn.raw, delta));
+                            }
                         }
                     }
                 }
@@ -659,22 +672,24 @@ public final class BcPlay {
                 GearItem bestItem = items.get(bestIdx);
                 int bestLetter = validLetters.get(bestIdx);
                 GearItem worn = eq[bestUp.eqSlot()];
-                if (bestItem.unknown) {
-                    boolean blockUnknown = worn.present && (worn.artId > 0 || bestUp.delta() <= -Math.min(0.5f, wieldMargin));
-                    if (blockUnknown) {
-                        return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
-                                String.format("gear-scorer blocked w unknown %s over %s (delta %+.2f)",
-                                        bestItem.raw, worn.raw, bestUp.delta()));
+                if (allowBlock) {
+                    if (bestItem.unknown) {
+                        boolean blockUnknown = worn.present && (worn.artId > 0 || bestUp.delta() <= -Math.min(0.5f, wieldMargin));
+                        if (blockUnknown) {
+                            return new GearAdjust(new int[] {Keys.ESCAPE}, true, false, 'w',
+                                    String.format("gear-scorer blocked w unknown %s over %s (delta %+.2f)",
+                                            bestItem.raw, worn.raw, bestUp.delta()));
+                        }
+                    } else if (bestUp.delta() <= BLOCK_DOWNGRADE_MARGIN) {
+                        return new GearAdjust(new int[] {Keys.ESCAPE}, true, false, 'w',
+                                String.format("gear-scorer blocked w %s (delta %+.2f)", bestItem.raw, bestUp.delta()));
                     }
-                } else if (bestUp.delta() <= BLOCK_DOWNGRADE_MARGIN) {
-                    return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
-                            String.format("gear-scorer blocked w %s (delta %+.2f)", bestItem.raw, bestUp.delta()));
                 }
                 boolean changed = bestLetter != resolvedKeys[x.pos()];
                 int[] out = changed ? resolvedKeys.clone() : resolvedKeys;
                 out[x.pos()] = bestLetter;
                 if (changed) {
-                    return new GearAdjust(out, false, true,
+                    return new GearAdjust(out, false, true, 0,
                             String.format("gear-scorer picked (%c) %s (delta %+.2f)", (char) bestLetter, bestItem.raw, bestUp.delta()));
                 }
             } else if (items.size() > 1) {
@@ -699,7 +714,7 @@ public final class BcPlay {
                             out[prev.pos()] = worstLetter;
                         }
                     }
-                    return new GearAdjust(out, false, true,
+                    return new GearAdjust(out, false, true, 0,
                             String.format("gear-scorer %c picked worst (%c) %s (score %+.2f)",
                                     (char) cmd, (char) worstLetter, items.get(worstIdx).raw, worstScore));
                 }
@@ -734,9 +749,18 @@ public final class BcPlay {
             if (gi == null || gi.unknown || gi.cursed || gi.isDigger()) continue;
             if (gi.slot == GearProps.SLOT_LIGHT) {
                 GearItem curLight = eq[GearProps.EQ_LIGHT];
-                boolean sameLight = curLight.present && curLight.kindId == gi.kindId
-                        && curLight.egoId == gi.egoId && curLight.artId == gi.artId;
-                if (sameLight && curLight.fuelTurns >= 500) continue;
+                if (curLight.present) {
+                    boolean curNoFuel = (curLight.flags & NO_FUEL_MASK) != 0 || curLight.artId > 0;
+                    boolean giNoFuel = (gi.flags & NO_FUEL_MASK) != 0 || gi.artId > 0;
+                    boolean curHasFuel = curNoFuel || curLight.fuelTurns >= 500;
+                    boolean curPlain = curLight.egoId == 0 && curLight.artId == 0;
+                    boolean giPlain = gi.egoId == 0 && gi.artId == 0;
+                    // Never auto-wield a plain light over an equipped light that still has fuel.
+                    if (giPlain && curHasFuel) continue;
+                    // Require low fuel for any swap between same-base fuel lights unless upgrading plain -> ego/artifact.
+                    boolean sameBaseFuel = curLight.kindId == gi.kindId && !curNoFuel && !giNoFuel;
+                    if (sameBaseFuel && curHasFuel && !(curPlain && !giPlain)) continue;
+                }
             }
             GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
             int eqSlot = up.eqSlot();
@@ -1009,6 +1033,8 @@ public final class BcPlay {
         int directionsSent, directionsDropped, truncated, itemActions, substitutions, unresolved;
         int studied, studyFailed, nextStudyAt, spellSubstitutions, throwSwitches;
         int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
+        int gearBlockTurn = Integer.MIN_VALUE, consecutiveGearBlocks;
+        boolean gearBlockTakeoff, gearBlockWield;
         final int[] lastAutoWieldAction = new int[GearProps.NUM_EQUIP];
         final String[] recentlyRemovedKey = new String[GearProps.NUM_EQUIP];
         final ArrayDeque<String> autoWieldLog = new ArrayDeque<>();
@@ -1072,6 +1098,7 @@ public final class BcPlay {
                 frozenTotal++;
             } else {
                 frozen = 0;
+                clearGearBlock();
             }
             char[] chars = s.chars();
             unchanged = turn == lastTurn && Arrays.equals(chars, lastChars) ? unchanged + 1 : 0;
@@ -1086,12 +1113,53 @@ public final class BcPlay {
 
         /** Takes in a screen reached without a model action (auto-study/auto-wield/store), so the next action compares with it. */
         void observe(Snapshot s) {
-            lastTurn = s.stat(Snapshot.TURN);
+            int turn = s.stat(Snapshot.TURN);
+            if (turn != lastTurn) clearGearBlock();
+            lastTurn = turn;
             lastChars = s.chars();
             maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
             maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
             gold = s.stat(Snapshot.AU);
             cacheSidebar(s);
+        }
+
+        void recordGearBlock(int turn, int cmd) {
+            if (turn != gearBlockTurn) {
+                gearBlockTurn = turn;
+                consecutiveGearBlocks = 0;
+                gearBlockTakeoff = false;
+                gearBlockWield = false;
+            }
+            consecutiveGearBlocks++;
+            if (cmd == 't') gearBlockTakeoff = true;
+            else if (cmd == 'w') gearBlockWield = true;
+        }
+
+        void clearGearBlock() {
+            consecutiveGearBlocks = 0;
+            gearBlockTakeoff = false;
+            gearBlockWield = false;
+        }
+
+        /**
+         * Masks {@code t} and/or {@code w} at command start for the rest of the current game turn
+         * after {@link #adjustGearAction} rejected that command, forcing the decoder to choose a
+         * different action instead of looping on turnless {@code <Esc>}.
+         */
+        boolean[] blockTurnlessGearCmds(Snapshot s, int[] prefix, int len, boolean[] blocked) {
+            if (!gearBlockTakeoff && !gearBlockWield) return blocked;
+            if (s.stat(Snapshot.TURN) != gearBlockTurn) {
+                clearGearBlock();
+                return blocked;
+            }
+            if (ItemActions.inStore(s) || !waitsForCommand(s)) return blocked;
+            int i = 0;
+            while (i < len && (prefix[i] == Keys.ESCAPE || prefix[i] == Keys.ENTER)) i++;
+            if (i != len) return blocked;
+            if (blocked == null) blocked = new boolean[128];
+            if (gearBlockTakeoff) blocked['t'] = true;
+            if (gearBlockWield) blocked['w'] = true;
+            return blocked;
         }
 
         void cacheSidebar(Snapshot s) {
