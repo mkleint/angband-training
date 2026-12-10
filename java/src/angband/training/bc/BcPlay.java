@@ -26,6 +26,7 @@ import java.io.PrintWriter;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
@@ -203,7 +204,7 @@ public final class BcPlay {
     private final int games, parallel, maxActions, stuck, escapeAfter, record, recordScreens;
     private final double temperature;
     private final boolean fixed, autoStudy;
-    private final Random random;
+    private final long seed;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
@@ -231,7 +232,15 @@ public final class BcPlay {
         this.recordScreens = recordScreens;
         this.fixed = fixed;
         this.autoStudy = autoStudy;
-        this.random = new Random(seed);
+        this.seed = seed;
+    }
+
+    /** Deterministic per-game 64-bit seed (SplitMix64) so game N is paired across configs regardless of slot scheduling. */
+    static long gameSeed(long baseSeed, int gameId) {
+        long x = baseSeed * 0x9E3779B97F4A7C15L + gameId * 0xBF58476D1CE4E5B9L;
+        x = (x ^ (x >>> 30)) * 0xBF58476D1CE4E5B9L;
+        x = (x ^ (x >>> 27)) * 0x94D049BB133111EBL;
+        return x ^ (x >>> 31);
     }
 
     /** One game slot: an Angband process and the game currently played in it. */
@@ -333,8 +342,9 @@ public final class BcPlay {
             id = ++started;
         }
         try {
-            s.screen = s.env.reset();
-            s.game = new Game(id, s.screen, id <= record);
+            long gSeed = gameSeed(seed, id);
+            s.screen = s.env.reset(gSeed);
+            s.game = new Game(id, gSeed, s.screen, id <= record);
             s.reset = true;
             s.stepState.reset();
         } catch (IOException e) {
@@ -373,7 +383,7 @@ public final class BcPlay {
                 if (k == 0 && storeCtrl != null) {
                     blocked = slots[i].game.blockStoreReentry(slots[i].screen, blocked);
                 }
-                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked);
+                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked, slots[i].game.rng);
                 if (t == ActionCodec.EOS) {
                     done[i] = true;
                 } else {
@@ -400,7 +410,7 @@ public final class BcPlay {
      * (in the pack or with a substitute there; null = none). At such a prompt the letters set in
      * {@code blocked} are not picked either: they name items the traces would name by token.
      */
-    private int pick(float[] logits, int off, boolean first, boolean[] items, boolean[] blocked) {
+    private int pick(float[] logits, int off, boolean first, boolean[] items, boolean[] blocked, Random rng) {
         int best = -1;
         double max = Double.NEGATIVE_INFINITY;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
@@ -418,10 +428,7 @@ public final class BcPlay {
             w[t] = Math.exp((logits[off + t] - max) / temperature);
             sum += w[t];
         }
-        double r;
-        synchronized (random) {
-            r = random.nextDouble() * sum;
-        }
+        double r = rng.nextDouble() * sum;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
             r -= w[t];
             if (w[t] > 0 && r <= 0) return t;
@@ -587,10 +594,29 @@ public final class BcPlay {
         ItemActions.Pack pack = ItemActions.Pack.of(sc);
 
         for (ItemActions.Selection x : sels) {
+            int cmd = symbolic[x.command()];
+            if (!store && cmd == 't' && x.source() == ItemActions.Source.EQUIPMENT) {
+                int eqSlot = equipSlotForLetter(resolvedKeys[x.pos()]);
+                if (eqSlot >= 0) {
+                    GearItem[] eq = gc.parseEquipment(sc);
+                    GearItem worn = eq[eqSlot];
+                    if (worn.present && !worn.cursed && !worn.isDigger()) {
+                        GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
+                        GearItem empty = GearItem.empty(GearProps.EQUIP_TO_SLOT[eqSlot]);
+                        float[] scores = gear.scoreSlot(ctx, eq, eqSlot, List.of(empty, worn));
+                        float delta = scores[0] - scores[1];
+                        if (delta <= BLOCK_DOWNGRADE_MARGIN) {
+                            return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
+                                    String.format("gear-scorer blocked t (%c) %s (delta %+.2f)",
+                                            (char) resolvedKeys[x.pos()], worn.raw, delta));
+                        }
+                    }
+                }
+                continue;
+            }
             if (x.source() != ItemActions.Source.INVENTORY || !ItemActions.isItem(symbolic[x.pos()])) continue;
             int id = ItemActions.itemId(symbolic[x.pos()]);
             if (!ic.isWearable(id)) continue;
-            int cmd = symbolic[x.command()];
             if (cmd != 'w' && cmd != 'd' && !(store && cmd == 's')) continue;
 
             List<Integer> letters = pack.findAll(ItemActions.Source.INVENTORY, id);
@@ -609,22 +635,38 @@ public final class BcPlay {
             if (items.isEmpty()) continue;
 
             if (cmd == 'w') {
-                // Score every matching copy against what's currently worn in its slot
+                // Score every matching copy against what's currently worn in its slot.
+                // Allow diggers unconditionally; allow unknown ({??}) items only when probing
+                // won't cause a large downgrade or ping-pong against auto-wield / artifacts.
+                GearItem[] eq = gc.parseEquipment(sc);
+                GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
                 int bestIdx = -1;
                 GearEvaluator.UpgradeResult bestUp = null;
+                boolean hasDigger = false;
                 for (int i = 0; i < items.size(); i++) {
                     GearItem gi = items.get(i);
-                    if (gi.unknown || gi.isDigger()) continue; // allow probing unknown items or digging
-                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(sc, gi);
+                    if (gi.isDigger()) {
+                        hasDigger = true;
+                        continue;
+                    }
+                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
                     if (bestUp == null || up.delta() > bestUp.delta()) {
                         bestUp = up;
                         bestIdx = i;
                     }
                 }
-                if (bestUp == null) continue;
+                if (bestUp == null || hasDigger) continue;
                 GearItem bestItem = items.get(bestIdx);
                 int bestLetter = validLetters.get(bestIdx);
-                if (bestUp.delta() <= BLOCK_DOWNGRADE_MARGIN) {
+                GearItem worn = eq[bestUp.eqSlot()];
+                if (bestItem.unknown) {
+                    boolean blockUnknown = worn.present && (worn.artId > 0 || bestUp.delta() <= -Math.min(0.5f, wieldMargin));
+                    if (blockUnknown) {
+                        return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
+                                String.format("gear-scorer blocked w unknown %s over %s (delta %+.2f)",
+                                        bestItem.raw, worn.raw, bestUp.delta()));
+                    }
+                } else if (bestUp.delta() <= BLOCK_DOWNGRADE_MARGIN) {
                     return new GearAdjust(new int[] {Keys.ESCAPE}, true, false,
                             String.format("gear-scorer blocked w %s (delta %+.2f)", bestItem.raw, bestUp.delta()));
                 }
@@ -733,8 +775,10 @@ public final class BcPlay {
             g.lastAutoWieldAction[eqSlot] = g.actions;
             g.recentlyRemovedKey[eqSlot] = prevEq.present
                     ? (prevEq.kindId + ":" + prevEq.egoId + ":" + prevEq.artId) : null;
-            g.note(String.format("auto-wield %s (%s, delta %+.2f): %s",
-                    keys, bestItem.raw, bestUp.delta(), sc.row(0).strip()));
+            String note = String.format("auto-wield %s [slot %d] (%s -> replaced %s, delta %+.2f): %s",
+                    keys, eqSlot, bestItem.raw, prevEq.raw, bestUp.delta(), sc.row(0).strip());
+            g.note(note);
+            g.recordAutoWield(sc.stat(Snapshot.DEPTH), note);
         } else {
             g.nextWieldAt = g.actions + WIELD_RETRY_AFTER;
             g.note(String.format("auto-wield %s did not equip (%s): %s", keys, bestItem.raw, sc.row(0).strip()));
@@ -881,10 +925,16 @@ public final class BcPlay {
 
     private static final int COLOUR_WHITE = 1;
 
-    /** True when the game waits for a command: the cursor is on the player, not at a prompt or menu. */
+    private static int equipSlotForLetter(int key) {
+        for (int i = 0; i < GearProps.EQUIP_LETTERS.length; i++) {
+            if (GearProps.EQUIP_LETTERS[i] == key) return i;
+        }
+        return -1;
+    }
+
+    /** True when the game waits at the main command prompt (including when a target is sighted). */
     static boolean waitsForCommand(Snapshot s) {
-        int x = s.cursorX(), y = s.cursorY();
-        return y > 0 && y < Snapshot.ROWS && x < Snapshot.COLS && s.charAt(x, y) == '@';
+        return ItemActions.waitsForCommand(s);
     }
 
     /** Inventory letters of the class's own spell books, indexed by keycode. */
@@ -949,6 +999,8 @@ public final class BcPlay {
                 + "items_not_found,spell_substitutions,throw_list_switches,spells_studied,study_failed,"
                 + "gear_blocked,gear_repicked,auto_wielded,store_visits,store_buys,store_sells,seconds,cause";
         final int id;
+        final long gameSeed;
+        final Random rng;
         final String race, cls;
         final long startNanos = System.nanoTime();
         final int startTurn;
@@ -959,6 +1011,7 @@ public final class BcPlay {
         int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
         final int[] lastAutoWieldAction = new int[GearProps.NUM_EQUIP];
         final String[] recentlyRemovedKey = new String[GearProps.NUM_EQUIP];
+        final ArrayDeque<String> autoWieldLog = new ArrayDeque<>();
         int storeVisits, storeBuys, storeSells;
         final float[] lastSidebarStats = new float[5];
         boolean hasSidebarStats;
@@ -970,8 +1023,10 @@ public final class BcPlay {
         final PrintWriter keyLog;
         final ArrayDeque<String> screens;
 
-        Game(int id, Snapshot first, boolean recorded) throws IOException {
+        Game(int id, long gameSeed, Snapshot first, boolean recorded) throws IOException {
             this.id = id;
+            this.gameSeed = gameSeed;
+            this.rng = new Random(gameSeed);
             Arrays.fill(lastAutoWieldAction, -1000);
             race = first.row(1).substring(0, 12).trim();
             cls = first.row(3).substring(0, 12).trim();
@@ -986,6 +1041,11 @@ public final class BcPlay {
                 keyLog = null;
                 screens = null;
             }
+        }
+
+        void recordAutoWield(int depth, String entry) {
+            if (autoWieldLog.size() >= 80) autoWieldLog.removeFirst();
+            autoWieldLog.addLast(String.format("  act=%d d=%d %s", actions, depth, entry));
         }
 
         void before(Snapshot s, String keys) {
@@ -1123,6 +1183,14 @@ public final class BcPlay {
                 StringBuilder sb = new StringBuilder();
                 for (String scr : screens) sb.append(scr);
                 Files.writeString(out.resolve(String.format("game-%03d-last-screens.txt", id)), sb.toString());
+            }
+            if (autoWielded > 30) {
+                StringBuilder sb = new StringBuilder();
+                sb.append(String.format("=== game %d (seed=%s) %s %s: auto_wielded=%d in %d actions, depth %d, clvl %d, %s ===%n",
+                        id, Long.toUnsignedString(gameSeed & 0xFFFFFFFFL), race, cls, autoWielded, actions, maxDepth, maxLevel, outcome));
+                for (String line : autoWieldLog) sb.append(line).append('\n');
+                Files.writeString(out.resolve("auto-wield-anomalies.txt"), sb.toString(),
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             }
         }
 

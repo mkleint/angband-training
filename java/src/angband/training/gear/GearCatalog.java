@@ -311,6 +311,21 @@ public final class GearCatalog {
             s = s.replace("(charging)", "").strip();
         }
 
+        // Extract leading stack count (if any) before removing count / article prefix.
+        // Inventory lines report total stack weight ("9 Wooden Torches ... 19.8 lb"), whereas
+        // store lines report unit weight ("40 Wooden Torches ... 2.2 lb 6").
+        int stackCount = 1;
+        {
+            int ci = 0;
+            while (ci < s.length() && Character.isDigit(s.charAt(ci))) ci++;
+            if (ci > 0 && ci < s.length() && s.charAt(ci) == ' ') {
+                try {
+                    stackCount = Math.max(1, Integer.parseInt(s.substring(0, ci)));
+                } catch (NumberFormatException ignored) {
+                    stackCount = 1;
+                }
+            }
+        }
         // Remove leading count / article
         s = PREFIX.matcher(s).replaceFirst("").strip();
 
@@ -368,16 +383,8 @@ public final class GearCatalog {
         if (openBr > 0) stem = stem.substring(0, openBr).strip();
         String nStem = norm(stem);
 
-        // 1. Try artifact match (exact, then prefix match for long truncated names)
+        // 1. Try exact artifact match first (no artifact full name equals a plain base kind).
         ArtDef art = artByFull.get(nStem);
-        if (art == null && nStem.length() >= 14) {
-            for (String an : artNamesDesc) {
-                if (an.startsWith(nStem)) {
-                    art = artByFull.get(an);
-                    break;
-                }
-            }
-        }
         if (art != null) {
             KindDef base = kindByName.get(norm(art.baseName));
             return buildArtifactItem(art, base, dd, ds, bowMult, toHit, toDam, baseAc, toAc, weightLb, fuelTurns,
@@ -388,7 +395,7 @@ public final class GearCatalog {
         KindDef kind = kindByName.get(nStem);
         EgoDef ego = null;
 
-        // 3. Try base kind + ego suffix match
+        // 3. Try base kind + exact ego suffix match
         if (kind == null) {
             for (String en : egoNamesDesc) {
                 String suffix = " " + en;
@@ -407,28 +414,51 @@ public final class GearCatalog {
             }
         }
 
-        // 4. Truncated ego name fallback (e.g. "studded leather armor of resist lightni")
+        // 4. Truncated ego name fallback (e.g. "studded leather armor of resist lightni");
+        // keep basePart as a last-resort fallback only after truncated-artifact matching runs.
+        KindDef ofBaseFallback = null;
         if (kind == null && nStem.contains(" of ")) {
             int idx = nStem.indexOf(" of ");
             String basePart = nStem.substring(0, idx).strip();
             String egoPrefix = nStem.substring(idx + 1).strip();
             KindDef cand = kindByName.get(basePart);
-            if (cand != null && egoPrefix.length() >= 4) {
-                for (String en : egoNamesDesc) {
-                    if (en.startsWith(egoPrefix)) {
-                        EgoDef matchedEgo = matchEgo(en, cand);
-                        if (matchedEgo != null) {
-                            kind = cand;
-                            ego = matchedEgo;
-                            break;
+            if (cand != null) {
+                ofBaseFallback = cand;
+                if (egoPrefix.length() >= 4) {
+                    for (String en : egoNamesDesc) {
+                        if (en.startsWith(egoPrefix)) {
+                            EgoDef matchedEgo = matchEgo(en, cand);
+                            if (matchedEgo != null) {
+                                kind = cand;
+                                ego = matchedEgo;
+                                break;
+                            }
                         }
                     }
                 }
-                if (kind == null) kind = cand; // at least keep the base kind
             }
         }
 
-        // 5. Unknown flavoured ring / amulet ("gold ring", "silver amulet")
+        // 5. Truncated artifact prefix match: only after plain kind and ego matching fail,
+        // and only when nStem extends past baseName into the artifact's actual name.
+        if (kind == null && nStem.length() >= 14) {
+            for (String an : artNamesDesc) {
+                if (!an.startsWith(nStem)) continue;
+                ArtDef candArt = artByFull.get(an);
+                String nBase = norm(candArt.baseName);
+                String nArtName = norm(candArt.artName);
+                int minLen = nBase.length() + (nArtName.startsWith("of ") ? 6 : 4);
+                if (nStem.length() >= minLen) {
+                    KindDef base = kindByName.get(nBase);
+                    return buildArtifactItem(candArt, base, dd, ds, bowMult, toHit, toDam, baseAc, toAc, weightLb,
+                            fuelTurns, pvals, unknown, cursed, charging, raw);
+                }
+            }
+        }
+
+        if (kind == null) kind = ofBaseFallback;
+
+        // 6. Unknown flavoured ring / amulet ("gold ring", "silver amulet")
         if (kind == null && !nStem.contains(" of ")) {
             if (UNKNOWN_RING.matcher(nStem).matches()) {
                 return buildUnknownJewelry(GearProps.SLOT_RING, GearProps.tvalIndex("ring"), weightLb, toHit, toDam, toAc, pvals, cursed, raw);
@@ -439,6 +469,12 @@ public final class GearCatalog {
         }
 
         if (kind == null) return null;
+        if (stackCount > 1 && weightLb > 0f && kind.weightTenths > 0) {
+            float baseWt = kind.weightTenths / 10f;
+            if (weightLb > baseWt * 1.5f) {
+                weightLb = weightLb / stackCount;
+            }
+        }
         return buildKindItem(kind, ego, dd, ds, bowMult, toHit, toDam, baseAc, toAc, weightLb, fuelTurns,
                 pvals, unknown, cursed, charging, raw);
     }

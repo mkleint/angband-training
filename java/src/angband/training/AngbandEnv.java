@@ -57,6 +57,14 @@ public final class AngbandEnv implements AutoCloseable {
 
     /** Starts a new game with a new character and returns the first screen. */
     public Snapshot reset() throws IOException {
+        return reset(null);
+    }
+
+    /**
+     * Starts a new game with an optional deterministic RNG seed (lower 32 bits passed to
+     * {@code angband -mheadless -- -seed N}; {@code null} uses Angband's default random seed).
+     */
+    public Snapshot reset(Long seed) throws IOException {
         stop();
         workDir = Files.createTempDirectory("angband-" + name + "-");
         for (String d : new String[] {"user", "save", "panic", "scores", "archive"}) {
@@ -69,6 +77,10 @@ public final class AngbandEnv implements AutoCloseable {
                 "-darchive=" + workDir.resolve("archive"), "--");
         if (fixedCharacter) pb.command().add("-fixed");
         if (borgOptions) pb.command().add("-borgopts");
+        if (seed != null) {
+            pb.command().add("-seed");
+            pb.command().add(Long.toUnsignedString(seed & 0xFFFFFFFFL));
+        }
         pb.directory(angbandDir.toFile());
         pb.redirectError(workDir.resolve("stderr.log").toFile());
         process = pb.start();

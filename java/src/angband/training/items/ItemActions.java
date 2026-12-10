@@ -7,6 +7,9 @@ import angband.training.spells.SpellPanel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Turns the item letters in an action into item symbols and back.
@@ -260,6 +263,12 @@ public final class ItemActions {
                 }
             }
             if (letter == 0) return failed(keys, "no " + cat.name(id) + " in the " + x.source.name().toLowerCase());
+            if (fire) {
+                String ammoType = launcherAmmoType(s);
+                if (ammoType == null || !ammoType.equals(cat.type(got))) {
+                    return failed(keys, "no matching launcher for " + cat.name(got));
+                }
+            }
             if (use) {
                 int c = cat.useCommand(got);
                 if (c == 0) return failed(keys, "can't " + Keys.describe(cmd) + " " + cat.name(got));
@@ -341,7 +350,8 @@ public final class ItemActions {
      */
     public record Available(boolean store, Pack pack, boolean[] inventory, boolean[] usable, boolean[] wearable,
             boolean[] books, boolean[] anyBooks, boolean[] unthrowable, boolean[] droppable, boolean[] quiver,
-            boolean[] fireable, boolean[] wearableQuiver, SpellPanel.Spells spells) {
+            boolean[] fireable, boolean[] wearableQuiver, SpellPanel.Spells spells,
+            boolean waitsForCommand, boolean hasFireable, boolean canStudy) {
         /** Items that may follow these keys of an action: null unless an item prompt is next. */
         public boolean[] after(int[] keys, int len) {
             Selection x = expected(keys, len, store);
@@ -367,23 +377,75 @@ public final class ItemActions {
         }
 
         /**
-         * Letters and quiver digits that must not follow these keys, indexed by keycode (0..127),
-         * or null if neither an item nor a spell is chosen next.
+         * ASCII keycodes (0..127) that must not follow these keys, or null if none are blocked.
          *
-         * <p>At an inventory or quiver prompt: the letters of recognised items. The traces name
-         * those items by token, never by letter, so a letter there would bypass the item masks
-         * of {@link #after}. After "m" + book: every letter except those of the book's spells
-         * that can be cast now or have a substitute ({@link #resolve} turns those casts into
-         * the substitute).
+         * <ul>
+         * <li>After {@code m} + book: blocks all ASCII keys except the letters of that book's
+         * spells that can be cast now or have a substitute.</li>
+         * <li>At an inventory or quiver prompt: blocks all ASCII keys (digits, empty slots,
+         * recognised item letters, commands) except occupied unrecognised slots and valid
+         * initial list switches ({@code /}, {@code |}, {@code -} for inventory; {@code -} for
+         * quiver; none in stores). {@code ESC} (&ge;128) remains allowed as a fallback.</li>
+         * <li>At command start (when waiting for a command outside stores): blocks {@code f} if
+         * no ammo matches the equipped launcher, and {@code G} if no spell can be studied.</li>
+         * <li>Inside a leading {@code *p...} targeting prefix: blocks repeated {@code *}, non-target
+         * keys immediately after {@code *}, and {@code f}/{@code G} when unavailable.</li>
+         * </ul>
          */
         public boolean[] blockedLetters(int[] keys, int len) {
             boolean[] spellLetters = blockedSpellLetters(keys, len);
             if (spellLetters != null) return spellLetters;
             Selection x = expected(keys, len, store);
-            if (x == null || (x.source() != Source.INVENTORY && x.source() != Source.QUIVER)) return null;
-            boolean[] blocked = new boolean[128];
-            for (int k = 0; k < 128; k++) blocked[k] = isSelector(k, x.source()) && pack.at(x.source(), k) != ItemCatalog.NONE;
-            return blocked;
+            if (x != null && (x.source() == Source.INVENTORY || x.source() == Source.QUIVER)) {
+                boolean[] blocked = new boolean[128];
+                Arrays.fill(blocked, true);
+                for (int k = 0; k < 128; k++) {
+                    if (isSelector(k, x.source()) && pack.occupied(x.source(), k)
+                            && pack.at(x.source(), k) == ItemCatalog.NONE) {
+                        blocked[k] = false;
+                    }
+                }
+                if (!store && x.pos() == x.command() + 1) {
+                    int cmd = keys[x.command()];
+                    boolean useOrBook = cmd < 0x80 && (USE_COMMANDS.indexOf(cmd) >= 0 || cmd == 'm' || cmd == 'G' || cmd == 'b');
+                    if (!useOrBook || (cmd < 0x80 && USE_COMMANDS.indexOf(cmd) >= 0)) {
+                        blocked['-'] = false;
+                    }
+                    if (x.source() == Source.INVENTORY && !useOrBook) {
+                        blocked['/'] = false;
+                        blocked['|'] = false;
+                    }
+                }
+                return blocked;
+            }
+            if (!store) {
+                int i = 0;
+                while (i < len && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
+                if (i == len) {
+                    if (waitsForCommand && (!hasFireable || !canStudy)) {
+                        boolean[] blocked = new boolean[128];
+                        if (!hasFireable) blocked['f'] = true;
+                        if (!canStudy) blocked['G'] = true;
+                        return blocked;
+                    }
+                } else if (keys[i] == '*') {
+                    int j = i + 1;
+                    while (j < len && isTargetKey(keys[j])) j++;
+                    boolean[] blocked = new boolean[128];
+                    if (j == len && j == i + 1) {
+                        Arrays.fill(blocked, true);
+                        for (int k = 0; k < 128; k++) if (isTargetKey(k)) blocked[k] = false;
+                    } else {
+                        blocked['*'] = true;
+                        if (j == len && waitsForCommand) {
+                            if (!hasFireable) blocked['f'] = true;
+                            if (!canStudy) blocked['G'] = true;
+                        }
+                    }
+                    return blocked;
+                }
+            }
+            return null;
         }
 
         private boolean[] blockedSpellLetters(int[] keys, int len) {
@@ -397,7 +459,7 @@ public final class ItemActions {
             int k = keys[len - 1];
             int book = isItem(k) ? itemId(k) : pack.at(Source.INVENTORY, k);
             boolean[] blocked = new boolean[128];
-            for (int c = 0; c < 128; c++) blocked[c] = Character.isLetter(c);
+            Arrays.fill(blocked, true);
             for (SpellPanel.Spell sp : spells.inBook(book)) {
                 if (sp.letter() >= 128) continue;
                 if (spells.canCast(sp) || substitute(ItemGroups.get().spellSubstitutesShown(sp.name()), pack, spells) != null) {
@@ -406,6 +468,74 @@ public final class ItemActions {
             }
             return blocked;
         }
+    }
+
+    private static final Pattern STUDY_BAR = Pattern.compile("Study \\((\\d+)\\)");
+    private static final int COLOUR_WHITE = 1;
+
+    /** Ammo tval ("arrow", "bolt", "shot") matched by the equipped launcher, or null if none. */
+    static String launcherAmmoType(Snapshot s) {
+        for (int y = 0; y < Snapshot.ROWS; y++) {
+            String r = s.panelRow(Snapshot.EQUIP, y);
+            if (r.startsWith("In quiver")) break;
+            boolean isBowSlot = (r.length() >= 2 && r.charAt(0) == 'b' && r.charAt(1) == ')')
+                    || r.toLowerCase(Locale.ROOT).contains("shooting");
+            if (!isBowSlot) continue;
+            if (r.contains("(nothing)")) return null;
+            String low = r.toLowerCase(Locale.ROOT);
+            if (low.contains("crossbow")) return "bolt";
+            if (low.contains("bow")) return "arrow";
+            if (low.contains("sling")) return "shot";
+            return null;
+        }
+        return null;
+    }
+
+    /**
+     * True when the game is waiting at the main dungeon/town command prompt (not dead, not in a
+     * store, not in an item/spell/character menu, and not in interactive look/target mode).
+     *
+     * <p>When {@code show_target} is enabled and a target is sighted, Angband places the cursor on
+     * the targeted grid/monster rather than on {@code @}, so we accept any map-viewport cursor as
+     * long as the character sidebar and {@code @} are visible and neither row 0 nor row 23 shows
+     * a prompt or target/look help bar.
+     */
+    public static boolean waitsForCommand(Snapshot s) {
+        if (s.isDead() || inStore(s)) return false;
+        int x = s.cursorX(), y = s.cursorY();
+        if (y < 1 || y > Snapshot.ROWS - 2 || x < 13 || x >= Snapshot.COLS) return false;
+        if (!s.row(4).startsWith("LEVEL")) return false;
+        if (s.row(Snapshot.ROWS - 1).contains("Press '?' for help.")) return false;
+        if (s.charAt(x, y) != '@') {
+            if (x + 2 < Snapshot.COLS && s.charAt(x + 1, y) == ')' && s.charAt(x + 2, y) == ' ') return false;
+            if (isPromptRow(s.row(0).strip())) return false;
+            if (!hasPlayerOnMap(s)) return false;
+        }
+        return true;
+    }
+
+    private static boolean isPromptRow(String r0) {
+        if (r0.isEmpty()) return false;
+        return r0.endsWith("ESC)") || r0.endsWith("ESC]")
+                || r0.contains("which ") || r0.contains("(Inven:") || r0.contains("(Equip:")
+                || r0.contains("(Quiver:") || r0.contains("(Floor:") || r0.contains("(Throwing")
+                || r0.contains("Select Item:") || r0.contains("Command:") || r0.contains("Repeat:")
+                || r0.contains("Direction") || r0.contains("Quantity") || r0.contains("Really");
+    }
+
+    private static boolean hasPlayerOnMap(Snapshot s) {
+        for (int y = 1; y <= Snapshot.ROWS - 2; y++) {
+            for (int x = 13; x < Snapshot.COLS; x++) {
+                if (s.charAt(x, y) == '@') return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasWhiteStudy(Snapshot s) {
+        String bar = s.row(Snapshot.ROWS - 1);
+        Matcher m = STUDY_BAR.matcher(bar);
+        return m.find() && s.attrAt(m.start(), Snapshot.ROWS - 1) == COLOUR_WHITE && Integer.parseInt(m.group(1)) > 0;
     }
 
     public static Available available(Snapshot s) {
@@ -443,8 +573,22 @@ public final class ItemActions {
             }
         }
         if (!castsFromAny) books = anyBooks;
-        return new Available(inStore(s), pack, inv, usable, wearable, books, anyBooks, unthrowable, droppable, quiver,
-                withSubstitutes(quiver), wearableQuiver, spells);
+
+        String ammoType = launcherAmmoType(s);
+        boolean[] matchingQuiver = new boolean[n];
+        if (ammoType != null) {
+            for (int id = 0; id < n; id++) {
+                if (quiver[id] && ammoType.equals(cat.type(id))) matchingQuiver[id] = true;
+            }
+        }
+        boolean[] fireable = withSubstitutes(matchingQuiver);
+        boolean hasFireable = false;
+        for (boolean f : fireable) {
+            if (f) { hasFireable = true; break; }
+        }
+        boolean store = inStore(s);
+        return new Available(store, pack, inv, usable, wearable, books, anyBooks, unthrowable, droppable, quiver,
+                fireable, wearableQuiver, spells, waitsForCommand(s), hasFireable, !store && hasWhiteStudy(s));
     }
 
     private static boolean[] present(int[] slots) {
@@ -487,6 +631,9 @@ public final class ItemActions {
         final int[] inventory = new int[128];
         /** Indexed by quiver slot 0..9. */
         final int[] quiver = new int[10];
+        /** True where a slot holds any item (including ones ItemCatalog could not recognise). */
+        final boolean[] invOccupied = new boolean[128];
+        final boolean[] quiverOccupied = new boolean[10];
         /** Stack size by inventory letter (0 where there is no item). */
         final int[] count = new int[128];
 
@@ -502,6 +649,7 @@ public final class ItemActions {
                 String r = s.panelRow(Snapshot.INVEN, y);
                 char c = r.charAt(0);
                 if (r.charAt(1) == ')' && c < 128 && Character.isLetter(c)) {
+                    p.invOccupied[c] = true;
                     p.inventory[c] = cat.parse(r.substring(3));
                     p.count[c] = stackSize(r.substring(3));
                 }
@@ -516,9 +664,18 @@ public final class ItemActions {
                 char c = r.charAt(0);
                 if (!inQuiver || r.charAt(1) != ')' || c < '0' || c > '9') continue;
                 int colon = r.indexOf(": ");
-                if (colon > 0) p.quiver[c - '0'] = cat.parse(r.substring(colon + 2));
+                if (colon > 0) {
+                    p.quiverOccupied[c - '0'] = true;
+                    p.quiver[c - '0'] = cat.parse(r.substring(colon + 2));
+                }
             }
             return p;
+        }
+
+        /** True if the inventory letter or quiver digit holds any item (recognised or not). */
+        public boolean occupied(Source src, int key) {
+            if (src == Source.QUIVER) return key >= '0' && key <= '9' && quiverOccupied[key - '0'];
+            return key > 0 && key < 128 && invOccupied[key];
         }
 
         /** "5 Potions ..." is 5; "a Potion ...", "the Phial ..." and anything else 1. */
