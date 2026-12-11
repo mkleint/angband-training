@@ -1,6 +1,6 @@
 # Handover: training an AI to play Angband
 
-Last updated: 2026-11-18
+Last updated: 2026-12-11
 
 ## Goal
 
@@ -24,11 +24,13 @@ replaced by the code described below.
 
 ## Working conventions
 
-- **Experiments and tests go in `angband-traning/scratch/`**, not in
-  `/private/var/folders/...` or other system temp directories, so the user
-  can review them. `scratch/` is git-ignored. Use one subfolder per
-  experiment (for example `scratch/djl-mps-test/`), and keep build output
-  and bulky data out of it where possible.
+- **Permanent unit tests go in `angband-traning/java/test/`** (JUnit 5,
+  run with `mvn test`). **Ad-hoc experiments and benchmarks go in
+  `angband-traning/scratch/`**, not in `/private/var/folders/...` or other
+  system temp directories, so the user can review them. `scratch/` is
+  git-ignored. Use one subfolder per experiment (for example
+  `scratch/djl-mps-test/`), and keep build output and bulky data out of it
+  where possible.
 - Collected traces still go in `angband-traning/data/` (also git-ignored).
 
 ## 1. Review of the original chat (summary)
@@ -151,11 +153,9 @@ New files:
     (`# Flowing toward ...`) into the message log, so a message window
     would leak it.
   - Item letters skip h, j, k and l (`all_letters_nohjkl`).
-  - Checked on 461k decisions (`scratch/panels-test/PanelCheck.java`): no
-    blank panels, and after a quaff/read the next record's inventory row
-    has changed in 487 of 490 cases, so the panels are current when the
-    trace snapshot is taken.
-  - Investigation notes: `scratch/subterm-test/README.md`.
+  - Checked on 461k decisions: no blank panels, and after a quaff/read
+    the next record's inventory row has changed in 487 of 490 cases, so
+    the panels are current when the trace snapshot is taken.
   - **Spells panel** (`SNAP_PANEL_SPELLS`, added 2026-11-19): drawn by
     `take_spells()` from the game state, because 4.2 has no spell window.
     Every spell of the class in book order, two columns of 24 entries,
@@ -233,10 +233,16 @@ java/src/angband/training/bc/   behavior-cloning input pipeline (see section 4a)
 java/src/angband/training/items/  item letters <-> item kinds, substitutes (see section 4b)
 java/src/angband/training/spells/ SpellPanel: parses the snapshot's spells panel (section 3)
 java/resources/angband/training/items/  items.txt, class-books.txt, spells.txt (generated), item-groups.txt (hand-written)
+java/test/angband/training/  JUnit 5 unit tests (`mvn test`): AngbandEnvDeterminismTest,
+                           bc/{BcPlayTest,BcPolicyV2Test,DeathTailFilterTest},
+                           gear/GearCatalogTest, items/ItemActionsTest
 docs/examples/             8 sample decisions, each as captured (screen, colours, panels, stats, keys) and as
                            encoded for training (Batch arrays); screens.html shows them in colour.
                            Regenerate with bc.BcExamples (see docs/examples/README.md)
-scratch/key-analysis/      KeySeqStats, ScreenStats: one-off data analysis behind the 4a design
+scratch/                   reusable ad-hoc tools & benchmarks (git-ignored):
+                           bc-v2-bench/ (MPS op/layer/leak benchmarks), diag-v2/ (MakeSwa, MpsVsCpuTest),
+                           djl-mps-test/ (standalone MPS repro), item-actions/Dump.java,
+                           key-analysis/ (KeySeqStats, ScreenStats), move-vs-attack/MoveAttackStats.java
 ```
 
 Build with Maven (NetBeans' bundled `mvn` works). For a run classpath:
@@ -299,7 +305,7 @@ key of a decision was right.
 
 Measured: ~4,200 decisions/s on MPS with panels (10M ≈ 40 min); ~4,900–5,000
 without. Encoding all 3,072 panels per batch instead of only the distinct
-ones gave ~1,800 decisions/s; profiles are in `scratch/panels-test/`. Per batch:
+ones gave ~1,800 decisions/s. Per batch:
 forward + loss 60 ms, backward 136 ms, step 8 ms. A smoke run on 200k
 decisions reached validation loss 1.38, token accuracy 63% and exact
 actions 44%, still improving (v1 data, before panels). Checkpoints from
@@ -308,7 +314,7 @@ before the panels can't be resumed (the model has new parameters).
 **MPS pitfall:** feeding a transposed (channels-last-strided) tensor into
 `Conv2d` makes its backward pass ~6× slower (whole model: 2,000 → 4,900
 decisions/s). `BcPolicy.glyphs()` reshapes through 2-D to force a
-contiguous NCHW copy. Profiling code: `scratch/bc-profile/`.
+contiguous NCHW copy.
 
 Possible speed-ups (untested): bigger batches (`--lanes 64`), a stride-2
 first convolution on the full screen (its CNN is the largest cost), and
@@ -347,15 +353,14 @@ picked, and EOS can't be the first key.
   last 300 screens).
 
 First results (`bc-9766` = 10M decisions, CPU inference while training ran
-on MPS, ~130 actions/s for 12 games). Scratch runs are in `scratch/bcplay-smoke*`.
+on MPS, ~130 actions/s for 12 games).
 Without the prompt escape, games got stuck at item prompts within a few
 hundred actions. With it, 12 games of up to 5,000 actions gave 11 deaths and
 1 limit. Max depth averaged 2.3 (median 2, best 9) and character level 2.7
 (best 7). 18% of actions passed no game time. Deaths were mostly town and
 early-dungeon monsters. Common model errors: wrong item letters, and the
 Borg's targeting sequence (`*p<cursor moves>5f15`) with no target, which
-turns the cursor moves into walking. Scratch tools for these checks are in
-`scratch/bcplay-panels/`.
+turns the cursor moves into walking.
 
 ## 4b. Item tokens instead of item letters (`angband.training.items`)
 
@@ -400,8 +405,8 @@ kind, e.g. two Phase Door stacks, one of them inscribed for dropping.
 Training speed is unchanged (~3,800 decisions/s). A 300k-decision smoke
 model played 12 games with no failed item lookups; its substitutes
 included CSW for CLW and Ration of Food for Apple.
-Checks: `scratch/item-actions/ResolveTest.java` (hand-made snapshots), and
-`BcDataCheck` now reports the item round trip.
+Checks: `java/test/angband/training/items/ItemActionsTest.java` (hand-made
+snapshots), and `BcDataCheck` now reports the item round trip.
 
 ```sh
 java -cp target/classes angband.training.items.ItemActionStats --limit 1500000 data/<run>
@@ -414,16 +419,15 @@ Casters did much worse than warriors (`runs/play-20261119-112816`, 300
 games: 96–98% of Mages, Necromancers and Druids died at character level 1,
 against 26% of Warriors). None of the recorded casters ever learned a
 spell: `Study (n)` stayed on the status bar, SP never changed, and its
-`m` casts did nothing. The Borg learns with `G` + book (+ spell for
-classes that choose), and checks on the traces
-(`scratch/spell-study/StudyStats.java`) show why the model doesn't copy it:
+`m` casts did nothing. The Borg learns with `G` + book (+ spell for classes that choose), and
+checks on the traces show why the model doesn't copy it:
 
 - `G` is rare: 5–25 per character life, about 1 in 20,000 decisions. The
   Borg presses it within 1–3 decisions of a spell becoming learnable.
 - `Study` on screen doesn't mean a spell can be learned: priests show it on
   56–90% of decisions, mostly because the next spell is in a book they
   don't have. The game then draws it dark grey instead of white.
-- The Borg does throw, drop and sell books (`scratch/spell-study/BookDrops.java`),
+- The Borg does throw, drop and sell books,
   but only ones its class can't use (a Rogue's *Attacks and Knowledge*, a
   Paladin's *Cleansing Power*) or spare copies (`da1<Enter>`). So the book
   masks above go by each class's book list, not by realm.
@@ -440,8 +444,7 @@ item token in training data (100% of 56 `G` actions in 1.5M decisions).
 
 **Spell state in the observation** (trace v3): the snapshot's fourth
 panel lists the class's spells (section 3, `src/ui-snapshot.[ch]`). Checked
-on 1.86M decisions from a 5-minute, 6-Borg collection
-(`scratch/spell-study/SpellPanelCheck.java`, `Mismatch.java`):
+on 1.86M decisions from a 5-minute, 6-Borg collection:
 
 - Every caster decision's panel parses (`SpellPanel`).
 - Every Borg cast (`m` + book letter + spell letter, 67,610) names a spell
@@ -483,10 +486,10 @@ similar strength. `ItemActions.resolve` reads the spells panel
   after `m` + book only the letters of that book's spells that can be cast
   or substituted are offered (the old model cast unlearned spells with
   `mab`, `mac`).
-- `games.csv` adds `spell_substitutions`. Checked with `ResolveTest`
-  (hand-made panels), live (`scratch/spell-study/LiveSubstituteProbe.java`:
-  "aim a Wand of Magic Missile" without a wand → `maa2`, SP 2 → 1), and on
-  the v3 test traces: all 54,800 Borg casts resolve to the same keys.
+- `games.csv` adds `spell_substitutions`. Checked with `ItemActionsTest`
+  (hand-made panels), live ("aim a Wand of Magic Missile" without a wand →
+  `maa2`, SP 2 → 1), and on the v3 test traces: all 54,800 Borg casts
+  resolve to the same keys.
 
 **Throwing:** if the pack, quiver or floor holds a throwing weapon (Flask
 of oil, Dagger, Spear, Throwing Axe/Hammer, shots), `v` opens a "Throwing
