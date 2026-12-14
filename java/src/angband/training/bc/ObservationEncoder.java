@@ -6,8 +6,8 @@ import angband.training.Snapshot;
  * Turns a {@link Snapshot} (plus optional per-lane/per-game {@link StepState}) into model inputs:
  * the whole 24x80 screen, split deduplicated panels (full-width INVEN/EQUIP/MONLIST and 48-entry
  * half-width SPELLS with non-empty row masks), a 21x21 map crop centred on {@code @}, map/cursor
- * coordinates for CoordConv, 36 normalised stats (core + Row-23 status flags + sidebar + step
- * deltas), race/class ids, and previous-action tokens.
+ * coordinates for CoordConv, 35 normalised stats (core + Row-23 status flags + sidebar + step
+ * deltas), and race/class ids.
  */
 public final class ObservationEncoder {
     /** Char ids: printable ASCII 0x20..0x7E map to 0..94. */
@@ -29,10 +29,10 @@ public final class ObservationEncoder {
     /** Number of map/cursor metadata floats: playerY, playerX, hasAt, cursorY, cursorX. */
     public static final int MAP_META = 5;
 
-    /** 15 core + 15 StatusParser + 4 step-delta/prompt cues = 34. */
+    /** 15 core + 16 StatusParser + 4 step-delta/prompt cues = 35. */
     public static final int CORE_STATS = 15;
-    public static final int DELTA_OFFSET = CORE_STATS + StatusParser.COUNT; // 30
-    public static final int STATS = DELTA_OFFSET + 4; // 34
+    public static final int DELTA_OFFSET = CORE_STATS + StatusParser.COUNT; // 31
+    public static final int STATS = DELTA_OFFSET + 4; // 35
 
     public static final int RACE_VOCAB = 16, CLASS_VOCAB = 16;
 
@@ -176,10 +176,10 @@ public final class ObservationEncoder {
         f[o + 13] = at != null ? 1 : 0;
         f[o + 14] = msp > 0 ? 1 : 0;
 
-        // Status & sidebar features (15..29)
+        // Status & sidebar features (15..30)
         boolean badStatus = StatusParser.parse(s, f, o + CORE_STATS);
 
-        // Step deltas & prompt cues (30..33)
+        // Step deltas & prompt cues (31..34)
         boolean hasPrev = !reset && prev != null && prev.hasPrev;
         float deltaHp = hasPrev && mhp > 0 ? clamp((float) (chp - prev.prevChp) / mhp, -1f, 1f) : 0f;
         float deltaSp = hasPrev && msp > 0 ? clamp((float) (csp - prev.prevCsp) / msp, -1f, 1f) : 0f;

@@ -23,6 +23,14 @@ import java.util.List;
  */
 public final class BcDataCheck {
 
+    static final String[] STAT_NAMES = {
+            "depth", "max_depth", "lev", "max_lev", "exp", "max_exp", "hp", "mhp", "sp", "msp",
+            "au", "food", "dead", "has_@", "caster",
+            "poisoned", "cut", "stun", "blind", "confused", "afraid", "paralyzed", "halluc",
+            "amnesiac", "speed", "recall", "study_rdy", "dtrap", "ac", "mon_hp", "hunger",
+            "delta_hp", "delta_sp", "delta_dep", "cur_on_@"
+    };
+
     public static void main(String[] args) throws Exception {
         int lanes = 32, steps = 64, batches = 200, show = 3;
         float earlyFrac = BatchLoader.DEFAULT_EARLY_FRAC;
@@ -128,15 +136,8 @@ public final class BcDataCheck {
             if (lengths[n] > 0) System.out.printf("  %2d: %.3f%%%n", n, 100.0 * lengths[n] / steps0);
         }
         System.out.println("stats ranges:");
-        String[] names = {
-                "depth", "max_depth", "lev", "max_lev", "exp", "max_exp", "hp", "mhp", "sp", "msp",
-                "au", "food", "dead", "has_@", "caster",
-                "poisoned", "cut", "stun", "blind", "confused", "afraid", "paralyzed", "halluc",
-                "amnesiac", "speed", "recall", "study_rdy", "dtrap", "ac", "mon_hp",
-                "delta_hp", "delta_sp", "delta_dep", "cur_on_@"
-        };
         for (int s = 0; s < ObservationEncoder.STATS; s++) {
-            System.out.printf("  %-10s %7.3f .. %7.3f%n", names[s], min[s], max[s]);
+            System.out.printf("  %-10s %7.3f .. %7.3f%n", STAT_NAMES[s], min[s], max[s]);
         }
         int unseen = 0, unseenItems = 0;
         long itemTokens = 0;

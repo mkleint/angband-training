@@ -27,11 +27,12 @@ public final class BcExamples {
 
     private static final String[] STAT_NAMES = {"depth", "max_depth", "lev", "max_lev", "exp", "max_exp",
         "chp", "mhp", "csp", "msp", "au", "turn", "food", "race", "class", "is_dead"};
-    private static final String[] FEATURE_NAMES = {"depth/50", "max_depth/50", "lev/50", "max_lev/50",
+    static final String[] FEATURE_NAMES = {"depth/50", "max_depth/50", "lev/50", "max_lev/50",
         "log1p(exp)/16", "log1p(max_exp)/16", "chp/mhp (-1..1)", "log1p(mhp)/8", "csp/msp (0..1)",
         "log1p(msp)/8", "log1p(au)/16", "food/20000 (0..2)", "is_dead", "has_@", "caster (msp>0)",
         "poisoned", "cut_severity", "stun_severity", "blind", "confused", "afraid", "paralyzed",
         "halluc", "amnesiac", "speed/20", "recall", "study_ready", "dtrap", "ac/100", "mon_hp_bar",
+        "hunger_severity",
         "delta_hp", "delta_sp", "delta_depth", "cursor_on_@"};
     /** Angband colour letters (z-color.h), index = attr. */
     private static final String COLOUR_LETTERS = "dwsorgbuDWPyRGBUpvtmYiTVIMzZ";

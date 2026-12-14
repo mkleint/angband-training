@@ -7,7 +7,7 @@
 #   Options are passed through to BcTrain; run with --help to list them.
 #
 # examples:
-#   scripts/train-bc.sh                                  # 10M decisions from data/ on the GPU
+#   scripts/train-bc.sh                                  # 250M decisions (~1 epoch) in 50M chunks from data/ on MPS
 #   scripts/train-bc.sh --decisions 50000000 data/20261116-095644
 #   scripts/train-bc.sh --resume runs/bc-20261116-150000 --out runs/bc-continued
 #
@@ -24,25 +24,51 @@ cd "$(dirname "$0")/.."
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx8g}
 CHUNK=${CHUNK:-50000000}
+CHUNK=${CHUNK//_/}
 
-# Find --out, --decisions, --total-decisions, --resume and whether any trace path was given (options below take a value).
+# Find --out, --decisions, --total-decisions, --lanes, --steps, --resume and whether any trace path was given (options below take a value).
 value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --seed "
-out="" decisions=10000000 total_decisions="" resume="" paths=0 prev=""
+default_decisions=250000000
+out="" decisions="" total_decisions="" lanes=32 steps=64 resume="" paths=0 help=0 prev=""
 args=()
 for a in "$@"; do
     case "$prev" in
         --out) out=$a ;;
         --decisions) decisions=${a//_/} ;;
         --total-decisions) total_decisions=${a//_/} ;;
+        --lanes) lanes=${a//_/} ;;
+        --steps) steps=${a//_/} ;;
         --resume) resume=$a ;;
     esac
+    if [[ "$a" == -h || "$a" == --help ]]; then help=1; fi
     if [[ "$prev" != --decisions && "$prev" != --resume && "$a" != --decisions && "$a" != --resume ]]; then args+=("$a"); fi
     if [[ "$a" != --* && "$a" != -h && ( -z "$prev" || "$value_opts" != *" $prev "* ) ]]; then paths=$((paths + 1)); fi
     if [[ "$a" == --* ]]; then prev=$a; else prev=""; fi
 done
+if [[ "$help" -eq 1 ]]; then
+    echo "building..."
+    "$MVN" -q package dependency:build-classpath -Dmdep.outputFile=target/cp.txt
+    exec java $JAVA_OPTS -Dorg.slf4j.simpleLogger.defaultLogLevel=warn \
+        -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcTrain --help
+fi
 if [[ $paths -eq 0 ]]; then args+=(data); fi
-if [[ -z "$total_decisions" && -z "$resume" ]]; then
-    args+=(--total-decisions "$decisions")
+resumed_decisions=0
+if [[ -n "$resume" && -d "$resume" ]]; then
+    latest_batch=$(for f in "$resume"/bc-[0-9]*.params; do [[ -e "$f" ]] || continue; basename "$f"; done | sed -nE 's/^bc-([0-9]+)\.params$/\1/p' | sort -n | tail -1)
+    if [[ -n "$latest_batch" ]]; then
+        resumed_decisions=$(( latest_batch * lanes * steps ))
+    fi
+fi
+if [[ -z "$decisions" ]]; then
+    if [[ -n "$total_decisions" && "$total_decisions" -gt "$resumed_decisions" ]]; then
+        decisions=$(( total_decisions - resumed_decisions ))
+    else
+        decisions=$default_decisions
+    fi
+fi
+if [[ -z "$total_decisions" ]]; then
+    total_decisions=$(( resumed_decisions + decisions ))
+    args+=(--total-decisions "$total_decisions")
 fi
 if [[ -z "$out" ]]; then
     out="runs/bc-$(date +%Y%m%d-%H%M%S)"
@@ -57,13 +83,17 @@ echo "building..."
 keepawake=()
 if command -v caffeinate >/dev/null; then keepawake=(caffeinate -i); fi
 
-echo "training $decisions decisions in chunks of $CHUNK, log: $out/train.log"
+if [[ "$resumed_decisions" -gt 0 ]]; then
+    echo "training $decisions decisions in chunks of $CHUNK (resumed ~$resumed_decisions, total-decisions $total_decisions), log: $out/train.log"
+else
+    echo "training $decisions decisions in chunks of $CHUNK (total-decisions $total_decisions), log: $out/train.log"
+fi
 remaining=$decisions
 while (( remaining > 0 )); do
     n=$(( remaining < CHUNK ? remaining : CHUNK ))
     chunk_args=("${args[@]}" --decisions "$n")
     if [[ -n "$resume" ]]; then chunk_args+=(--resume "$resume"); fi
-    "${keepawake[@]}" java $JAVA_OPTS -Dorg.slf4j.simpleLogger.defaultLogLevel=warn \
+    ${keepawake[@]+"${keepawake[@]}"} java $JAVA_OPTS -Dorg.slf4j.simpleLogger.defaultLogLevel=warn \
         -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcTrain "${chunk_args[@]}" 2>&1 \
         | grep --line-buffered -v "LegacyTypeDispatch" | tee -a "$out/train.log"
     remaining=$(( remaining - n ))

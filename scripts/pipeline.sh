@@ -18,11 +18,12 @@
 #
 # Stage 2 - Behavior Cloning (BcPolicy):
 #   --skip-bc               skip BC training; use --bc-model or newest runs/bc-*
-#   --bc-decisions N        training decisions per iteration (default 20000000)
+#   --bc-decisions N        training decisions per iteration (default 250000000)
+#   --bc-total-decisions N  cosine LR horizon for BcTrain (default: resumed + bc-decisions)
 #   --bc-resume MODE        'none' (from scratch, default), 'latest' (newest runs/bc-*), or DIR
 #                           (on iteration 2+, automatically resumes from previous iteration's BC)
 #   --bc-lr X               Adam learning rate for BcTrain (default 3e-4)
-#   --bc-steps T            BPTT sequence length for BcTrain (default 32)
+#   --bc-steps T            BPTT sequence length for BcTrain (default 64)
 #   --bc-lanes B            parallel batch lanes for BcTrain (default 32)
 #   --bc-model PATH         existing BC model when --skip-bc is set
 #
@@ -102,10 +103,11 @@ collect_hours=""
 collect_instances=$(sysctl -n hw.ncpu 2>/dev/null || nproc)
 
 skip_bc=0
-bc_decisions=20000000
+bc_decisions=250000000
+bc_total_decisions=""
 bc_resume="none"
 bc_lr="3e-4"
-bc_steps=32
+bc_steps=64
 bc_lanes=32
 bc_model=""
 
@@ -142,6 +144,7 @@ while [[ $# -gt 0 ]]; do
         --collect-instances) collect_instances=$2; shift 2 ;;
         --skip-bc) skip_bc=1; shift ;;
         --bc-decisions) bc_decisions=${2//_/}; shift 2 ;;
+        --bc-total-decisions) bc_total_decisions=${2//_/}; shift 2 ;;
         --bc-resume) bc_resume=$2; shift 2 ;;
         --bc-lr) bc_lr=$2; shift 2 ;;
         --bc-steps) bc_steps=$2; shift 2 ;;
@@ -222,7 +225,13 @@ echo "device       : $device"
 
 if [[ "$dry_run" -eq 0 ]]; then
     mkdir -p "$out"
-    exec > >(tee -a "$out/pipeline.log") 2>&1
+    log_pipe=$(mktemp -u "$out/pipeline.log.pipe.XXXXXX")
+    mkfifo "$log_pipe"
+    tee -a "$out/pipeline.log" < "$log_pipe" &
+    log_pid=$!
+    exec > "$log_pipe" 2>&1
+    rm -f "$log_pipe"
+    trap 'exec >&- 2>&-; wait "$log_pid" 2>/dev/null || true' EXIT
     {
         echo "pipeline started: $(date)"
         echo "trace_roots=${trace_roots[*]}"
@@ -241,7 +250,7 @@ if [[ "$build_angband" -eq 1 ]]; then
     echo ""
     echo "=== [Stage 0] Building Angband ==="
     t0=$SECONDS
-    run_or_echo "${keepawake[@]}" scripts/build-angband.sh
+    run_or_echo ${keepawake[@]+"${keepawake[@]}"} scripts/build-angband.sh
     [[ "$dry_run" -eq 0 ]] && echo "build_angband_duration=$(fmt_duration $((SECONDS - t0)))" >> "$out/manifest.txt"
 fi
 
@@ -270,7 +279,7 @@ for (( iter = 1; iter <= iterations; iter++ )); do
         echo ""
         echo "=== [$iter_tag / Stage 1] Collecting Borg traces (${collect_hours}h, $collect_instances instances) -> $collect_dir ==="
         t0=$SECONDS
-        run_or_echo "${keepawake[@]}" scripts/collect.sh -n "$collect_instances" -t "$collect_hours" -o "$collect_dir"
+        run_or_echo ${keepawake[@]+"${keepawake[@]}"} scripts/collect.sh -n "$collect_instances" -t "$collect_hours" -o "$collect_dir"
         if [[ "$explicit_roots" -eq 1 ]]; then
             trace_roots+=("$collect_dir")
         fi
@@ -300,6 +309,9 @@ for (( iter = 1; iter <= iterations; iter++ )); do
             --lanes "$bc_lanes"
             --device "$device"
         )
+        if [[ -n "$bc_total_decisions" ]]; then
+            bc_cmd+=(--total-decisions "$bc_total_decisions")
+        fi
         if [[ -n "$cur_resume" && "$cur_resume" != "none" ]]; then
             bc_cmd+=(--resume "$cur_resume")
         fi
@@ -308,7 +320,7 @@ for (( iter = 1; iter <= iterations; iter++ )); do
         echo ""
         echo "=== [$iter_tag / Stage 2] Training BcPolicy ($bc_decisions decisions, resume=${cur_resume:-none}) -> $cur_bc ==="
         t0=$SECONDS
-        run_or_echo "${keepawake[@]}" "${bc_cmd[@]}"
+        run_or_echo ${keepawake[@]+"${keepawake[@]}"} "${bc_cmd[@]}"
         prev_bc_dir="$cur_bc"
         if [[ "$dry_run" -eq 0 ]]; then
             ln -sfn "$(cd "$cur_bc" && pwd)" "$stage_home/bc"
@@ -339,7 +351,7 @@ for (( iter = 1; iter <= iterations; iter++ )); do
         echo ""
         echo "=== [$iter_tag / Stage 3] Training GearScorer ($gear_epochs epochs, reextract=$reextract) -> $cur_gear ==="
         t0=$SECONDS
-        run_or_echo "${keepawake[@]}" "${gear_cmd[@]}"
+        run_or_echo ${keepawake[@]+"${keepawake[@]}"} "${gear_cmd[@]}"
         if [[ "$dry_run" -eq 0 ]]; then
             ln -sfn "$(cd "$cur_gear" && pwd)" "$stage_home/gear"
             echo "${iter_tag}.gear=$cur_gear ($(fmt_duration $((SECONDS - t0))))" >> "$out/manifest.txt"
@@ -374,7 +386,7 @@ for (( iter = 1; iter <= iterations; iter++ )); do
         echo ""
         echo "=== [$iter_tag / Stage 4] Training StorePolicy ($store_epochs epochs, gear=$cur_gear, reextract=$reextract) -> $cur_store ==="
         t0=$SECONDS
-        run_or_echo "${keepawake[@]}" "${store_cmd[@]}"
+        run_or_echo ${keepawake[@]+"${keepawake[@]}"} "${store_cmd[@]}"
         if [[ "$dry_run" -eq 0 ]]; then
             ln -sfn "$(cd "$cur_store" && pwd)" "$stage_home/store"
             echo "${iter_tag}.store=$cur_store ($(fmt_duration $((SECONDS - t0))))" >> "$out/manifest.txt"
@@ -406,7 +418,7 @@ for (( iter = 1; iter <= iterations; iter++ )); do
         echo ""
         echo "=== [$iter_tag / Stage 5] Running evaluation sweep ($eval_preset, $eval_games games/config) -> $cur_sweep ==="
         t0=$SECONDS
-        run_or_echo "${keepawake[@]}" "${eval_cmd[@]}"
+        run_or_echo ${keepawake[@]+"${keepawake[@]}"} "${eval_cmd[@]}"
         all_sweep_dirs+=("$cur_sweep")
         if [[ "$dry_run" -eq 0 ]]; then
             ln -sfn "$(cd "$cur_sweep" && pwd)" "$stage_home/sweep"

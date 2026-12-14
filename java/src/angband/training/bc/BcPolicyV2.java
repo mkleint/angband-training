@@ -32,8 +32,8 @@ import ai.djl.util.PairList;
  *   <li>Separate full-width (INVEN/EQUIP/MONLIST) and 48-entry half-width (SPELLS) panel row
  *       encoders, aggregated with permutation-invariant multi-query attention pooling for
  *       inventory, monster list, and spells, plus a fixed 12-slot head for equipment.</li>
- *   <li>36-dim enriched stats (core + Row-23 status flags + sidebar + step deltas) and previous
- *       action tokens, fused into a 1-layer 768-dim LSTM.</li>
+ *   <li>35-dim enriched stats (core + Row-23 status flags + sidebar + step deltas), fused into
+ *       a 1-layer 768-dim LSTM.</li>
  *   <li>Wider GRU key decoder (512 hidden, 256 step context) with 4-head cross-attention over
  *       the 96 entity rows (24 inventory + 24 monster list + 48 spells).</li>
  * </ul>

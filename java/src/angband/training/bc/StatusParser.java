@@ -12,7 +12,7 @@ import angband.training.Snapshot;
 public final class StatusParser {
 
     /** Number of parsed status/sidebar floats written by {@link #parse}. */
-    public static final int COUNT = 15;
+    public static final int COUNT = 16;
 
     public static final int IDX_POISONED = 0;
     public static final int IDX_CUT = 1;
@@ -29,6 +29,7 @@ public final class StatusParser {
     public static final int IDX_DTRAP = 12;
     public static final int IDX_AC = 13;
     public static final int IDX_MON_HP = 14;
+    public static final int IDX_HUNGER = 15;
 
     private static final int COLOUR_WHITE = 1;
 
@@ -40,7 +41,7 @@ public final class StatusParser {
      * {@code out[off .. off + COUNT)}.
      *
      * @return true if the character currently has a dangerous status effect (poison, cut, stun,
-     *         blind, confused, afraid, paralyzed)
+     *         blind, confused, afraid, paralyzed, or hunger)
      */
     public static boolean parse(Snapshot s, float[] out, int off) {
         String bar = s.row(Snapshot.ROWS - 1);
@@ -57,6 +58,7 @@ public final class StatusParser {
         float recall = bar.contains("Recall") ? 1f : 0f;
         float studyReady = parseStudyReady(s, bar);
         float dtrap = bar.contains("DTrap") ? 1f : 0f;
+        float hunger = parseHunger(s, bar);
 
         float ac = 0f;
         float speed = 0f;
@@ -107,9 +109,34 @@ public final class StatusParser {
         out[off + IDX_DTRAP] = dtrap;
         out[off + IDX_AC] = ac;
         out[off + IDX_MON_HP] = monHp;
+        out[off + IDX_HUNGER] = hunger;
 
         return poisoned > 0f || cut >= 0.30f || stun > 0f || blind > 0f
-                || confused > 0f || afraid > 0f || paralyzed > 0f;
+                || confused > 0f || afraid > 0f || paralyzed > 0f || hunger > 0f;
+    }
+
+    /**
+     * Hunger severity in [0, 1]: 0 when Fed/Full, 0.40 Hungry (&lt; 1500), 0.65 Weak (&lt; 800),
+     * 0.85 Faint (&lt; 400), 1.0 Starving (&lt; 100).
+     *
+     * <p>Uses {@link Snapshot#FOOD} when present ({@code food > 0}) so thresholds match the Borg's
+     * {@code PY_FOOD_*} checks and stay visible on store/menu screens where Row 23 is hidden;
+     * falls back to Row-23 text if {@code food <= 0}.
+     */
+    private static float parseHunger(Snapshot s, String bar) {
+        int food = s.stat(Snapshot.FOOD);
+        if (food > 0) {
+            if (food < 100) return 1.0f;
+            if (food < 400) return 0.85f;
+            if (food < 800) return 0.65f;
+            if (food < 1500) return 0.40f;
+            return 0f;
+        }
+        if (bar.contains("Starving")) return 1.0f;
+        if (bar.contains("Faint")) return 0.85f;
+        if (bar.contains("Weak")) return 0.65f;
+        if (bar.contains("Hungry")) return 0.40f;
+        return 0f;
     }
 
     private static float parseCut(String bar) {

@@ -51,7 +51,7 @@ public final class BcTrain {
                 usage: BcTrain [options] <trace files or directories>...
                   --out DIR               output directory (default runs/bc-<timestamp>)
                   --device mps|cpu        (default mps)
-                  --decisions N           stop after N more training decisions (default 10000000)
+                  --decisions N           stop after N more training decisions (default 250000000)
                   --total-decisions N     total schedule horizon for cosine LR decay (default = decisions + resumed)
                   --lanes B               parallel trace streams per batch (default 32)
                   --steps T               decisions per lane per batch / BPTT length (default 64)
@@ -81,7 +81,7 @@ public final class BcTrain {
 
     public static void main(String[] args) throws Exception {
         String device = "mps";
-        long decisions = 10_000_000L;
+        long decisions = 250_000_000L;
         long totalDecisions = -1L;
         int lanes = 32, steps = 64, logEvery = 50, valEvery = 1000, valBatches = 50, valPercent = 5, saveEvery = 2000;
         int warmupBatches = 1000;
