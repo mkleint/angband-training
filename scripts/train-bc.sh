@@ -26,10 +26,10 @@ JAVA_OPTS=${JAVA_OPTS:--Xmx8g}
 CHUNK=${CHUNK:-50000000}
 CHUNK=${CHUNK//_/}
 
-# Find --out, --decisions, --total-decisions, --lanes, --steps, --resume and whether any trace path was given (options below take a value).
-value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --seed "
+# Find --out, --decisions, --total-decisions, --lanes, --steps, --resume, --init-from and whether any trace path was given (options below take a value).
+value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --init-from --dagger-dir --dagger-frac --dagger-val-percent --seed "
 default_decisions=250000000
-out="" decisions="" total_decisions="" lanes=32 steps=64 resume="" paths=0 help=0 prev=""
+out="" decisions="" total_decisions="" lanes=32 steps=64 resume="" init_from="" paths=0 help=0 prev=""
 args=()
 for a in "$@"; do
     case "$prev" in
@@ -39,9 +39,13 @@ for a in "$@"; do
         --lanes) lanes=${a//_/} ;;
         --steps) steps=${a//_/} ;;
         --resume) resume=$a ;;
+        --init-from) init_from=$a ;;
     esac
     if [[ "$a" == -h || "$a" == --help ]]; then help=1; fi
-    if [[ "$prev" != --decisions && "$prev" != --resume && "$a" != --decisions && "$a" != --resume ]]; then args+=("$a"); fi
+    if [[ "$prev" != --decisions && "$prev" != --resume && "$prev" != --init-from \
+       && "$a" != --decisions && "$a" != --resume && "$a" != --init-from ]]; then
+        args+=("$a")
+    fi
     if [[ "$a" != --* && "$a" != -h && ( -z "$prev" || "$value_opts" != *" $prev "* ) ]]; then paths=$((paths + 1)); fi
     if [[ "$a" == --* ]]; then prev=$a; else prev=""; fi
 done
@@ -92,11 +96,16 @@ remaining=$decisions
 while (( remaining > 0 )); do
     n=$(( remaining < CHUNK ? remaining : CHUNK ))
     chunk_args=("${args[@]}" --decisions "$n")
-    if [[ -n "$resume" ]]; then chunk_args+=(--resume "$resume"); fi
+    if [[ -n "$resume" ]]; then
+        chunk_args+=(--resume "$resume")
+    elif [[ -n "$init_from" ]]; then
+        chunk_args+=(--init-from "$init_from")
+    fi
     ${keepawake[@]+"${keepawake[@]}"} java $JAVA_OPTS -Dorg.slf4j.simpleLogger.defaultLogLevel=warn \
         -cp "target/classes:$(cat target/cp.txt)" angband.training.bc.BcTrain "${chunk_args[@]}" 2>&1 \
         | grep --line-buffered -v "LegacyTypeDispatch" | tee -a "$out/train.log"
     remaining=$(( remaining - n ))
     # BcTrain always saves a checkpoint when it finishes; the next chunk continues from it.
     resume=$out
+    init_from=""
 done

@@ -6,6 +6,8 @@ import java.io.DataInputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -70,6 +72,12 @@ public final class AngbandEnv implements AutoCloseable {
         for (String d : new String[] {"user", "save", "panic", "scores", "archive"}) {
             Files.createDirectories(workDir.resolve(d));
         }
+        Path stockBorgTxt = angbandDir.resolve("src/borg/borg.txt");
+        if (Files.isRegularFile(stockBorgTxt)) {
+            String cfg = Files.readString(stockBorgTxt, StandardCharsets.UTF_8)
+                    + "\nborg_cheat_death = FALSE\nborg_dump_level = 99\nborg_verbose = FALSE\nborg_delay_factor = 0\n";
+            Files.writeString(workDir.resolve("user/borg.txt"), cfg, StandardCharsets.UTF_8);
+        }
         ProcessBuilder pb = new ProcessBuilder(
                 angbandDir.resolve("angband").toString(), "-mheadless", "-n", "-u" + name,
                 "-duser=" + workDir.resolve("user"), "-dsave=" + workDir.resolve("save"),
@@ -104,6 +112,66 @@ public final class AngbandEnv implements AutoCloseable {
         return dismissMore();
     }
 
+    /** Result of an on-demand Borg oracle query on the current waiting frame. */
+    public record OracleResult(OracleStatus status, int[] keys, int queuedDirection) {
+        public boolean isOk() {
+            return status == OracleStatus.OK && keys.length > 0;
+        }
+    }
+
+    public enum OracleStatus {
+        OK,     /* Normal decision from borg_think() */
+        PROMPT, /* Mid-prompt screen; returned safe recovery key (e.g. ESCAPE) */
+        SKIP    /* Dead, resting/repeating, init failed, or no keys produced */
+    }
+
+    /**
+     * Queries the built-in Borg oracle for its recommended key sequence on the current frame
+     * without advancing game time, perturbing Angband's RNG, or mutating the screen.
+     */
+    public OracleResult queryOracle() throws IOException {
+        return queryOracle(false);
+    }
+
+    /**
+     * Queries the built-in Borg oracle on the current frame. When {@code resetBurst} is true
+     * (first step of a DAgger expert takeover burst after student-driven steps), sends
+     * {@code oracle_reset} so the Borg clears stale anti-bounce, leaving/fleeing, shop goals,
+     * and expired monster/object tracking before thinking.
+     */
+    public OracleResult queryOracle(boolean resetBurst) throws IOException {
+        out.write(resetBurst ? "oracle_reset\n" : "oracle\n");
+        out.flush();
+        byte[] head = new byte[12];
+        try {
+            in.readFully(head);
+        } catch (EOFException e) {
+            throw new IOException(exitDetail("angband exited during oracle query"), e);
+        }
+        if (head[0] != 'O' || head[1] != 'R' || head[2] != 'C' || head[3] != 'L') {
+            throw new IOException(exitDetail("bad oracle frame from angband"));
+        }
+        ByteBuffer hb = ByteBuffer.wrap(head).order(ByteOrder.LITTLE_ENDIAN);
+        int statusCode = Short.toUnsignedInt(hb.getShort(4));
+        int nkeys = Short.toUnsignedInt(hb.getShort(6));
+        int qdir = hb.getInt(8);
+        int[] keys = new int[nkeys];
+        if (nkeys > 0) {
+            byte[] kbuf = new byte[nkeys * 4];
+            in.readFully(kbuf);
+            ByteBuffer kb = ByteBuffer.wrap(kbuf).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < nkeys; i++) {
+                keys[i] = kb.getInt(i * 4);
+            }
+        }
+        OracleStatus status = switch (statusCode) {
+            case 0 -> OracleStatus.OK;
+            case 1 -> OracleStatus.PROMPT;
+            default -> OracleStatus.SKIP;
+        };
+        return new OracleResult(status, keys, qdir);
+    }
+
     public Snapshot last() {
         return last;
     }
@@ -129,12 +197,41 @@ public final class AngbandEnv implements AutoCloseable {
             in.readFully(head);
             in.readFully(body);
         } catch (EOFException e) {
-            throw new IOException("angband exited; see " + workDir.resolve("stderr.log"), e);
+            throw new IOException(exitDetail("angband exited"), e);
         }
         if (head[0] != 'A' || head[1] != 'F' || head[2] != 'R' || head[3] != 'M') {
-            throw new IOException("bad frame from angband; see " + workDir.resolve("stderr.log"));
+            throw new IOException(exitDetail("bad frame from angband"));
         }
         return Snapshot.read(body);
+    }
+
+    /** Captures exit code and stderr.log inline before stop() deletes workDir. */
+    private String exitDetail(String prefix) {
+        StringBuilder sb = new StringBuilder(prefix);
+        if (process != null) {
+            try {
+                if (process.waitFor(200, TimeUnit.MILLISECONDS)) {
+                    sb.append(" (exit=").append(process.exitValue()).append(')');
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        if (workDir != null) {
+            Path log = workDir.resolve("stderr.log");
+            try {
+                if (Files.isRegularFile(log)) {
+                    String err = Files.readString(log, StandardCharsets.UTF_8).strip();
+                    if (!err.isEmpty()) {
+                        if (err.length() > 400) err = err.substring(err.length() - 400);
+                        sb.append("; stderr: ").append(err.replaceAll("\\s+", " "));
+                    }
+                }
+            } catch (IOException ignored) {
+                // best effort
+            }
+        }
+        return sb.toString();
     }
 
     private void stop() {

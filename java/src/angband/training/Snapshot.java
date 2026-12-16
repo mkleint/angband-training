@@ -65,6 +65,18 @@ public final class Snapshot {
         return read(ByteBuffer.wrap(data));
     }
 
+    /** Writes BYTES bytes to the buffer's current position in little-endian layout matching ui-snapshot.h. */
+    public void write(ByteBuffer b) {
+        b.order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < NSTATS; i++) b.putInt(stats[i]);
+        b.putShort((short) cursorX);
+        b.putShort((short) cursorY);
+        for (int i = 0; i < CELLS; i++) b.putChar(chars[i]);
+        b.put(attrs);
+        for (int i = 0; i < panelChars.length; i++) b.putChar(panelChars[i]);
+        b.put(panelAttrs);
+    }
+
     public int stat(int index) { return stats[index]; }
     public int[] stats() { return stats.clone(); }
     public int cursorX() { return cursorX; }

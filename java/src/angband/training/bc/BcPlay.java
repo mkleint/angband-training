@@ -3,6 +3,7 @@ package angband.training.bc;
 import angband.training.AngbandEnv;
 import angband.training.Keys;
 import angband.training.Snapshot;
+import angband.training.TraceWriter;
 import angband.training.gear.GearCatalog;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
@@ -39,6 +40,7 @@ import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -159,8 +161,31 @@ public final class BcPlay {
             if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, autoWield, wieldMargin);
             if (storeCtrl != null) System.out.printf("store model %s (leave-bias=%.2f)%n", storeModelPath, leaveBias);
             new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, games, parallel,
-                    maxActions, stuck, escapeAfter, temperature, record, recordScreens, fixed, autoStudy, seed).run();
+                    maxActions, stuck, escapeAfter, temperature, record, recordScreens, fixed, autoStudy, seed, null).run();
         }
+    }
+
+    /** Configuration for On-Policy Expert-Recovery Burst DAgger rollout collection. */
+    record DaggerConfig(
+            Path traceDir,
+            long targetDecisions,
+            int burstLen,
+            int burstMax,
+            double probeProb,
+            int burstCooldown,
+            int unstickAfter,
+            int maxRecordsPerGame,
+            double[] temperatures,
+            boolean recordPrompts) {}
+
+    static void runDagger(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
+            StoreController storeCtrl, float leaveBias, Path angband, Path out,
+            int maxGames, int parallel, int maxActions, int stuck, int escapeAfter,
+            int record, int recordScreens, boolean fixed, boolean autoStudy, long seed,
+            DaggerConfig dagger) throws Exception {
+        new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, maxGames, parallel,
+                maxActions, stuck, escapeAfter, dagger.temperatures()[0], record, recordScreens,
+                fixed, autoStudy, seed, dagger).run();
     }
 
     /** Loads a run directory's latest checkpoint (preferring bc-ema-*.params), or a given .params file. */
@@ -205,6 +230,8 @@ public final class BcPlay {
     private final double temperature;
     private final boolean fixed, autoStudy;
     private final long seed;
+    private final DaggerConfig dagger;
+    private final DaggerStats daggerStats;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
@@ -212,7 +239,7 @@ public final class BcPlay {
     private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
-            int recordScreens, boolean fixed, boolean autoStudy, long seed) {
+            int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger) {
         this.model = model;
         this.policy = (BcPolicyV2) model.getBlock();
         this.gear = gear;
@@ -233,6 +260,8 @@ public final class BcPlay {
         this.fixed = fixed;
         this.autoStudy = autoStudy;
         this.seed = seed;
+        this.dagger = dagger;
+        this.daggerStats = dagger != null ? new DaggerStats() : null;
     }
 
     /** Deterministic per-game 64-bit seed (SplitMix64) so game N is paired across configs regardless of slot scheduling. */
@@ -243,16 +272,82 @@ public final class BcPlay {
         return x ^ (x >>> 31);
     }
 
+    private record BurstRec(long life, Snapshot snap, int[] keys, int qdir) {}
+
+    private enum BurstTrigger { DANGER, STUCK, OSCILLATE, PROBE }
+
     /** One game slot: an Angband process and the game currently played in it. */
     private final class Slot {
         final AngbandEnv env;
         final ObservationEncoder.StepState stepState = new ObservationEncoder.StepState();
+        final TraceWriter writer;
+        long life = -1;
+        boolean inDanger;
         Game game;
         Snapshot screen;
         boolean reset = true;
+        int burstRemaining;
+        int burstMaxRemaining;
+        boolean burstIsStart;
+        boolean burstWasDanger;
+        BurstTrigger burstTrigger;
+        int burstCooldown;
+        int dangerCooldown;
+        int oscCooldown;
+        int gameDaggerRecords;
+        final int[] recentMoveDirs = new int[6];
+        int recentMovePos;
+        int recentMoveCount;
+        final List<BurstRec> burstBuf = new ArrayList<>();
 
-        Slot(int i) {
-            env = new AngbandEnv(angband, "bc" + i, fixed, true, true);
+        Slot(int i) throws IOException {
+            env = new AngbandEnv(angband, (dagger != null ? "dg" : "bc") + i, fixed, true, true);
+            writer = dagger != null
+                    ? new TraceWriter(dagger.traceDir().resolve(String.format("worker-%02d.btr.zst", i)))
+                    : null;
+        }
+
+        void resetBurstState() {
+            burstRemaining = 0;
+            burstMaxRemaining = 0;
+            burstIsStart = false;
+            burstWasDanger = false;
+            burstTrigger = null;
+            burstCooldown = 0;
+            dangerCooldown = 0;
+            oscCooldown = 0;
+            gameDaggerRecords = 0;
+            clearRecentMoves();
+            burstBuf.clear();
+        }
+
+        void clearRecentMoves() {
+            Arrays.fill(recentMoveDirs, 0);
+            recentMovePos = 0;
+            recentMoveCount = 0;
+        }
+
+        void recordStudentMove(int[] action) {
+            int dir = (action != null && action.length == 1 && action[0] >= '1' && action[0] <= '9' && action[0] != '5')
+                    ? (action[0] - '0') : 0;
+            recentMoveDirs[recentMovePos] = dir;
+            recentMovePos = (recentMovePos + 1) % recentMoveDirs.length;
+            if (recentMoveCount < recentMoveDirs.length) recentMoveCount++;
+        }
+
+        /** True if the student's recent moves contain >= 3 immediate opposite-direction reversals (e.g. 4<->6, 1<->9). */
+        boolean isOscillating() {
+            if (recentMoveCount < 4) return false;
+            int n = recentMoveCount;
+            int start = (recentMovePos - n + recentMoveDirs.length) % recentMoveDirs.length;
+            int reversals = 0;
+            int prev = recentMoveDirs[start];
+            for (int k = 1; k < n; k++) {
+                int cur = recentMoveDirs[(start + k) % recentMoveDirs.length];
+                if (prev != 0 && cur != 0 && prev + cur == 10) reversals++;
+                prev = cur;
+            }
+            return reversals >= 3;
         }
     }
 
@@ -271,13 +366,29 @@ public final class BcPlay {
             NDArray h = stateManager.zeros(new Shape(parallel, BcPolicyV2.HIDDEN));
             NDArray c = stateManager.zeros(new Shape(parallel, BcPolicyV2.HIDDEN));
             while (Arrays.stream(slots).anyMatch(s -> s.game != null)) {
+                if (dagger != null && daggerStats.recordsWritten.get() >= dagger.targetDecisions()) {
+                    for (Slot s : slots) {
+                        flushBurst(s);
+                        if (s.game != null && s.game.outcome == null) {
+                            s.game.outcome = "target";
+                            s.game.finish();
+                            synchronized (finished) {
+                                finished.add(s.game);
+                            }
+                            csv.println(s.game.csv());
+                            csv.flush();
+                            s.game = null;
+                        }
+                    }
+                    break;
+                }
                 int[][] actions;
                 try (NDManager sub = root.newSubManager()) {
                     Batch b = new Batch(parallel, 1);
                     for (int i = 0; i < parallel; i++) {
                         boolean reset = slots[i].reset || slots[i].game == null;
                         if (reset) slots[i].stepState.reset();
-                        ObservationEncoder.encode(slots[i].screen, slots[i].stepState, reset, b, i);
+                        slots[i].inDanger = ObservationEncoder.encode(slots[i].screen, slots[i].stepState, reset, b, i);
                         b.reset[i] = reset ? 1 : 0;
                         slots[i].reset = false;
                     }
@@ -298,6 +409,7 @@ public final class BcPlay {
 
                 for (Slot s : slots) {
                     if (s.game != null && s.game.outcome != null) {
+                        if (dagger != null) flushBurst(s);
                         s.game.finish();
                         synchronized (finished) {
                             finished.add(s.game);
@@ -309,25 +421,58 @@ public final class BcPlay {
                     }
                 }
                 List<Slot> idle = new ArrayList<>();
-                for (Slot s : slots) if (s.game == null && started < games) idle.add(s);
+                boolean moreNeeded = dagger == null || daggerStats.recordsWritten.get() < dagger.targetDecisions();
+                for (Slot s : slots) if (s.game == null && started < games && moreNeeded) idle.add(s);
                 if (!idle.isEmpty()) parallelFor(pool, idle.toArray(new Slot[0]), s -> startGame(s));
 
                 long now = System.nanoTime();
                 if (now - lastReport > 30_000_000_000L) {
                     long total = Arrays.stream(slots).filter(s -> s.game != null).mapToLong(s -> s.game.actions).sum()
                             + finished.stream().mapToLong(g -> g.actions).sum();
-                    System.out.printf("  %s  %d/%d games done, %,d actions, %,.0f actions/s%n", elapsed(now - start),
-                            finished.size(), games, total, total * 1e9 / (now - start));
+                    if (dagger != null) {
+                        long rec = daggerStats.recordsWritten.get();
+                        System.out.printf("  %s  %,d / %,d DAgger records (%.1f%%), %d games done, %,.0f rec/s, bursts %,d (D:%d S:%d O:%d P:%d), entry-agree %.1f%% (danger %.1f%%)%n",
+                                elapsed(now - start), rec, dagger.targetDecisions(),
+                                100.0 * rec / Math.max(1, dagger.targetDecisions()),
+                                finished.size(), rec * 1e9 / (now - start),
+                                daggerStats.burstsFlushed.get(),
+                                daggerStats.burstsDanger.get(), daggerStats.burstsStuck.get(),
+                                daggerStats.burstsOscillate.get(), daggerStats.burstsProbe.get(),
+                                daggerStats.agreePct(), daggerStats.dangerAgreePct());
+                    } else {
+                        System.out.printf("  %s  %d/%d games done, %,d actions, %,.0f actions/s%n", elapsed(now - start),
+                                finished.size(), games, total, total * 1e9 / (now - start));
+                    }
                     lastReport = now;
                 }
             }
         } finally {
             pool.shutdownNow();
-            for (Slot s : slots) if (s != null) s.env.close();
+            for (Slot s : slots) {
+                if (s != null) {
+                    if (s.writer != null) {
+                        try {
+                            s.writer.close();
+                        } catch (IOException e) {
+                            System.err.println("error closing " + s.writer.path() + ": " + e.getMessage());
+                        }
+                    }
+                    s.env.close();
+                }
+            }
         }
-        String summary = summary(System.nanoTime() - start);
+        long dur = System.nanoTime() - start;
+        String summary = summary(dur);
         System.out.print(summary);
         Files.writeString(out.resolve("summary.txt"), summary);
+        if (dagger != null) {
+            String dReport = daggerStats.report(dur);
+            System.out.print(dReport);
+            Files.writeString(out.resolve("dagger-stats.txt"), dReport);
+            if (!out.toAbsolutePath().equals(dagger.traceDir().toAbsolutePath())) {
+                Files.writeString(dagger.traceDir().resolve("dagger-stats.txt"), dReport);
+            }
+        }
     }
 
     private static int indexOf(Slot[] slots, Slot s) {
@@ -343,10 +488,15 @@ public final class BcPlay {
         }
         try {
             long gSeed = gameSeed(seed, id);
+            double gameTemp = dagger != null
+                    ? dagger.temperatures()[(id - 1) % dagger.temperatures().length]
+                    : temperature;
             s.screen = s.env.reset(gSeed);
-            s.game = new Game(id, gSeed, s.screen, id <= record);
+            if (dagger != null) s.life++;
+            s.game = new Game(id, gSeed, gameTemp, s.screen, id <= record);
             s.reset = true;
             s.stepState.reset();
+            s.resetBurstState();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -364,7 +514,7 @@ public final class BcPlay {
         ItemActions.Available[] avail = new ItemActions.Available[p];
         int[][] prefix = new int[p][maxLen];
         for (int i = 0; i < p; i++) {
-            done[i] = slots[i].game == null;
+            done[i] = slots[i].game == null || (dagger != null && slots[i].burstRemaining > 0);
             if (!done[i]) avail[i] = ItemActions.available(slots[i].screen);
         }
         for (int k = 0; k < maxLen; k++) {
@@ -386,7 +536,8 @@ public final class BcPlay {
                 if (gear != null) {
                     blocked = slots[i].game.blockTurnlessGearCmds(slots[i].screen, prefix[i], len[i], blocked);
                 }
-                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked, slots[i].game.rng);
+                int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked,
+                        slots[i].game.temperature, slots[i].game.rng);
                 if (t == ActionCodec.EOS) {
                     done[i] = true;
                 } else {
@@ -413,7 +564,8 @@ public final class BcPlay {
      * (in the pack or with a substitute there; null = none). At such a prompt the letters set in
      * {@code blocked} are not picked either: they name items the traces would name by token.
      */
-    private int pick(float[] logits, int off, boolean first, boolean[] items, boolean[] blocked, Random rng) {
+    private int pick(float[] logits, int off, boolean first, boolean[] items, boolean[] blocked,
+            double temp, Random rng) {
         int best = -1;
         double max = Double.NEGATIVE_INFINITY;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
@@ -423,12 +575,12 @@ public final class BcPlay {
                 best = t;
             }
         }
-        if (temperature <= 0) return best;
+        if (temp <= 0) return best;
         double[] w = new double[ActionCodec.VOCAB];
         double sum = 0;
         for (int t = 0; t < ActionCodec.VOCAB; t++) {
             if (!allowed(t, first, items, blocked)) continue;
-            w[t] = Math.exp((logits[off + t] - max) / temperature);
+            w[t] = Math.exp((logits[off + t] - max) / temp);
             sum += w[t];
         }
         double r = rng.nextDouble() * sum;
@@ -459,6 +611,7 @@ public final class BcPlay {
         if (g == null) return;
         Snapshot preScreen = s.screen;
         if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
+            if (dagger != null) flushBurst(s);
             try {
                 handleStore(s);
                 if (autoStudy && !s.screen.isDead()) study(s);
@@ -467,6 +620,139 @@ public final class BcPlay {
                 g.outcome = "crashed";
                 g.cause = e.getMessage();
             }
+            s.stepState.update(preScreen);
+            return;
+        }
+        if (dagger != null && !s.screen.isDead()) {
+            int depth = preScreen.stat(Snapshot.DEPTH);
+            boolean inTownOrStore = depth <= 0 || StoreScreen.isRealStore(preScreen) || isHome(preScreen);
+            if (inTownOrStore) {
+                flushBurst(s);
+                if (dagger.unstickAfter() > 0 && g.frozen >= dagger.unstickAfter()) {
+                    try {
+                        AngbandEnv.OracleResult or = s.env.queryOracle(true);
+                        if (or.isOk() || (or.status() == AngbandEnv.OracleStatus.PROMPT && or.keys().length > 0)) {
+                            daggerStats.townUnsticks.incrementAndGet();
+                            g.before(s.screen, "[oracle-town-unstick] " + ActionCodec.describe(or.keys()));
+                            sendBorg(s, g, or.keys(), or.queuedDirection());
+                            g.after(s.screen);
+                            if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
+                            if (autoStudy && !s.screen.isDead()) study(s);
+                            if (autoWield && !s.screen.isDead()) autoWield(s);
+                            s.stepState.update(preScreen);
+                            updateOutcome(s, g);
+                            return;
+                        }
+                    } catch (IOException e) {
+                        g.outcome = "crashed";
+                        g.cause = e.getMessage();
+                        return;
+                    }
+                }
+            } else {
+                if (s.burstRemaining == 0) {
+                    s.recordStudentMove(action);
+                    BurstTrigger trigger = null;
+                    if (dagger.unstickAfter() > 0 && g.frozen >= dagger.unstickAfter()) {
+                        trigger = BurstTrigger.STUCK;
+                    } else if (s.inDanger && s.dangerCooldown == 0) {
+                        trigger = BurstTrigger.DANGER;
+                    } else if (s.oscCooldown == 0 && s.isOscillating()) {
+                        trigger = BurstTrigger.OSCILLATE;
+                    } else if (s.burstCooldown == 0 && dagger.probeProb() > 0
+                            && g.rng.nextDouble() < dagger.probeProb()) {
+                        trigger = BurstTrigger.PROBE;
+                    }
+                    if (trigger != null) {
+                        s.burstTrigger = trigger;
+                        s.burstRemaining = dagger.burstLen();
+                        s.burstMaxRemaining = Math.max(dagger.burstLen(), dagger.burstMax());
+                        s.burstIsStart = true;
+                        s.burstWasDanger = s.inDanger || trigger == BurstTrigger.DANGER;
+                        s.clearRecentMoves();
+                        switch (trigger) {
+                            case DANGER -> daggerStats.burstsDanger.incrementAndGet();
+                            case STUCK -> daggerStats.burstsStuck.incrementAndGet();
+                            case OSCILLATE -> daggerStats.burstsOscillate.incrementAndGet();
+                            case PROBE -> daggerStats.burstsProbe.incrementAndGet();
+                        }
+                    } else {
+                        if (s.burstCooldown > 0) s.burstCooldown--;
+                        if (s.dangerCooldown > 0) s.dangerCooldown--;
+                        if (s.oscCooldown > 0) s.oscCooldown--;
+                    }
+                }
+                if (s.burstRemaining > 0) {
+                    try {
+                        boolean wasStart = s.burstIsStart;
+                        AngbandEnv.OracleResult or = s.env.queryOracle(wasStart);
+                        s.burstIsStart = false;
+                        switch (or.status()) {
+                            case OK -> daggerStats.oracleOk.incrementAndGet();
+                            case PROMPT -> daggerStats.oraclePrompt.incrementAndGet();
+                            case SKIP -> daggerStats.oracleSkip.incrementAndGet();
+                        }
+                        if (wasStart && or.isOk() && action.length > 0) {
+                            boolean agree = actionsAgree(preScreen, action, or.keys(), or.queuedDirection());
+                            daggerStats.studentTotal.incrementAndGet();
+                            if (agree) daggerStats.studentAgree.incrementAndGet();
+                            if (s.inDanger) {
+                                daggerStats.dangerTotal.incrementAndGet();
+                                if (agree) daggerStats.dangerAgree.incrementAndGet();
+                            }
+                        }
+                        boolean canExec = or.isOk()
+                                || (or.status() == AngbandEnv.OracleStatus.PROMPT && or.keys().length > 0);
+                        if (canExec) {
+                            boolean recordThis = !isEscapeSpam(or.keys())
+                                    && (or.isOk() || (dagger.recordPrompts() && or.status() == AngbandEnv.OracleStatus.PROMPT));
+                            if (recordThis) {
+                                s.burstBuf.add(new BurstRec(s.life, preScreen, or.keys(),
+                                        or.isOk() ? or.queuedDirection() : 0));
+                            }
+                            String tag = "[oracle-" + s.burstTrigger.name().toLowerCase() + "] ";
+                            g.before(s.screen, tag + ActionCodec.describe(or.keys()));
+                            sendBorg(s, g, or.keys(), or.isOk() ? or.queuedDirection() : 0);
+                            g.after(s.screen);
+                            s.stepState.update(preScreen);
+                            s.burstRemaining--;
+                            s.burstMaxRemaining--;
+                            if (s.burstRemaining == 0 && s.burstTrigger == BurstTrigger.DANGER
+                                    && s.burstMaxRemaining > 0 && !s.screen.isDead() && isInDanger(s.screen)) {
+                                s.burstRemaining = 1;
+                            }
+                            boolean capReached = dagger.maxRecordsPerGame() > 0
+                                    && (s.gameDaggerRecords + s.burstBuf.size()) >= dagger.maxRecordsPerGame();
+                            boolean ended = s.burstRemaining <= 0 || capReached || s.screen.isDead()
+                                    || s.screen.stat(Snapshot.DEPTH) <= 0
+                                    || StoreScreen.isRealStore(s.screen) || isHome(s.screen);
+                            if (ended) {
+                                flushBurst(s);
+                                if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
+                                    handleStore(s);
+                                }
+                                if (autoStudy && !s.screen.isDead()) study(s);
+                                if (autoWield && !s.screen.isDead()) autoWield(s);
+                            }
+                            updateOutcome(s, g);
+                            return;
+                        } else {
+                            flushBurst(s);
+                            if (action.length == 0) {
+                                s.stepState.update(preScreen);
+                                return;
+                            }
+                        }
+                    } catch (IOException e) {
+                        flushBurst(s);
+                        g.outcome = "crashed";
+                        g.cause = e.getMessage();
+                        return;
+                    }
+                }
+            }
+        }
+        if (action.length == 0) {
             s.stepState.update(preScreen);
             return;
         }
@@ -520,6 +806,10 @@ public final class BcPlay {
             return;
         }
         s.stepState.update(preScreen);
+        updateOutcome(s, g);
+    }
+
+    private void updateOutcome(Slot s, Game g) {
         if (s.screen.isDead()) {
             g.outcome = "died";
             g.cause = deathCause(s);
@@ -528,7 +818,106 @@ public final class BcPlay {
             g.cause = "no game time for " + g.frozen + " actions";
         } else if (g.actions >= maxActions) {
             g.outcome = "limit";
+        } else if (dagger != null && dagger.maxRecordsPerGame() > 0 && s.gameDaggerRecords >= dagger.maxRecordsPerGame()) {
+            g.outcome = "cap";
         }
+    }
+
+    /** Ends an active DAgger burst and flushes its on-policy Borg records with a sequence reset gap. */
+    private void flushBurst(Slot s) {
+        if (s.burstRemaining > 0 || s.burstTrigger != null) {
+            s.burstRemaining = 0;
+            s.burstMaxRemaining = 0;
+            s.burstIsStart = false;
+            if (dagger != null) {
+                s.burstCooldown = dagger.burstCooldown();
+                if (s.burstTrigger == BurstTrigger.DANGER) {
+                    s.dangerCooldown = Math.max(8, dagger.burstCooldown() / 2);
+                } else if (s.burstTrigger == BurstTrigger.OSCILLATE) {
+                    s.oscCooldown = Math.max(40, dagger.burstCooldown() * 2);
+                }
+            }
+            s.burstTrigger = null;
+        }
+        if (s.burstBuf.isEmpty()) return;
+        // Drop trivial 1-step non-danger '<' exits from L1 back to Town (Borg town-prep bias).
+        boolean dropTrivialClimb = s.burstBuf.size() == 1
+                && !s.burstWasDanger
+                && s.burstBuf.get(0).snap().stat(Snapshot.DEPTH) == 1
+                && s.burstBuf.get(0).keys().length == 1
+                && s.burstBuf.get(0).keys()[0] == '<';
+        if (dropTrivialClimb) {
+            daggerStats.burstsDropped.incrementAndGet();
+            s.burstBuf.clear();
+            return;
+        }
+        // Drop bursts where the Borg itself got stuck oscillating back-and-forth (e.g. 2<->8).
+        if (isOscillatingBurst(s.burstBuf)) {
+            daggerStats.burstsDroppedOsc.incrementAndGet();
+            if (dagger != null) {
+                s.oscCooldown = Math.max(s.oscCooldown, 60);
+                s.burstCooldown = Math.max(s.burstCooldown, 40);
+            }
+            s.burstBuf.clear();
+            return;
+        }
+        try {
+            // Advance seq by 100 (> BatchLoader.SEQ_RESET_GAP) so LSTM resets cleanly at every burst start.
+            s.writer.advanceSeq(100);
+            for (BurstRec rec : s.burstBuf) {
+                s.writer.write(rec.life(), rec.snap(), rec.keys(), rec.qdir());
+                s.gameDaggerRecords++;
+                daggerStats.recordsWritten.incrementAndGet();
+            }
+            daggerStats.burstsFlushed.incrementAndGet();
+        } catch (IOException e) {
+            if (s.game != null) {
+                s.game.outcome = "crashed";
+                s.game.cause = e.getMessage();
+            }
+        } finally {
+            s.burstBuf.clear();
+        }
+    }
+
+    /** True if a burst's Borg moves contain pathological back-and-forth oscillation (e.g. 2<->8 bounce). */
+    static boolean isOscillatingBurst(List<BurstRec> buf) {
+        int totalMoves = 0, oppMoves = 0, prevDir = 0;
+        for (BurstRec rec : buf) {
+            int[] k = rec.keys();
+            if (k.length == 1 && k[0] >= '1' && k[0] <= '9' && k[0] != '5') {
+                int d = k[0] - '0';
+                totalMoves++;
+                if (prevDir != 0 && d + prevDir == 10) oppMoves++;
+                prevDir = d;
+            } else {
+                prevDir = 0;
+            }
+        }
+        return oppMoves >= 4 && (oppMoves * 4 >= totalMoves);
+    }
+
+    static boolean isHome(Snapshot s) {
+        for (int y = 0; y < 5; y++) {
+            String row = s.row(y);
+            if (row.contains("Your Home") || row.contains("Home Inventory")) return true;
+        }
+        return false;
+    }
+
+    static boolean isEscapeSpam(int[] keys) {
+        if (keys.length < 2) return false;
+        for (int k : keys) {
+            if (k != Keys.ESCAPE) return false;
+        }
+        return true;
+    }
+
+    private static boolean isInDanger(Snapshot s) {
+        int mhp = s.stat(Snapshot.MHP);
+        int chp = s.stat(Snapshot.CHP);
+        if (mhp > 0 && chp * 2 < mhp) return true;
+        return StatusParser.parse(s, new float[StatusParser.COUNT], 0);
     }
 
     /**
@@ -559,6 +948,89 @@ public final class BcPlay {
             }
         } else if (keys.length > 0) {
             s.screen = s.env.step(keys);
+        }
+    }
+
+    /** Sends raw Borg oracle keys and (if asked) its queued direction. */
+    private void sendBorg(Slot s, Game g, int[] keys, int qdir) throws IOException {
+        int split = throwLetter(keys);
+        if (split > 0) {
+            s.screen = s.env.step(Arrays.copyOf(keys, split));
+            if (s.screen.row(0).contains("Throwing items")) {
+                s.screen = s.env.step('/');
+                g.throwSwitches++;
+            }
+            keys = Arrays.copyOfRange(keys, split, keys.length);
+        }
+        if (keys.length > 0) {
+            s.screen = s.env.step(keys);
+        }
+        if (qdir != 0 && !s.screen.isDead() && asksDirection(s.screen)) {
+            s.screen = s.env.step(qdir);
+            g.directionsSent++;
+        }
+    }
+
+    /** True if the student's symbolic action matches the Borg oracle's symbolized action + queued dir. */
+    private static boolean actionsAgree(Snapshot snap, int[] studentSymbolic, int[] oracleKeys, int oracleQdir) {
+        int[] oracleSym = ItemActions.symbolize(snap, oracleKeys);
+        int[] sTok = new int[ActionCodec.MAX_LEN];
+        int[] oTok = new int[ActionCodec.MAX_LEN];
+        int sn = ActionCodec.encode(studentSymbolic, 0, sTok, 0);
+        int on = ActionCodec.encode(oracleSym, oracleQdir, oTok, 0);
+        if (sn <= 0 || on <= 0 || sn != on) return false;
+        for (int i = 0; i < sn; i++) {
+            if (sTok[i] != oTok[i]) return false;
+        }
+        return true;
+    }
+
+    /** Thread-safe telemetry for On-Policy Expert-Recovery Burst DAgger rollouts. */
+    private static final class DaggerStats {
+        final AtomicLong oracleOk = new AtomicLong();
+        final AtomicLong oraclePrompt = new AtomicLong();
+        final AtomicLong oracleSkip = new AtomicLong();
+        final AtomicLong recordsWritten = new AtomicLong();
+        final AtomicLong studentTotal = new AtomicLong();
+        final AtomicLong studentAgree = new AtomicLong();
+        final AtomicLong dangerTotal = new AtomicLong();
+        final AtomicLong dangerAgree = new AtomicLong();
+        final AtomicLong burstsDanger = new AtomicLong();
+        final AtomicLong burstsStuck = new AtomicLong();
+        final AtomicLong burstsOscillate = new AtomicLong();
+        final AtomicLong burstsProbe = new AtomicLong();
+        final AtomicLong burstsFlushed = new AtomicLong();
+        final AtomicLong burstsDropped = new AtomicLong();
+        final AtomicLong burstsDroppedOsc = new AtomicLong();
+        final AtomicLong townUnsticks = new AtomicLong();
+
+        double agreePct() {
+            return 100.0 * studentAgree.get() / Math.max(1L, studentTotal.get());
+        }
+
+        double dangerAgreePct() {
+            return 100.0 * dangerAgree.get() / Math.max(1L, dangerTotal.get());
+        }
+
+        String report(long elapsedNanos) {
+            long ok = oracleOk.get(), pr = oraclePrompt.get(), sk = oracleSkip.get();
+            long tot = Math.max(1L, ok + pr + sk);
+            long rec = recordsWritten.get();
+            long flushed = burstsFlushed.get();
+            double meanLen = rec / (double) Math.max(1L, flushed);
+            double rate = rec * 1e9 / Math.max(1L, elapsedNanos);
+            return String.format("""
+                    DAgger burst-oracle stats:
+                      records written : %,d (%,.0f rec/s) across %,d flushed bursts (mean %.1f steps, %,d L1->town & %,d osc dropped)
+                      burst triggers  : danger %,d, stuck %,d, oscillate %,d, probe %,d (town unsticks unrecorded: %,d)
+                      oracle status   : OK %,d (%.1f%%), PROMPT %,d (%.1f%%), SKIP %,d (%.1f%%)
+                      entry agreement : %.2f%% overall (%,d / %,d), %.2f%% in danger (%,d / %,d)
+                    """,
+                    rec, rate, flushed, meanLen, burstsDropped.get(), burstsDroppedOsc.get(),
+                    burstsDanger.get(), burstsStuck.get(), burstsOscillate.get(), burstsProbe.get(), townUnsticks.get(),
+                    ok, 100.0 * ok / tot, pr, 100.0 * pr / tot, sk, 100.0 * sk / tot,
+                    agreePct(), studentAgree.get(), studentTotal.get(),
+                    dangerAgreePct(), dangerAgree.get(), dangerTotal.get());
         }
     }
 
@@ -1024,6 +1496,7 @@ public final class BcPlay {
                 + "gear_blocked,gear_repicked,auto_wielded,store_visits,store_buys,store_sells,seconds,cause";
         final int id;
         final long gameSeed;
+        final double temperature;
         final Random rng;
         final String race, cls;
         final long startNanos = System.nanoTime();
@@ -1049,9 +1522,10 @@ public final class BcPlay {
         final PrintWriter keyLog;
         final ArrayDeque<String> screens;
 
-        Game(int id, long gameSeed, Snapshot first, boolean recorded) throws IOException {
+        Game(int id, long gameSeed, double temperature, Snapshot first, boolean recorded) throws IOException {
             this.id = id;
             this.gameSeed = gameSeed;
+            this.temperature = temperature;
             this.rng = new Random(gameSeed);
             Arrays.fill(lastAutoWieldAction, -1000);
             race = first.row(1).substring(0, 12).trim();

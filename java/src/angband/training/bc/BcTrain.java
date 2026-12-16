@@ -74,6 +74,13 @@ public final class BcTrain {
                   --save-every N          batches between checkpoints (default 2000)
                   --resume DIR            load the latest bc-*.params from DIR first and continue its
                                           batch numbering (checkpoints, metrics.csv, cosine LR schedule)
+                  --init-from DIR|FILE    initialize live weights & EMA from DIR (prefers bc-ema-*.params)
+                                          or a .params file, starting a fresh fine-tune at batch 0
+                  --dagger-dir PATH       DAgger trace file or directory (repeatable); mixed into dedicated
+                                          lanes with BorgLoopFilter (no DeathTailFilter)
+                  --dagger-frac F         fraction of lanes dedicated to DAgger traces (default 0.20 when
+                                          --dagger-dir is given, else 0.0)
+                  --dagger-val-percent P  DAgger files held out for val_dagger metric (default 10)
                   --seed S                (default 1)
                 """);
         System.exit(2);
@@ -95,9 +102,12 @@ public final class BcTrain {
         float lr = 3e-4f, minLr = 1e-5f;
         float nonMoveWeight = BatchLoader.DEFAULT_NON_MOVE_WEIGHT;
         float dangerMult = BatchLoader.DEFAULT_DANGER_MULT;
+        float daggerFrac = -1f;
+        int daggerValPercent = 10;
         long seed = 1;
-        Path out = null, resume = null;
+        Path out = null, resume = null, initFrom = null;
         List<Path> roots = new ArrayList<>();
+        List<Path> daggerRoots = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--out" -> out = Path.of(args[++i]);
@@ -124,6 +134,10 @@ public final class BcTrain {
                 case "--val-percent" -> valPercent = Integer.parseInt(args[++i]);
                 case "--save-every" -> saveEvery = Integer.parseInt(args[++i]);
                 case "--resume" -> resume = Path.of(args[++i]);
+                case "--init-from" -> initFrom = Path.of(args[++i]);
+                case "--dagger-dir" -> daggerRoots.add(Path.of(args[++i]));
+                case "--dagger-frac" -> daggerFrac = Float.parseFloat(args[++i]);
+                case "--dagger-val-percent" -> daggerValPercent = Integer.parseInt(args[++i]);
                 case "--seed" -> seed = Long.parseLong(args[++i]);
                 case "-h", "--help" -> usage();
                 default -> {
@@ -132,7 +146,13 @@ public final class BcTrain {
                 }
             }
         }
-        if (roots.isEmpty()) usage();
+        if (roots.isEmpty() && daggerRoots.isEmpty()) usage();
+        if (resume != null && initFrom != null) {
+            throw new IllegalArgumentException("--resume and --init-from are mutually exclusive");
+        }
+        if (daggerFrac < 0f) {
+            daggerFrac = daggerRoots.isEmpty() ? 0.0f : (roots.isEmpty() ? 1.0f : 0.20f);
+        }
         if (out == null) {
             out = Path.of("runs", "bc-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
         }
@@ -141,15 +161,27 @@ public final class BcTrain {
         boolean csvHeader = firstBatch == 0 || Files.notExists(out.resolve("metrics.csv"));
         seed += firstBatch;
 
-        List<Path> all = BatchLoader.findTraces(roots);
+        List<Path> all = roots.isEmpty() ? List.of() : BatchLoader.findTraces(roots);
         List<Path> trainFiles = BatchLoader.split(all, false, valPercent);
         List<Path> valFiles = BatchLoader.split(all, true, valPercent);
-        if (trainFiles.isEmpty()) throw new IllegalArgumentException("no training trace files under " + roots);
-        Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n"
-                + "policy: BcPolicyV2 (hidden=" + BcPolicyV2.HIDDEN + ", decoder=" + BcPolicyV2.DECODER
-                + ", stats=" + ObservationEncoder.STATS + ")\n"
-                + "train files (" + trainFiles.size() + "):\n" + join(trainFiles)
-                + "validation files (" + valFiles.size() + "):\n" + join(valFiles),
+        List<Path> allDagger = daggerRoots.isEmpty() ? List.of() : BatchLoader.findTraces(daggerRoots);
+        List<Path> daggerTrainFiles = BatchLoader.splitByPath(allDagger, false, daggerValPercent);
+        List<Path> daggerValFiles = BatchLoader.splitByPath(allDagger, true, daggerValPercent);
+        if (trainFiles.isEmpty() && daggerTrainFiles.isEmpty()) {
+            throw new IllegalArgumentException("no training trace files under " + roots + " / " + daggerRoots);
+        }
+        StringBuilder runTxt = new StringBuilder();
+        runTxt.append("args: ").append(String.join(" ", args)).append('\n')
+                .append("policy: BcPolicyV2 (hidden=").append(BcPolicyV2.HIDDEN)
+                .append(", decoder=").append(BcPolicyV2.DECODER)
+                .append(", stats=").append(ObservationEncoder.STATS).append(")\n")
+                .append("train files (").append(trainFiles.size()).append("):\n").append(join(trainFiles))
+                .append("validation files (").append(valFiles.size()).append("):\n").append(join(valFiles));
+        if (!allDagger.isEmpty()) {
+            runTxt.append("dagger train files (").append(daggerTrainFiles.size()).append("):\n").append(join(daggerTrainFiles))
+                    .append("dagger validation files (").append(daggerValFiles.size()).append("):\n").append(join(daggerValFiles));
+        }
+        Files.writeString(out.resolve("run.txt"), runTxt.toString(),
                 StandardOpenOption.CREATE, resume == null ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND,
                 StandardOpenOption.WRITE);
 
@@ -161,8 +193,9 @@ public final class BcTrain {
                 : (firstBatch + batches);
         CosineSchedule schedule = new CosineSchedule(firstBatch, warmupBatches, totalBatches, lr, minLr);
 
-        System.out.printf("BcPolicyV2 on %s, %d train / %d val files, %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
-                dev, trainFiles.size(), valFiles.size(), batches, lanes, steps, lr, minLr, warmupBatches, totalBatches,
+        System.out.printf("BcPolicyV2 on %s, %d train / %d val offline (+ %d/%d dagger @ %.0f%%), %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
+                dev, trainFiles.size(), valFiles.size(), daggerTrainFiles.size(), daggerValFiles.size(),
+                daggerFrac * 100f, batches, lanes, steps, lr, minLr, warmupBatches, totalBatches,
                 emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, earlyMinDepth, filterLoops, out);
 
         try (Model model = Model.newInstance("bc", dev)) {
@@ -174,6 +207,9 @@ public final class BcTrain {
                     throw new IllegalStateException("expected batch " + firstBatch + " from " + resume + ", got " + loaded);
                 }
                 System.out.println("resumed from " + resume + " batch " + loaded);
+            } else if (initFrom != null) {
+                String desc = loadInitWeights(model, initFrom);
+                System.out.println("initialized weights (fresh batch 0 + EMA) from " + desc);
             }
             DefaultTrainingConfig config = new DefaultTrainingConfig(Loss.l2Loss()) // loss computed below
                     .optOptimizer(Optimizer.adam().optLearningRateTracker(schedule).optClipGrad(1f).build())
@@ -192,13 +228,17 @@ public final class BcTrain {
                 NDManager root = trainer.getManager();
                 Lanes train = new Lanes(root, lanes);
                 Lanes val = new Lanes(root, lanes);
+                Lanes daggerVal = daggerValFiles.isEmpty() ? null : new Lanes(root, lanes);
                 Metrics m = new Metrics();
                 long start = System.nanoTime(), lastLog = start;
-                try (BatchLoader loader = new BatchLoader(trainFiles, lanes, steps, seed,
+                try (BatchLoader loader = new BatchLoader(trainFiles, daggerTrainFiles, daggerFrac, lanes, steps, seed,
                                 BatchLoader.DEFAULT_MAX_FROZEN_RUN, deathTail, nonMoveWeight, dangerMult,
                                 filterLoops, earlyFrac, earlyMaxLev, earlyMinDepth, 4);
                         BatchLoader valLoader = valFiles.isEmpty() ? null : new BatchLoader(valFiles, lanes, steps, seed + 1,
                                 BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
+                                false, 0.0f, earlyMaxLev, 0, 4);
+                        BatchLoader daggerValLoader = daggerValFiles.isEmpty() ? null : new BatchLoader(List.of(), daggerValFiles, 1.0f,
+                                lanes, steps, seed + 2, BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
                                 false, 0.0f, earlyMaxLev, 0, 4)) {
                     long lastBatch = firstBatch + batches;
                     for (long b = firstBatch + 1; b <= lastBatch; b++) {
@@ -241,14 +281,26 @@ public final class BcTrain {
                             m = new Metrics();
                             lastLog = now;
                         }
-                        if (valLoader != null && (b % valEvery == 0 || b == lastBatch)) {
-                            Metrics v = ema != null
-                                    ? ema.validate(dev, valLoader, val, valBatches)
-                                    : validate(trainer, valLoader, val, valBatches);
-                            System.out.printf("  validation%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
-                                    ema != null ? " (ema)" : "", v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
-                            csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, v.loss(),
-                                    v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                        if ((valLoader != null || daggerValLoader != null) && (b % valEvery == 0 || b == lastBatch)) {
+                            if (valLoader != null) {
+                                Metrics v = ema != null
+                                        ? ema.validate(dev, valLoader, val, valBatches)
+                                        : validate(trainer, valLoader, val, valBatches);
+                                System.out.printf("  validation%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                        ema != null ? " (ema)" : "", v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                                csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, v.loss(),
+                                        v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                            }
+                            if (daggerValLoader != null) {
+                                int dBatches = Math.min(valBatches, 25);
+                                Metrics dv = ema != null
+                                        ? ema.validate(dev, daggerValLoader, daggerVal, dBatches)
+                                        : validate(trainer, daggerValLoader, daggerVal, dBatches);
+                                System.out.printf("  validation-dagger%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                        ema != null ? " (ema)" : "", dv.loss(), dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
+                                csv.printf("%d,%d,val_dagger,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, dv.loss(),
+                                        dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
+                            }
                             csv.flush();
                             lastLog = System.nanoTime();
                         }
@@ -530,6 +582,26 @@ public final class BcTrain {
             }
             return m;
         }
+    }
+
+    /** Loads weights for --init-from (directory preferring bc-ema-*.params, or explicit .params file). */
+    private static String loadInitWeights(Model model, Path path) throws Exception {
+        if (Files.isDirectory(path)) {
+            long emaBatch = latestBatchOrNone(path, "bc-ema");
+            if (emaBatch >= 0) {
+                model.load(path, "bc-ema", Map.of("epoch", String.valueOf(emaBatch)));
+                return path + " (bc-ema-" + emaBatch + ".params)";
+            }
+            long batch = latestBatch(path);
+            model.load(path, "bc", Map.of("epoch", String.valueOf(batch)));
+            return path + " (bc-" + batch + ".params)";
+        }
+        Matcher m = Pattern.compile("(.+)-(\\d+)\\.params").matcher(path.getFileName().toString());
+        if (!m.matches()) {
+            throw new IllegalArgumentException("--init-from expects a run directory or <prefix>-NNNN.params: " + path);
+        }
+        model.load(path.toAbsolutePath().getParent(), m.group(1), Map.of("epoch", m.group(2)));
+        return path.toString();
     }
 
     /** Batch count in the newest bc-N.params of a run directory. */
