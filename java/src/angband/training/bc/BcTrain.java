@@ -46,6 +46,9 @@ import java.util.stream.Stream;
  */
 public final class BcTrain {
 
+    private static final long FIXED_VAL_SEED = 1337L;
+    private static final long FIXED_DAGGER_VAL_SEED = 2674L;
+
     private static void usage() {
         System.err.println("""
                 usage: BcTrain [options] <trace files or directories>...
@@ -226,20 +229,12 @@ public final class BcTrain {
                 if (csvHeader) csv.println("batch,decisions,split,loss,token_acc,action_acc,first_key_acc,decisions_per_s");
 
                 NDManager root = trainer.getManager();
-                Lanes train = new Lanes(root, lanes);
-                Lanes val = new Lanes(root, lanes);
-                Lanes daggerVal = daggerValFiles.isEmpty() ? null : new Lanes(root, lanes);
                 Metrics m = new Metrics();
                 long start = System.nanoTime(), lastLog = start;
-                try (BatchLoader loader = new BatchLoader(trainFiles, daggerTrainFiles, daggerFrac, lanes, steps, seed,
+                try (Lanes train = new Lanes(root, lanes);
+                        BatchLoader loader = new BatchLoader(trainFiles, daggerTrainFiles, daggerFrac, lanes, steps, seed,
                                 BatchLoader.DEFAULT_MAX_FROZEN_RUN, deathTail, nonMoveWeight, dangerMult,
-                                filterLoops, earlyFrac, earlyMaxLev, earlyMinDepth, 4);
-                        BatchLoader valLoader = valFiles.isEmpty() ? null : new BatchLoader(valFiles, lanes, steps, seed + 1,
-                                BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
-                                false, 0.0f, earlyMaxLev, 0, 4);
-                        BatchLoader daggerValLoader = daggerValFiles.isEmpty() ? null : new BatchLoader(List.of(), daggerValFiles, 1.0f,
-                                lanes, steps, seed + 2, BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
-                                false, 0.0f, earlyMaxLev, 0, 4)) {
+                                filterLoops, earlyFrac, earlyMaxLev, earlyMinDepth, 4)) {
                     long lastBatch = firstBatch + batches;
                     for (long b = firstBatch + 1; b <= lastBatch; b++) {
                         Batch batch = loader.next();
@@ -281,25 +276,37 @@ public final class BcTrain {
                             m = new Metrics();
                             lastLog = now;
                         }
-                        if ((valLoader != null || daggerValLoader != null) && (b % valEvery == 0 || b == lastBatch)) {
-                            if (valLoader != null) {
-                                Metrics v = ema != null
-                                        ? ema.validate(dev, valLoader, val, valBatches)
-                                        : validate(trainer, valLoader, val, valBatches);
-                                System.out.printf("  validation%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
-                                        ema != null ? " (ema)" : "", v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
-                                csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, v.loss(),
-                                        v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                        if ((!valFiles.isEmpty() || !daggerValFiles.isEmpty()) && (b % valEvery == 0 || b == lastBatch)) {
+                            if (!valFiles.isEmpty()) {
+                                // Fixed seed & fresh loader/LSTM state so every checkpoint and run
+                                // validates on the exact same held-out offline slices.
+                                try (Lanes val = new Lanes(root, lanes);
+                                        BatchLoader valLoader = new BatchLoader(valFiles, lanes, steps, FIXED_VAL_SEED,
+                                                BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0, 1.0f, 1.0f,
+                                                false, 0.0f, earlyMaxLev, 0, 4)) {
+                                    Metrics v = ema != null
+                                            ? ema.validate(dev, valLoader, val, valBatches)
+                                            : validate(trainer, valLoader, val, valBatches);
+                                    System.out.printf("  validation%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                            ema != null ? " (ema)" : "", v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                                    csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, v.loss(),
+                                            v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                                }
                             }
-                            if (daggerValLoader != null) {
+                            if (!daggerValFiles.isEmpty()) {
                                 int dBatches = Math.min(valBatches, 25);
-                                Metrics dv = ema != null
-                                        ? ema.validate(dev, daggerValLoader, daggerVal, dBatches)
-                                        : validate(trainer, daggerValLoader, daggerVal, dBatches);
-                                System.out.printf("  validation-dagger%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
-                                        ema != null ? " (ema)" : "", dv.loss(), dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
-                                csv.printf("%d,%d,val_dagger,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, dv.loss(),
-                                        dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
+                                try (Lanes daggerVal = new Lanes(root, lanes);
+                                        BatchLoader daggerValLoader = new BatchLoader(List.of(), daggerValFiles, 1.0f,
+                                                lanes, steps, FIXED_DAGGER_VAL_SEED, BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0,
+                                                1.0f, 1.0f, false, 0.0f, earlyMaxLev, 0, 4)) {
+                                    Metrics dv = ema != null
+                                            ? ema.validate(dev, daggerValLoader, daggerVal, dBatches)
+                                            : validate(trainer, daggerValLoader, daggerVal, dBatches);
+                                    System.out.printf("  validation-dagger%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                            ema != null ? " (ema)" : "", dv.loss(), dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
+                                    csv.printf("%d,%d,val_dagger,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, dv.loss(),
+                                            dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
+                                }
                             }
                             csv.flush();
                             lastLog = System.nanoTime();
@@ -413,7 +420,7 @@ public final class BcTrain {
     }
 
     /** LSTM state carried from one batch of a loader to the next, without gradient. */
-    private static final class Lanes {
+    private static final class Lanes implements AutoCloseable {
         private final NDManager manager;
         private NDArray h, c;
 
@@ -443,6 +450,11 @@ public final class BcTrain {
             c.close();
             h = nh;
             c = nc;
+        }
+
+        @Override
+        public void close() {
+            manager.close();
         }
     }
 

@@ -176,7 +176,8 @@ public final class BcPlay {
             int unstickAfter,
             int maxRecordsPerGame,
             double[] temperatures,
-            boolean recordPrompts) {}
+            boolean recordPrompts,
+            int contextSteps) {}
 
     static void runDagger(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
@@ -272,7 +273,7 @@ public final class BcPlay {
         return x ^ (x >>> 31);
     }
 
-    private record BurstRec(long life, Snapshot snap, int[] keys, int qdir) {}
+    record BurstRec(long life, Snapshot snap, int[] keys, int qdir) {}
 
     private enum BurstTrigger { DANGER, STUCK, OSCILLATE, PROBE }
 
@@ -298,6 +299,8 @@ public final class BcPlay {
         final int[] recentMoveDirs = new int[6];
         int recentMovePos;
         int recentMoveCount;
+        final ArrayDeque<Snapshot> contextRing = new ArrayDeque<>();
+        final List<Snapshot> burstContext = new ArrayList<>();
         final List<BurstRec> burstBuf = new ArrayList<>();
 
         Slot(int i) throws IOException {
@@ -318,7 +321,15 @@ public final class BcPlay {
             oscCooldown = 0;
             gameDaggerRecords = 0;
             clearRecentMoves();
+            contextRing.clear();
+            burstContext.clear();
             burstBuf.clear();
+        }
+
+        void recordContext(Snapshot snap, int maxSteps) {
+            if (maxSteps <= 0 || snap == null) return;
+            contextRing.addLast(snap);
+            while (contextRing.size() > maxSteps) contextRing.removeFirst();
         }
 
         void clearRecentMoves() {
@@ -536,6 +547,7 @@ public final class BcPlay {
                 if (gear != null) {
                     blocked = slots[i].game.blockTurnlessGearCmds(slots[i].screen, prefix[i], len[i], blocked);
                 }
+                blocked = slots[i].game.blockTurnlessTunnelCmds(slots[i].screen, prefix[i], len[i], blocked);
                 int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked,
                         slots[i].game.temperature, slots[i].game.rng);
                 if (t == ActionCodec.EOS) {
@@ -611,7 +623,10 @@ public final class BcPlay {
         if (g == null) return;
         Snapshot preScreen = s.screen;
         if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
-            if (dagger != null) flushBurst(s);
+            if (dagger != null) {
+                flushBurst(s);
+                s.contextRing.clear();
+            }
             try {
                 handleStore(s);
                 if (autoStudy && !s.screen.isDead()) study(s);
@@ -628,6 +643,7 @@ public final class BcPlay {
             boolean inTownOrStore = depth <= 0 || StoreScreen.isRealStore(preScreen) || isHome(preScreen);
             if (inTownOrStore) {
                 flushBurst(s);
+                s.contextRing.clear();
                 if (dagger.unstickAfter() > 0 && g.frozen >= dagger.unstickAfter()) {
                     try {
                         AngbandEnv.OracleResult or = s.env.queryOracle(true);
@@ -669,6 +685,9 @@ public final class BcPlay {
                         s.burstMaxRemaining = Math.max(dagger.burstLen(), dagger.burstMax());
                         s.burstIsStart = true;
                         s.burstWasDanger = s.inDanger || trigger == BurstTrigger.DANGER;
+                        s.burstContext.clear();
+                        s.burstContext.addAll(s.contextRing);
+                        s.contextRing.clear();
                         s.clearRecentMoves();
                         switch (trigger) {
                             case DANGER -> daggerStats.burstsDanger.incrementAndGet();
@@ -677,6 +696,7 @@ public final class BcPlay {
                             case PROBE -> daggerStats.burstsProbe.incrementAndGet();
                         }
                     } else {
+                        s.recordContext(preScreen, dagger.contextSteps());
                         if (s.burstCooldown > 0) s.burstCooldown--;
                         if (s.dangerCooldown > 0) s.dangerCooldown--;
                         if (s.oscCooldown > 0) s.oscCooldown--;
@@ -704,11 +724,26 @@ public final class BcPlay {
                         boolean canExec = or.isOk()
                                 || (or.status() == AngbandEnv.OracleStatus.PROMPT && or.keys().length > 0);
                         if (canExec) {
-                            boolean recordThis = !isEscapeSpam(or.keys())
-                                    && (or.isOk() || (dagger.recordPrompts() && or.status() == AngbandEnv.OracleStatus.PROMPT));
+                            boolean skipGear = gear != null && or.isOk() && isGearMgmtCommand(or.keys());
+                            if (skipGear) {
+                                daggerStats.gearSkipped.incrementAndGet();
+                            }
+                            boolean skipHousekeeping = or.isOk() && isBorgHousekeeping(or.keys());
+                            if (skipHousekeeping) {
+                                daggerStats.housekeepingSkipped.incrementAndGet();
+                            }
+                            // Only record ESCAPE on PROMPT when --record-prompts is enabled (never single-key 'y').
+                            boolean recordPromptEsc = dagger.recordPrompts()
+                                    && or.status() == AngbandEnv.OracleStatus.PROMPT
+                                    && or.keys().length == 1 && or.keys()[0] == Keys.ESCAPE;
+                            boolean recordThis = !skipGear && !skipHousekeeping && !isEscapeSpam(or.keys())
+                                    && (or.isOk() || recordPromptEsc);
                             if (recordThis) {
                                 s.burstBuf.add(new BurstRec(s.life, preScreen, or.keys(),
                                         or.isOk() ? or.queuedDirection() : 0));
+                            } else {
+                                // Break sequence cleanly so an unrecorded executed action never causes a silent state jump.
+                                flushBurstRecords(s);
                             }
                             String tag = "[oracle-" + s.burstTrigger.name().toLowerCase() + "] ";
                             g.before(s.screen, tag + ActionCodec.describe(or.keys()));
@@ -728,6 +763,7 @@ public final class BcPlay {
                                     || StoreScreen.isRealStore(s.screen) || isHome(s.screen);
                             if (ended) {
                                 flushBurst(s);
+                                s.contextRing.clear();
                                 if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
                                     handleStore(s);
                                 }
@@ -738,6 +774,7 @@ public final class BcPlay {
                             return;
                         } else {
                             flushBurst(s);
+                            s.contextRing.clear();
                             if (action.length == 0) {
                                 s.stepState.update(preScreen);
                                 return;
@@ -745,6 +782,7 @@ public final class BcPlay {
                         }
                     } catch (IOException e) {
                         flushBurst(s);
+                        s.contextRing.clear();
                         g.outcome = "crashed";
                         g.cause = e.getMessage();
                         return;
@@ -790,7 +828,12 @@ public final class BcPlay {
             g.note("substitute: " + resolved.note());
         }
         try {
+            int turnBefore = s.screen.stat(Snapshot.TURN);
             send(s, g, keys);
+            if (isTunnelCommand(keys) && !s.screen.isDead() && s.screen.stat(Snapshot.TURN) == turnBefore) {
+                boolean permRock = s.screen.row(0).toLowerCase().contains("permanent rock");
+                g.recordTurnlessTunnel(turnBefore, permRock);
+            }
             g.after(s.screen);
             if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
                 s.screen = s.env.step(Keys.ESCAPE);
@@ -839,7 +882,18 @@ public final class BcPlay {
             }
             s.burstTrigger = null;
         }
-        if (s.burstBuf.isEmpty()) return;
+        flushBurstRecords(s);
+    }
+
+    /**
+     * Filters and writes the buffered burst segment (plus any preceding student LSTM warm-up
+     * context frames) with an explicit sequence reset gap, without ending an active burst.
+     */
+    private void flushBurstRecords(Slot s) {
+        if (s.burstBuf.isEmpty()) {
+            s.burstContext.clear();
+            return;
+        }
         // Drop trivial 1-step non-danger '<' exits from L1 back to Town (Borg town-prep bias).
         boolean dropTrivialClimb = s.burstBuf.size() == 1
                 && !s.burstWasDanger
@@ -849,6 +903,7 @@ public final class BcPlay {
         if (dropTrivialClimb) {
             daggerStats.burstsDropped.incrementAndGet();
             s.burstBuf.clear();
+            s.burstContext.clear();
             return;
         }
         // Drop bursts where the Borg itself got stuck oscillating back-and-forth (e.g. 2<->8).
@@ -859,11 +914,27 @@ public final class BcPlay {
                 s.burstCooldown = Math.max(s.burstCooldown, 40);
             }
             s.burstBuf.clear();
+            s.burstContext.clear();
+            return;
+        }
+        // Drop bursts dominated by futile granite/permanent-rock tunneling.
+        if (isTunnelSpamBurst(s.burstBuf)) {
+            daggerStats.burstsDroppedTunnel.incrementAndGet();
+            if (dagger != null) {
+                s.burstCooldown = Math.max(s.burstCooldown, 40);
+            }
+            s.burstBuf.clear();
+            s.burstContext.clear();
             return;
         }
         try {
-            // Advance seq by 100 (> BatchLoader.SEQ_RESET_GAP) so LSTM resets cleanly at every burst start.
+            // Advance seq by 100 (> BatchLoader.SEQ_RESET_GAP) so LSTM resets cleanly at segment start.
             s.writer.advanceSeq(100);
+            long life = s.burstBuf.get(0).life();
+            for (Snapshot ctxSnap : s.burstContext) {
+                s.writer.writeContext(life, ctxSnap);
+                daggerStats.contextWritten.incrementAndGet();
+            }
             for (BurstRec rec : s.burstBuf) {
                 s.writer.write(rec.life(), rec.snap(), rec.keys(), rec.qdir());
                 s.gameDaggerRecords++;
@@ -877,6 +948,7 @@ public final class BcPlay {
             }
         } finally {
             s.burstBuf.clear();
+            s.burstContext.clear();
         }
     }
 
@@ -897,6 +969,17 @@ public final class BcPlay {
         return oppMoves >= 4 && (oppMoves * 4 >= totalMoves);
     }
 
+    /** True if a burst contains futile or excessive tunneling (e.g. chipping granite/permanent rock). */
+    static boolean isTunnelSpamBurst(List<BurstRec> buf) {
+        int tunnelCmds = 0, futileMsgs = 0;
+        for (BurstRec rec : buf) {
+            if (isTunnelCommand(rec.keys())) tunnelCmds++;
+            String r0 = rec.snap().row(0).toLowerCase();
+            if (r0.contains("chip away futilely") || r0.contains("permanent rock")) futileMsgs++;
+        }
+        return futileMsgs >= 2 || tunnelCmds >= 6 || (tunnelCmds >= 4 && tunnelCmds * 3 >= buf.size());
+    }
+
     static boolean isHome(Snapshot s) {
         for (int y = 0; y < 5; y++) {
             String row = s.row(y);
@@ -911,6 +994,44 @@ public final class BcPlay {
             if (k != Keys.ESCAPE) return false;
         }
         return true;
+    }
+
+    /** True if the action starts with a manual gear-management command ('w' wield or 't' take off). */
+    static boolean isGearMgmtCommand(int[] keys) {
+        if (keys == null) return false;
+        int i = 0;
+        while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
+        return i < keys.length && (keys[i] == 'w' || keys[i] == 't');
+    }
+
+    /** True if the action starts with a tunnel command ('T'). */
+    static boolean isTunnelCommand(int[] keys) {
+        if (keys == null) return false;
+        int i = 0;
+        while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
+        return i < keys.length && keys[i] == 'T';
+    }
+
+    /**
+     * True for Borg-internal ignore/uninscribe housekeeping ({@code k-aa}, {@code }...}, or
+     * {@code {...borg ignore...}}) that adds noise to DAgger student policies.
+     */
+    static boolean isBorgHousekeeping(int[] keys) {
+        if (keys == null) return false;
+        int i = 0;
+        while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
+        if (i >= keys.length) return false;
+        int k = keys[i];
+        if (k == 'k' || k == '}') return true;
+        if (k == '{') {
+            StringBuilder sb = new StringBuilder(keys.length - i);
+            for (int j = i; j < keys.length; j++) {
+                if (keys[j] >= 0x20 && keys[j] <= 0x7E) sb.append((char) keys[j]);
+            }
+            String s = sb.toString();
+            return s.contains("borg ignore") || s.contains("org ignore");
+        }
+        return false;
     }
 
     private static boolean isInDanger(Snapshot s) {
@@ -1002,7 +1123,11 @@ public final class BcPlay {
         final AtomicLong burstsFlushed = new AtomicLong();
         final AtomicLong burstsDropped = new AtomicLong();
         final AtomicLong burstsDroppedOsc = new AtomicLong();
+        final AtomicLong burstsDroppedTunnel = new AtomicLong();
         final AtomicLong townUnsticks = new AtomicLong();
+        final AtomicLong gearSkipped = new AtomicLong();
+        final AtomicLong housekeepingSkipped = new AtomicLong();
+        final AtomicLong contextWritten = new AtomicLong();
 
         double agreePct() {
             return 100.0 * studentAgree.get() / Math.max(1L, studentTotal.get());
@@ -1021,12 +1146,14 @@ public final class BcPlay {
             double rate = rec * 1e9 / Math.max(1L, elapsedNanos);
             return String.format("""
                     DAgger burst-oracle stats:
-                      records written : %,d (%,.0f rec/s) across %,d flushed bursts (mean %.1f steps, %,d L1->town & %,d osc dropped)
+                      records written : %,d labeled + %,d context (%,.0f rec/s) across %,d flushed bursts (mean %.1f steps, %,d L1->town, %,d osc & %,d tunnel dropped, %,d gear w/t & %,d housekeeping skipped)
                       burst triggers  : danger %,d, stuck %,d, oscillate %,d, probe %,d (town unsticks unrecorded: %,d)
                       oracle status   : OK %,d (%.1f%%), PROMPT %,d (%.1f%%), SKIP %,d (%.1f%%)
                       entry agreement : %.2f%% overall (%,d / %,d), %.2f%% in danger (%,d / %,d)
                     """,
-                    rec, rate, flushed, meanLen, burstsDropped.get(), burstsDroppedOsc.get(),
+                    rec, contextWritten.get(), rate, flushed, meanLen,
+                    burstsDropped.get(), burstsDroppedOsc.get(), burstsDroppedTunnel.get(),
+                    gearSkipped.get(), housekeepingSkipped.get(),
                     burstsDanger.get(), burstsStuck.get(), burstsOscillate.get(), burstsProbe.get(), townUnsticks.get(),
                     ok, 100.0 * ok / tot, pr, 100.0 * pr / tot, sk, 100.0 * sk / tot,
                     agreePct(), studentAgree.get(), studentTotal.get(),
@@ -1049,6 +1176,8 @@ public final class BcPlay {
     private static final int WIELD_RETRY_AFTER = 25;
     private static final float BLOCK_DOWNGRADE_MARGIN = 0.15f;
     private static final int MAX_CONSECUTIVE_GEAR_BLOCKS = 4;
+    private static final int CLASS_NECROMANCER = 4;
+    private static final int MIN_LIGHT_FUEL_TURNS = 500;
     private static final long NO_FUEL_MASK = 1L << GearProps.flagIndex("NO_FUEL");
     private static final Pattern STUDY = Pattern.compile("Study \\((\\d+)\\)");
     private static final Pattern MENU_LETTER = Pattern.compile("(?<=^|\\s)([a-zA-Z])\\) ");
@@ -1081,7 +1210,7 @@ public final class BcPlay {
             if (!store && cmd == 't' && x.source() == ItemActions.Source.EQUIPMENT) {
                 if (allowBlock) {
                     int eqSlot = equipSlotForLetter(resolvedKeys[x.pos()]);
-                    if (eqSlot >= 0) {
+                    if (eqSlot >= 0 && !(eqSlot == GearProps.EQ_LIGHT && sc.stat(Snapshot.CLASS) == CLASS_NECROMANCER)) {
                         GearItem[] eq = gc.parseEquipment(sc);
                         GearItem worn = eq[eqSlot];
                         if (worn.present && !worn.cursed && !worn.isDigger()) {
@@ -1145,6 +1274,24 @@ public final class BcPlay {
                 int bestLetter = validLetters.get(bestIdx);
                 GearItem worn = eq[bestUp.eqSlot()];
                 if (allowBlock) {
+                    if (bestItem.slot == GearProps.SLOT_LIGHT && worn.present) {
+                        boolean curNoFuel = (worn.flags & NO_FUEL_MASK) != 0 || worn.artId > 0;
+                        boolean curHasFuel = curNoFuel || worn.fuelTurns >= MIN_LIGHT_FUEL_TURNS;
+                        boolean newNoFuel = (bestItem.flags & NO_FUEL_MASK) != 0 || bestItem.artId > 0;
+                        boolean newHasFuel = newNoFuel || bestItem.fuelTurns >= MIN_LIGHT_FUEL_TURNS;
+                        boolean curSpecial = worn.egoId > 0 || worn.artId > 0;
+                        boolean newPlainOrUnknown = bestItem.unknown || (bestItem.egoId == 0 && bestItem.artId == 0);
+                        if (curHasFuel && !newHasFuel) {
+                            return new GearAdjust(new int[] {Keys.ESCAPE}, true, false, 'w',
+                                    String.format("gear-scorer blocked w low-fuel light %s over fueled %s",
+                                            bestItem.raw, worn.raw));
+                        }
+                        if (curHasFuel && curSpecial && newPlainOrUnknown) {
+                            return new GearAdjust(new int[] {Keys.ESCAPE}, true, false, 'w',
+                                    String.format("gear-scorer blocked w %s over fueled special light %s",
+                                            bestItem.raw, worn.raw));
+                        }
+                    }
                     if (bestItem.unknown) {
                         boolean blockUnknown = worn.present && (worn.artId > 0 || bestUp.delta() <= -Math.min(0.5f, wieldMargin));
                         if (blockUnknown) {
@@ -1196,6 +1343,35 @@ public final class BcPlay {
     }
 
     /**
+     * Policy guard for light-source auto-wielding:
+     * <ul>
+     *   <li>Necromancers ({@code CLASS_NECROMANCER}) prefer darkness (lit grids raise spell fail).</li>
+     *   <li>Never auto-wield a burnt-out fuel light into an empty slot.</li>
+     *   <li>Never swap a fueled light for a low-fuel (&lt; {@value #MIN_LIGHT_FUEL_TURNS}) light
+     *       (prevents {@code Wooden Torch <-> Wooden Torch of Brightness} ping-pong).</li>
+     *   <li>Never swap a fueled light for a plain fuel light, or churn same-base fuel lights while
+     *       the equipped light still has fuel unless upgrading plain -&gt; ego/artifact.</li>
+     * </ul>
+     */
+    static boolean allowAutoWieldLight(int cls, GearItem curLight, GearItem gi) {
+        if (cls == CLASS_NECROMANCER) return false;
+        boolean giNoFuel = (gi.flags & NO_FUEL_MASK) != 0 || gi.artId > 0;
+        boolean giHasFuel = giNoFuel || gi.fuelTurns >= MIN_LIGHT_FUEL_TURNS;
+        if (!curLight.present) {
+            return giNoFuel || gi.fuelTurns > 0;
+        }
+        boolean curNoFuel = (curLight.flags & NO_FUEL_MASK) != 0 || curLight.artId > 0;
+        boolean curHasFuel = curNoFuel || curLight.fuelTurns >= MIN_LIGHT_FUEL_TURNS;
+        if (curHasFuel && !giHasFuel) return false;
+        boolean curPlain = curLight.egoId == 0 && curLight.artId == 0;
+        boolean giPlain = gi.egoId == 0 && gi.artId == 0;
+        if (giPlain && curHasFuel) return false;
+        boolean sameBaseFuel = curLight.kindId == gi.kindId && !curNoFuel && !giNoFuel;
+        if (sameBaseFuel && curHasFuel && !(curPlain && !giPlain)) return false;
+        return true;
+    }
+
+    /**
      * Proactively wields a known, non-cursed, non-digger wearable item from the pack when it
      * clearly beats what is currently equipped ({@code delta > wieldMargin}, or {@code > 0} into
      * an empty slot). Mirrors {@link #study(Slot)}.
@@ -1219,20 +1395,8 @@ public final class BcPlay {
             if (r.charAt(1) != ')' || c >= 128 || !Character.isLetter(c)) continue;
             GearItem gi = gc.parse(r.substring(3));
             if (gi == null || gi.unknown || gi.cursed || gi.isDigger()) continue;
-            if (gi.slot == GearProps.SLOT_LIGHT) {
-                GearItem curLight = eq[GearProps.EQ_LIGHT];
-                if (curLight.present) {
-                    boolean curNoFuel = (curLight.flags & NO_FUEL_MASK) != 0 || curLight.artId > 0;
-                    boolean giNoFuel = (gi.flags & NO_FUEL_MASK) != 0 || gi.artId > 0;
-                    boolean curHasFuel = curNoFuel || curLight.fuelTurns >= 500;
-                    boolean curPlain = curLight.egoId == 0 && curLight.artId == 0;
-                    boolean giPlain = gi.egoId == 0 && gi.artId == 0;
-                    // Never auto-wield a plain light over an equipped light that still has fuel.
-                    if (giPlain && curHasFuel) continue;
-                    // Require low fuel for any swap between same-base fuel lights unless upgrading plain -> ego/artifact.
-                    boolean sameBaseFuel = curLight.kindId == gi.kindId && !curNoFuel && !giNoFuel;
-                    if (sameBaseFuel && curHasFuel && !(curPlain && !giPlain)) continue;
-                }
+            if (gi.slot == GearProps.SLOT_LIGHT && !allowAutoWieldLight(sc.stat(Snapshot.CLASS), eq[GearProps.EQ_LIGHT], gi)) {
+                continue;
             }
             GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
             int eqSlot = up.eqSlot();
@@ -1508,6 +1672,8 @@ public final class BcPlay {
         int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
         int gearBlockTurn = Integer.MIN_VALUE, consecutiveGearBlocks;
         boolean gearBlockTakeoff, gearBlockWield;
+        int tunnelFailTurn = Integer.MIN_VALUE, consecutiveTunnelFails;
+        boolean tunnelBlocked;
         final int[] lastAutoWieldAction = new int[GearProps.NUM_EQUIP];
         final String[] recentlyRemovedKey = new String[GearProps.NUM_EQUIP];
         final ArrayDeque<String> autoWieldLog = new ArrayDeque<>();
@@ -1573,6 +1739,7 @@ public final class BcPlay {
             } else {
                 frozen = 0;
                 clearGearBlock();
+                clearTunnelBlock();
             }
             char[] chars = s.chars();
             unchanged = turn == lastTurn && Arrays.equals(chars, lastChars) ? unchanged + 1 : 0;
@@ -1588,7 +1755,10 @@ public final class BcPlay {
         /** Takes in a screen reached without a model action (auto-study/auto-wield/store), so the next action compares with it. */
         void observe(Snapshot s) {
             int turn = s.stat(Snapshot.TURN);
-            if (turn != lastTurn) clearGearBlock();
+            if (turn != lastTurn) {
+                clearGearBlock();
+                clearTunnelBlock();
+            }
             lastTurn = turn;
             lastChars = s.chars();
             maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
@@ -1633,6 +1803,43 @@ public final class BcPlay {
             if (blocked == null) blocked = new boolean[128];
             if (gearBlockTakeoff) blocked['t'] = true;
             if (gearBlockWield) blocked['w'] = true;
+            return blocked;
+        }
+
+        void recordTurnlessTunnel(int turn, boolean permanentRock) {
+            if (turn != tunnelFailTurn) {
+                tunnelFailTurn = turn;
+                consecutiveTunnelFails = 0;
+                tunnelBlocked = false;
+            }
+            consecutiveTunnelFails++;
+            if (permanentRock || consecutiveTunnelFails >= 2) {
+                tunnelBlocked = true;
+            }
+        }
+
+        void clearTunnelBlock() {
+            consecutiveTunnelFails = 0;
+            tunnelBlocked = false;
+        }
+
+        /**
+         * Masks {@code T} at command start for the rest of the current game turn after tunneling
+         * failed to advance game time (e.g. permanent rock or empty floor), preventing 300-action
+         * frozen tunnel loops at low temperature.
+         */
+        boolean[] blockTurnlessTunnelCmds(Snapshot s, int[] prefix, int len, boolean[] blocked) {
+            if (!tunnelBlocked) return blocked;
+            if (s.stat(Snapshot.TURN) != tunnelFailTurn) {
+                clearTunnelBlock();
+                return blocked;
+            }
+            if (ItemActions.inStore(s) || !waitsForCommand(s)) return blocked;
+            int i = 0;
+            while (i < len && (prefix[i] == Keys.ESCAPE || prefix[i] == Keys.ENTER)) i++;
+            if (i != len) return blocked;
+            if (blocked == null) blocked = new boolean[128];
+            blocked['T'] = true;
             return blocked;
         }
 

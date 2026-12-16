@@ -224,9 +224,10 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         sb.append(String.format("frozen: kept %,d, dropped %,d in %d runs > %d; ",
                 filterStats.kept, filterStats.dropped, filterStats.droppedRuns, maxFrozenRun));
         if (filterLoops) {
-            sb.append(String.format("loops: dropped rest %,d (%d loops), tunnel %,d (%d loops), repeat %,d; ",
+            sb.append(String.format("loops: dropped rest %,d (%d loops), tunnel %,d (%d loops), inscribe %,d (%d loops), repeat %,d; ",
                     loopStats.droppedRest, loopStats.restLoops,
                     loopStats.droppedTunnel, loopStats.tunnelLoops,
+                    loopStats.droppedInscribe, loopStats.inscribeLoops,
                     loopStats.droppedRepeat));
         }
         sb.append(String.format("death-tail: dropped %,d (%d deaths)",
@@ -375,6 +376,15 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         b.seq[i] = r.seq();
 
         int off = i * ActionCodec.MAX_LEN;
+        if (r.keys().length == 0 && r.queuedDirection() == 0) {
+            // Context-only LSTM warm-up frame: observation + temporal state are encoded above,
+            // while actionMask/actionWeight stay 0 so no decoder loss gradient flows here.
+            b.actionMask[i] = 0;
+            b.actionWeight[i] = 0f;
+            java.util.Arrays.fill(b.actionIn, off, off + ActionCodec.MAX_LEN, ActionCodec.PAD);
+            java.util.Arrays.fill(b.actionOut, off, off + ActionCodec.MAX_LEN, ActionCodec.PAD);
+            return 0;
+        }
         int n = ActionCodec.encode(symKeys, r.queuedDirection(), b.actionOut, off);
         b.actionIn[off] = ActionCodec.BOS;
         System.arraycopy(b.actionOut, off, b.actionIn, off + 1, ActionCodec.MAX_LEN - 1);

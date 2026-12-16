@@ -27,15 +27,16 @@ public final class DaggerCollect {
                   --gear-model PATH      REQUIRED: GearScorer run dir or gear-*.params (enables --auto-wield by default)
                   --store-model PATH     REQUIRED: StoreController run dir or store-*.params
                   --out DIR              output directory for worker-*.btr.zst + stats (default data-dagger/iter-<timestamp>)
-                  --decisions N          stop once N labeled burst decisions are written (default 1500000)
+                  --decisions N          stop once N labeled burst decisions are written (default 1000000)
                   --max-games N          safety cap on total games started (default 100000)
                   --parallel P           parallel Angband games / worker trace files (default 12)
-                  --burst-len N          base contiguous Borg steps per dungeon burst (default 32)
-                  --burst-max N          max burst length when extending active danger recovery (default 48)
-                  --probe-prob P         per-step dungeon probe burst probability (default 0.025)
-                  --burst-cooldown N     student dungeon steps between probe bursts (default 20)
+                  --burst-len N          base contiguous Borg steps per dungeon burst (default 12)
+                  --burst-max N          max burst length when extending active danger recovery (default 24)
+                  --context-steps N      student steps prepended before each burst with actionMask=0 to warm up LSTM (default 12; 0 disables)
+                  --probe-prob P         per-step dungeon probe burst probability (default 0.004)
+                  --burst-cooldown N     student dungeon steps between probe bursts (default 30)
                   --unstick-after N      trigger burst/unstick after N turnless steps (default 12; 0 disables)
-                  --max-records-per-game N  cap DAgger records per game for character diversity (default 6000; 0 disables)
+                  --max-records-per-game N  cap DAgger records per game for character diversity (default 4000; 0 disables)
                   --temps T1,T2,...      comma-separated temperature schedule cycled across games
                                          (default 1.0,0.8,0.7,0.6,0.5)
                   --record-prompts       also record mid-prompt ESCAPE recovery frames (default: off)
@@ -60,10 +61,10 @@ public final class DaggerCollect {
 
     public static void main(String[] args) throws Exception {
         Path modelPath = null, gearModelPath = null, storeModelPath = null, out = null, angband = Path.of("../angband");
-        long targetDecisions = 1_500_000L;
+        long targetDecisions = 1_000_000L;
         int maxGames = 100_000, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20;
-        int burstLen = 32, burstMax = 48, burstCooldown = 20, unstickAfter = 12, maxRecordsPerGame = 6000;
-        double probeProb = 0.025;
+        int burstLen = 12, burstMax = 24, contextSteps = 12, burstCooldown = 30, unstickAfter = 12, maxRecordsPerGame = 4000;
+        double probeProb = 0.004;
         int record = 2, recordScreens = 300;
         double[] temps = {1.0, 0.8, 0.7, 0.6, 0.5};
         float wieldMargin = 0.75f, leaveBias = 0.0f;
@@ -81,6 +82,7 @@ public final class DaggerCollect {
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--burst-len" -> burstLen = Integer.parseInt(args[++i]);
                 case "--burst-max" -> burstMax = Integer.parseInt(args[++i]);
+                case "--context-steps" -> contextSteps = Math.max(0, Integer.parseInt(args[++i]));
                 case "--probe-prob" -> probeProb = Double.parseDouble(args[++i]);
                 case "--burst-cooldown" -> burstCooldown = Integer.parseInt(args[++i]);
                 case "--unstick-after" -> unstickAfter = Integer.parseInt(args[++i]);
@@ -139,8 +141,8 @@ public final class DaggerCollect {
         Files.writeString(out.resolve("run.txt"), "args: " + String.join(" ", args) + "\n");
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
-        System.out.printf("DaggerCollect (burst) -> %s (target %,d decisions, parallel=%d, burst=%d..%d, probe=%.3f, cooldown=%d, unstick=%d, cap=%d/game, temps=%s, seed=%d)%n",
-                out, targetDecisions, parallel, burstLen, burstMax, probeProb, burstCooldown, unstickAfter,
+        System.out.printf("DaggerCollect (burst) -> %s (target %,d decisions, parallel=%d, burst=%d..%d, context=%d, probe=%.4f, cooldown=%d, unstick=%d, cap=%d/game, temps=%s, seed=%d)%n",
+                out, targetDecisions, parallel, burstLen, burstMax, contextSteps, probeProb, burstCooldown, unstickAfter,
                 maxRecordsPerGame, Arrays.toString(temps), seed);
 
         try (Model model = BcPlay.loadModel(modelPath, dev, rawWeights);
@@ -150,7 +152,7 @@ public final class DaggerCollect {
             if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, useAutoWield, wieldMargin);
             if (storeCtrl != null) System.out.printf("store model %s (leave-bias=%.2f)%n", storeModelPath, leaveBias);
             BcPlay.DaggerConfig cfg = new BcPlay.DaggerConfig(out, targetDecisions, burstLen, burstMax,
-                    probeProb, burstCooldown, unstickAfter, maxRecordsPerGame, temps, recordPrompts);
+                    probeProb, burstCooldown, unstickAfter, maxRecordsPerGame, temps, recordPrompts, contextSteps);
             BcPlay.runDagger(model, gear, useAutoWield, wieldMargin, storeCtrl, leaveBias, angband, out,
                     maxGames, parallel, maxActions, stuck, escapeAfter, record, recordScreens,
                     fixed, autoStudy, seed, cfg);

@@ -68,11 +68,26 @@ public final class TraceWriter implements AutoCloseable {
         out.write(h.array());
     }
 
-    /** Appends one decision record and updates the .progress sidecar periodically. */
+    /** Appends one labeled decision record and updates the .progress sidecar periodically. */
     public synchronized void write(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
         if (closed) throw new IOException("TraceWriter already closed: " + path);
         if (keys == null || keys.length == 0) return;
+        writeRecord(life, snap, keys, queuedDirection);
+    }
 
+    /**
+     * Appends one context-only observation record ({@code nkeys = 0, qdir = 0}) used to warm up
+     * the LSTM hidden state and temporal deltas before a DAgger burst without contributing to the
+     * action loss ({@link angband.training.bc.BatchLoader} sets {@code actionMask = 0}).
+     */
+    public synchronized void writeContext(long life, Snapshot snap) throws IOException {
+        if (closed) throw new IOException("TraceWriter already closed: " + path);
+        writeRecord(life, snap, EMPTY_KEYS, 0);
+    }
+
+    private static final int[] EMPTY_KEYS = new int[0];
+
+    private void writeRecord(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
         fixedBB.clear();
         fixedBB.putInt((int) seq);
         fixedBB.putInt((int) life);
@@ -84,13 +99,15 @@ public final class TraceWriter implements AutoCloseable {
         out.write(fixedBuf);
 
         int keyBytes = keys.length * 4;
-        if (keyBytes > keyBuf.length) {
-            keyBuf = new byte[keyBytes];
-            keyBB = ByteBuffer.wrap(keyBuf).order(ByteOrder.LITTLE_ENDIAN);
+        if (keyBytes > 0) {
+            if (keyBytes > keyBuf.length) {
+                keyBuf = new byte[keyBytes];
+                keyBB = ByteBuffer.wrap(keyBuf).order(ByteOrder.LITTLE_ENDIAN);
+            }
+            keyBB.clear();
+            for (int k : keys) keyBB.putInt(k);
+            out.write(keyBuf, 0, keyBytes);
         }
-        keyBB.clear();
-        for (int k : keys) keyBB.putInt(k);
-        out.write(keyBuf, 0, keyBytes);
 
         seq++;
         count++;

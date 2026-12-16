@@ -147,4 +147,24 @@ class BorgOracleTest {
             assertTrue(okCount >= studentMoves.length - 1, "expected clean OK decisions with oracle_reset, got " + okCount);
         }
     }
+
+    @Test
+    void inscribeCommandDoesNotLoseFirstCharacterToMorePrompt() throws Exception {
+        Assumptions.assumeTrue(Files.isExecutable(ANGBAND_DIR.resolve("angband")),
+                "headless angband binary not built at " + ANGBAND_DIR.toAbsolutePath());
+
+        try (AngbandEnv env = new AngbandEnv(ANGBAND_DIR, "inscribecheck", true, true, true)) {
+            Snapshot snap = env.reset(12345L);
+            // Send a full multi-key inscribe sequence as the Borg oracle does: {aborg ignore<Enter>
+            String seq = "{aborg ignore";
+            int[] keys = new int[seq.length() + 1];
+            for (int i = 0; i < seq.length(); i++) keys[i] = seq.charAt(i);
+            keys[seq.length()] = Keys.ENTER;
+
+            snap = env.step(keys);
+            String inven = snap.panelText(Snapshot.INVEN);
+            assertTrue(inven.contains("{borg ignore}"),
+                    "expected intact {borg ignore} inscription (not truncated by -more-), got:\n" + inven);
+        }
+    }
 }

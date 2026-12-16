@@ -5,15 +5,15 @@
 #   Defaults:
 #     --init-from runs/baselines/bc-v2.1-250m-20261212/bc (or newest runs/bc-*)
 #     --dagger-dir data-dagger
-#     --dagger-frac 0.20
+#     --dagger-frac 0.15
 #     --decisions 10000000
-#     --lr 2e-5 --min-lr 2e-6 --warmup-batches 500 --ema-decay 0.999
+#     --lr 1e-5 --min-lr 1e-6 --warmup-batches 500 --ema-decay 0.999
 #     --out runs/dagger-<timestamp>
 #     offline replay root: data
 #
 # examples:
-#   scripts/train-dagger.sh --dagger-dir data-dagger/iter-01-burst --decisions 10000000 --out runs/dagger-iter-01-burst
-#   scripts/train-dagger.sh --dagger-dir data-dagger/iter-01-burst --dagger-dir data-dagger/iter-02-burst --decisions 12000000 --out runs/dagger-iter-02-burst
+#   scripts/train-dagger.sh --dagger-dir data-dagger/iter-01-ctx --decisions 10000000 --out runs/dagger-iter-01-ctx
+#   scripts/train-dagger.sh --dagger-dir data-dagger/iter-01-ctx --dagger-dir data-dagger/iter-02-ctx --decisions 12000000 --out runs/dagger-iter-02-ctx
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -47,10 +47,10 @@ if [[ "$has_init" -eq 0 && "$has_resume" -eq 0 ]]; then
     fi
 fi
 [[ "$has_dagger" -eq 0 ]] && defaults+=(--dagger-dir data-dagger)
-[[ "$has_frac" -eq 0 ]] && defaults+=(--dagger-frac 0.20)
+[[ "$has_frac" -eq 0 ]] && defaults+=(--dagger-frac 0.15)
 [[ "$has_decisions" -eq 0 ]] && defaults+=(--decisions 10000000)
-[[ "$has_lr" -eq 0 ]] && defaults+=(--lr 2e-5)
-[[ "$has_min_lr" -eq 0 ]] && defaults+=(--min-lr 2e-6)
+[[ "$has_lr" -eq 0 ]] && defaults+=(--lr 1e-5)
+[[ "$has_min_lr" -eq 0 ]] && defaults+=(--min-lr 1e-6)
 [[ "$has_warmup" -eq 0 ]] && defaults+=(--warmup-batches 500)
 [[ "$has_ema" -eq 0 ]] && defaults+=(--ema-decay 0.999)
 [[ "$has_out" -eq 0 ]] && defaults+=(--out "runs/dagger-$(date +%Y%m%d-%H%M%S)")

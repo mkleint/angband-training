@@ -102,4 +102,30 @@ class TraceWriterTest {
         String progress = java.nio.file.Files.readString(dir.resolve("bursts.btr.progress"));
         assertEquals(true, progress.contains("decisions=3 "), "progress should report exact record count: " + progress);
     }
+
+    @Test
+    void writeContextRoundTripsEmptyKeysContiguously(@TempDir Path dir) throws Exception {
+        Snapshot s0 = makeSnapshot(10, 1, 2, 20, 5, "Student step 0.");
+        Snapshot s1 = makeSnapshot(20, 1, 2, 21, 5, "Student step 1.");
+        Snapshot s2 = makeSnapshot(30, 1, 2, 21, 6, "Borg burst step 0.");
+        Path file = dir.resolve("ctx.btr");
+        try (TraceWriter w = new TraceWriter(file)) {
+            w.writeContext(0, s0);
+            w.writeContext(0, s1);
+            w.write(0, s2, new int[] {'q', 'a'}, 0);
+            assertEquals(3, w.recordsWritten());
+        }
+        List<TraceReader.Record> read = new ArrayList<>();
+        try (TraceReader r = new TraceReader(file)) {
+            for (TraceReader.Record rec : r) read.add(rec);
+        }
+        assertEquals(3, read.size());
+        assertEquals(0, read.get(0).seq());
+        assertEquals(0, read.get(0).keys().length);
+        assertEquals(0, read.get(0).queuedDirection());
+        assertEquals(1, read.get(1).seq());
+        assertEquals(0, read.get(1).keys().length);
+        assertEquals(2, read.get(2).seq());
+        assertArrayEquals(new int[] {'q', 'a'}, read.get(2).keys());
+    }
 }

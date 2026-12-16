@@ -1,5 +1,6 @@
 package angband.training.bc;
 
+import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.TraceWriter;
 import org.junit.jupiter.api.Test;
@@ -138,5 +139,101 @@ class DaggerBatchLoaderTest {
         assertFalse(train.isEmpty(), "train split must not be empty");
         assertFalse(val.isEmpty(), "val split must guarantee >= 1 file for >= 2 files");
         assertEquals(files.size(), train.size() + val.size());
+    }
+
+    @Test
+    void inscribeLoopFilteredWhileLegitimateInscribesKept(@TempDir Path dir) throws Exception {
+        Path dagger = dir.resolve("dagger-inscribe.btr");
+        int[] inscribe = {'{', 'a', 'b', 'o', 'r', 'g', ' ', 'i', 'g', 'n', 'o', 'r', 'e', Keys.ENTER, 'd', 'a'};
+        try (TraceWriter w = new TraceWriter(dagger)) {
+            // 4 legitimate inscribes followed by normal walking -> should be kept.
+            for (int i = 0; i < 4; i++) w.write(0, makeSnap(i + 1, 1, 2), inscribe, 0);
+            for (int i = 0; i < 30; i++) w.write(0, makeSnap(10 + i, 1, 2), new int[] {'6'}, 0);
+            // Pathological 2-step {..d + move loop (24 cycles = 48 records) -> must trigger inscribe loop drop.
+            for (int i = 0; i < 24; i++) {
+                w.write(0, makeSnap(100 + i * 2, 1, 2), inscribe, 0);
+                w.write(0, makeSnap(101 + i * 2, 1, 2), new int[] {'8'}, 0);
+            }
+            for (int i = 0; i < 20; i++) w.write(0, makeSnap(300 + i, 1, 2), new int[] {'4'}, 0);
+        }
+
+        try (BatchLoader loader = new BatchLoader(
+                List.of(), List.of(dagger), 1.0f, 1, 8, 1L,
+                BatchLoader.DEFAULT_MAX_FROZEN_RUN, 50, 1.0f, 1.0f,
+                true, 0.0f, 8, 0, 2)) {
+            int inscribeKept = 0;
+            int inscribeTok = '{' - 0x20 + 4;
+            // Stream >2 full passes over the 102-record file (first pass starts at a random offset).
+            for (int b = 0; b < 30; b++) {
+                Batch batch = loader.next();
+                for (int t = 0; t < 8; t++) {
+                    if (batch.actionOut[t * ActionCodec.MAX_LEN] == inscribeTok) inscribeKept++;
+                }
+            }
+            String report = loader.filterReport();
+            assertTrue(inscribeKept > 0, "expected legitimate short inscribe bursts to be kept");
+            assertTrue(report.contains("inscribe ") && !report.contains("inscribe 0 (0 loops)"),
+                    "expected BorgLoopFilter to catch pathological inscribe-drop loop: " + report);
+        }
+    }
+
+    @Test
+    void contextWarmupRecordsMaskLossWithoutResettingBurstEntry(@TempDir Path dir) throws Exception {
+        Path dagger = dir.resolve("dagger-ctx.btr");
+        try (TraceWriter w = new TraceWriter(dagger)) {
+            // 2 bursts, each with 4 context-only warm-up frames followed by 4 labeled Borg steps.
+            for (int burst = 0; burst < 2; burst++) {
+                w.advanceSeq(100);
+                for (int i = 0; i < 4; i++) w.writeContext(0, makeSnap(burst * 50 + i + 1, 1, 2));
+                for (int i = 0; i < 4; i++) w.write(0, makeSnap(burst * 50 + i + 5, 1, 2), new int[] {'6'}, 0);
+            }
+        }
+
+        try (BatchLoader loader = new BatchLoader(
+                List.of(), List.of(dagger), 1.0f, 1, 16, 1L,
+                BatchLoader.DEFAULT_MAX_FROZEN_RUN, 50, 1.0f, 1.0f,
+                true, 0.0f, 8, 0, 2)) {
+            boolean sawContextToLabeledTransition = false;
+            int contextCount = 0;
+            int labeledCount = 0;
+            for (int b = 0; b < 6; b++) {
+                Batch batch = loader.next();
+                for (int t = 0; t < 16; t++) {
+                    if (batch.actionMask[t] == 0) {
+                        contextCount++;
+                        assertEquals(0f, batch.actionWeight[t]);
+                    } else {
+                        labeledCount++;
+                    }
+                    if (t > 0 && batch.actionMask[t - 1] == 0 && batch.actionMask[t] == 1 && batch.reset[t] == 0) {
+                        sawContextToLabeledTransition = true;
+                    }
+                }
+            }
+            assertTrue(contextCount > 0, "expected masked context-only warm-up steps");
+            assertTrue(labeledCount > 0, "expected labeled Borg burst steps");
+            assertTrue(sawContextToLabeledTransition,
+                    "expected contiguous reset=0 transition from context warm-up into Step 0 of Borg burst");
+            assertEquals(0L, loader.tooLongActions(), "context-only records must not count as tooLongActions");
+        }
+    }
+
+    @Test
+    void tunnelSpamLoopFilteredByTightenedBorgLoopFilter(@TempDir Path dir) throws Exception {
+        Path dagger = dir.resolve("dagger-tunnel.btr");
+        try (TraceWriter w = new TraceWriter(dagger)) {
+            for (int i = 0; i < 24; i++) w.write(0, makeSnap(i + 1, 1, 2), new int[] {'T', '8'}, 0);
+            for (int i = 0; i < 20; i++) w.write(0, makeSnap(30 + i, 1, 2), new int[] {'6'}, 0);
+        }
+
+        try (BatchLoader loader = new BatchLoader(
+                List.of(), List.of(dagger), 1.0f, 1, 8, 1L,
+                BatchLoader.DEFAULT_MAX_FROZEN_RUN, 50, 1.0f, 1.0f,
+                true, 0.0f, 8, 0, 2)) {
+            for (int b = 0; b < 12; b++) loader.next();
+            String report = loader.filterReport();
+            assertTrue(report.contains("tunnel ") && !report.contains("tunnel 0 (0 loops)"),
+                    "expected BorgLoopFilter to catch 24-step tunnel spam burst: " + report);
+        }
     }
 }

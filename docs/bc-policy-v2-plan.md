@@ -334,7 +334,7 @@ Full 250M-decision v2 training (`runs/bc-20261206-164452`, val loss `0.173`, act
 3. **Clean BC v2.1 polish vs. moving directly to Phase 4A (Borg-Oracle DAgger):**
    - *Optional fast validation:* fine-tune `bc-20261206-164452` (or run a 50M–100M polish at lower LR, e.g. `1e-4 → 1e-5`) with the fixed `DeathTailFilter` + quality-gated early lanes to test whether unfiltered early deaths caused the random-class dip (`2.76` vs 50M SWA `3.08`).
    - *Highest-leverage next milestone (Phase 4A — Borg-Oracle DAgger):* Pure offline BC is already near the Borg trace accuracy ceiling (`0.173` val loss, `82.7%` exact action acc) while still suffering covariate shift (temperature collapse at `t <= 0.8`, starvation/poison deaths, fragile casters). Recording `BcPolicyV2` rollouts and querying the Borg on visited states—especially recovery, low-HP/status, and early caster states—directly fixes out-of-distribution failures that offline loss weighting cannot.
-4. **Phase 4B (Post-DAgger):** Outcome-weighted self-play (AWR/ReST) or online PPO with KL-to-BC on top of `BcPolicyV2.core()`'s 768-dim LSTM.
+4. **Phase 4B (Post-DAgger):** Outcome-weighted self-play (AWR/ReST) or online PPO with KL-to-BC on top of `BcPolicyV2.core()`'s 768-dim LSTM. See [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md).
 
 
 
