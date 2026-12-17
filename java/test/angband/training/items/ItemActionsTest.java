@@ -311,6 +311,47 @@ class ItemActionsTest {
         assertNull(a.blockedLetters(new int[] {'m', ItemActions.symbol(book), 'a'}, 3));
     }
 
+    @Test
+    void borgNoRepeatPrefixIsNormalizedAndSymbolized() {
+        String[] inv = {
+                "Burden 15.0 lb",
+                "a) a Staff of Teleportation (5 charges)    5.0 lb",
+                "b) a Rod of Light                          1.5 lb",
+                "c) a Wand of Magic Missile (6 charges)     1.0 lb"
+        };
+        Snapshot s = snap(new String[] {"", "Human"}, inv, SAMPLE_EQ);
+        Snapshot store = snap(new String[] {"", " Bob (Human)", "", " Store Inventory     Weight   Price"}, inv, SAMPLE_EQ);
+
+        // Staff, rod, wand, activation with Borg's 0 1 <Enter> no-repeat prefix
+        assertEquals("u<Staff of Teleportation>",
+                ItemActions.describe(ItemActions.symbolize(s, k("01\u009cua"))));
+        assertEquals("z<Rod of Light>",
+                ItemActions.describe(ItemActions.symbolize(s, k("01\u009czb"))));
+        assertEquals("a<Wand of Magic Missile>5",
+                ItemActions.describe(ItemActions.symbolize(s, k("01\u009cac5"))));
+        assertEquals("Aa",
+                ItemActions.describe(ItemActions.symbolize(s, k("01\u009cAa"))));
+
+        // Targeting prefix or leading Escape before 0 1 <Enter>
+        assertEquals("*p445a<Wand of Magic Missile>",
+                ItemActions.describe(ItemActions.symbolize(s, k("*p44501\u009cac"))));
+        assertEquals("*p445ta<Wand of Magic Missile>",
+                ItemActions.describe(ItemActions.symbolize(s, k("*p445t01\u009cac"))));
+        assertEquals("<Esc>u<Staff of Teleportation><Esc>",
+                ItemActions.describe(ItemActions.symbolize(s, k("\u00ff01\u009cua\u00ff"))));
+
+        // selections() and expected() also understand raw unstripped sequences
+        assertEquals(1, ItemActions.selections(k("01\u009cua"), false).size());
+        assertEquals(ItemActions.Source.INVENTORY, ItemActions.expected(k("01\u009cu"), 4, false).source());
+        assertEquals(ItemActions.Source.EQUIPMENT, ItemActions.expected(k("01\u009cA"), 4, false).source());
+
+        // Non-device commands, rest, and store screens are left untouched
+        assertEquals("01<Enter>qa", ItemActions.describe(ItemActions.stripNoRepeat(k("01\u009cqa"))));
+        assertEquals("R100<Enter>", ItemActions.describe(ItemActions.stripNoRepeat(k("R100\u009c"))));
+        assertEquals("01<Enter>ua", ItemActions.describe(ItemActions.stripNoRepeat(k("01\u009cua"), true)));
+        assertEquals("01<Enter>ua", ItemActions.describe(ItemActions.symbolize(store, k("01\u009cua"))));
+    }
+
     private static String spell(int book, char inv, char letter, String name, int lev, int mana, int fail, char status) {
         return String.format("%d%c%c %-20.20s %2d %3d %3d%% %c", book, inv, letter, name, lev, mana, fail, status);
     }

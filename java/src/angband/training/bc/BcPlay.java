@@ -739,7 +739,8 @@ public final class BcPlay {
                             boolean recordThis = !skipGear && !skipHousekeeping && !isEscapeSpam(or.keys())
                                     && (or.isOk() || recordPromptEsc);
                             if (recordThis) {
-                                s.burstBuf.add(new BurstRec(s.life, preScreen, or.keys(),
+                                s.burstBuf.add(new BurstRec(s.life, preScreen,
+                                        ItemActions.stripNoRepeat(or.keys()),
                                         or.isOk() ? or.queuedDirection() : 0));
                             } else {
                                 // Break sequence cleanly so an unrecorded executed action never causes a silent state jump.

@@ -164,7 +164,8 @@ public final class BcDataCheck {
         try (TraceReader r = new TraceReader(file)) {
             for (TraceReader.Record rec : r) {
                 if (n++ >= limit) break;
-                int[] keys = ItemActions.symbolize(rec.snapshot(), rec.keys());
+                int[] norm = ItemActions.stripNoRepeat(rec.keys(), ItemActions.inStore(rec.snapshot()));
+                int[] keys = ItemActions.symbolize(rec.snapshot(), norm);
                 int len = ActionCodec.encode(keys, rec.queuedDirection(), buf, 0);
                 if (len < 0) {
                     rejected++;
@@ -175,11 +176,11 @@ public final class BcDataCheck {
                     throw new AssertionError("round trip failed for " + ActionCodec.describe(expect));
                 }
                 ok++;
-                if (keys != rec.keys()) {
+                if (keys != norm) {
                     items++;
                     ItemActions.Resolved back = ItemActions.resolve(rec.snapshot(), keys);
                     if (!back.ok()) unresolved++;
-                    else if (Arrays.equals(back.keys(), rec.keys())) sameKeys++;
+                    else if (Arrays.equals(back.keys(), norm)) sameKeys++;
                     else otherKeys++;
                 }
             }

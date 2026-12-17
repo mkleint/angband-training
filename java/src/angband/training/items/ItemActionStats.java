@@ -57,9 +57,10 @@ public final class ItemActionStats {
                 for (Record rec : r) {
                     if (n++ >= limit) break;
                     records++;
-                    int[] keys = rec.keys();
                     Snapshot s = rec.snapshot();
-                    List<Selection> sel = ItemActions.selections(keys, ItemActions.inStore(s));
+                    boolean store = ItemActions.inStore(s);
+                    int[] keys = ItemActions.stripNoRepeat(rec.keys(), store);
+                    List<Selection> sel = ItemActions.selections(keys, store);
                     if (sel.isEmpty()) continue;
                     withSel++;
                     int[] sym = ItemActions.symbolize(s, keys);

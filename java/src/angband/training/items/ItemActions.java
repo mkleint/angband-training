@@ -103,8 +103,11 @@ public final class ItemActions {
             if (i >= n) break;
             if (!store && k[i] == '*') {
                 i++;
-                while (i < n && isTargetKey(k[i])) i++;
+                while (i < n && isTargetKey(k[i]) && !isNoRepeatPrefix(k, i, n)) i++;
                 if (i >= n) break;
+            }
+            if (!store && isNoRepeatPrefix(k, i, n)) {
+                i += 3;
             }
             int cmd = i, c = k[i];
             Source src;
@@ -148,6 +151,42 @@ public final class ItemActions {
         return k == 'p' || k == 't' || k == '\'' || (k >= '0' && k <= '9');
     }
 
+    private static boolean isNoRepeatCommand(int c) {
+        return c == 'z' || c == 'u' || c == 'a' || c == 'A';
+    }
+
+    private static boolean isNoRepeatPrefix(int[] k, int i, int n) {
+        return i + 3 < n && k[i] == '0' && k[i + 1] == '1' && k[i + 2] == Keys.ENTER
+                && isNoRepeatCommand(k[i + 3]);
+    }
+
+    /**
+     * Removes a Borg {@code 0 1 <Enter>} no-repeat prefix before {@code z}, {@code u}, {@code a},
+     * or {@code A} (added by upstream Borg's {@code borg_no_repeat_action}) when it appears at the
+     * dungeon command boundary (after any leading Esc/Enter and optional {@code *...} targeting
+     * prefix). Returns {@code keys} unchanged if none is present.
+     */
+    public static int[] stripNoRepeat(int[] keys) {
+        return stripNoRepeat(keys, false);
+    }
+
+    /** Store-aware overload of {@link #stripNoRepeat(int[])}; never modifies store actions. */
+    public static int[] stripNoRepeat(int[] keys, boolean store) {
+        if (store || keys == null || keys.length < 4) return keys;
+        int n = keys.length;
+        int i = 0;
+        while (i < n && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
+        if (i < n && keys[i] == '*') {
+            i++;
+            while (i < n && isTargetKey(keys[i]) && !isNoRepeatPrefix(keys, i, n)) i++;
+        }
+        if (!isNoRepeatPrefix(keys, i, n)) return keys;
+        int[] out = new int[n - 3];
+        System.arraycopy(keys, 0, out, 0, i);
+        System.arraycopy(keys, i + 3, out, i, n - (i + 3));
+        return out;
+    }
+
     private static boolean isSelector(int k, Source src) {
         if (isItem(k)) return true;
         if (src == Source.QUIVER) return k >= '0' && k <= '9';
@@ -156,8 +195,10 @@ public final class ItemActions {
 
     /** Replaces the inventory letters and quiver digits of an action with item symbols. */
     public static int[] symbolize(Snapshot s, int[] keys) {
+        boolean store = inStore(s);
+        keys = stripNoRepeat(keys, store);
         if (keys.length < 2) return keys;
-        List<Selection> sel = selections(keys, inStore(s));
+        List<Selection> sel = selections(keys, store);
         if (sel.isEmpty()) return keys;
         Pack pack = null;
         int[] out = keys;
