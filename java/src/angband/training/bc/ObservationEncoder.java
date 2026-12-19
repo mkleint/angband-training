@@ -6,8 +6,8 @@ import angband.training.Snapshot;
  * Turns a {@link Snapshot} (plus optional per-lane/per-game {@link StepState}) into model inputs:
  * the whole 24x80 screen, split deduplicated panels (full-width INVEN/EQUIP/MONLIST and 48-entry
  * half-width SPELLS with non-empty row masks), a 21x21 map crop centred on {@code @}, map/cursor
- * coordinates for CoordConv, 35 normalised stats (core + Row-23 status flags + sidebar + step
- * deltas), and race/class ids.
+ * coordinates for CoordConv, 38 normalised stats (core + Row-23 status flags/level feeling +
+ * sidebar + step deltas), and race/class ids.
  */
 public final class ObservationEncoder {
     /** Char ids: printable ASCII 0x20..0x7E map to 0..94. */
@@ -29,31 +29,52 @@ public final class ObservationEncoder {
     /** Number of map/cursor metadata floats: playerY, playerX, hasAt, cursorY, cursorX. */
     public static final int MAP_META = 5;
 
-    /** 15 core + 16 StatusParser + 4 step-delta/prompt cues = 35. */
+    /** 15 core + 19 StatusParser + 4 step-delta/prompt cues = 38. */
     public static final int CORE_STATS = 15;
-    public static final int DELTA_OFFSET = CORE_STATS + StatusParser.COUNT; // 31
-    public static final int STATS = DELTA_OFFSET + 4; // 35
+    public static final int DELTA_OFFSET = CORE_STATS + StatusParser.COUNT; // 34
+    public static final int STATS = DELTA_OFFSET + 4; // 38
 
     public static final int RACE_VOCAB = 16, CLASS_VOCAB = 16;
 
-    /** Per-lane (training) / per-game (live play) temporal state for safe delta features. */
+    /** Per-lane (training) / per-game (live play) temporal state for safe delta and floor-level features. */
     public static final class StepState {
         boolean hasPrev;
         int prevChp, prevCsp, prevDepth;
+        boolean hasLf;
+        float lfKnown, lfDanger, lfStuff;
+        private final float[] lfScratch = new float[3];
 
         public void reset() {
             hasPrev = false;
             prevChp = 0;
             prevCsp = 0;
             prevDepth = 0;
+            hasLf = false;
+            lfKnown = 0f;
+            lfDanger = 0f;
+            lfStuff = 0f;
         }
 
         /** Updates temporal state after observing {@code s}. */
         public void update(Snapshot s) {
+            int depth = s.stat(Snapshot.DEPTH);
+            if (!hasPrev || depth != prevDepth || depth <= 0) {
+                hasLf = false;
+                lfKnown = 0f;
+                lfDanger = 0f;
+                lfStuff = 0f;
+            }
+            if (depth > 0 && StatusParser.parseLevelFeeling(s.row(Snapshot.ROWS - 1), lfScratch, 0)
+                    && lfScratch[0] > 0f) {
+                hasLf = true;
+                lfKnown = lfScratch[0];
+                lfDanger = lfScratch[1];
+                lfStuff = lfScratch[2];
+            }
             hasPrev = true;
             prevChp = s.stat(Snapshot.CHP);
             prevCsp = s.stat(Snapshot.CSP);
-            prevDepth = s.stat(Snapshot.DEPTH);
+            prevDepth = depth;
         }
     }
 
@@ -176,11 +197,18 @@ public final class ObservationEncoder {
         f[o + 13] = at != null ? 1 : 0;
         f[o + 14] = msp > 0 ? 1 : 0;
 
-        // Status & sidebar features (15..30)
+        // Status, level-feeling & sidebar features (15..33)
         boolean badStatus = StatusParser.parse(s, f, o + CORE_STATS);
 
-        // Step deltas & prompt cues (31..34)
+        // Step deltas & prompt cues (34..37)
         boolean hasPrev = !reset && prev != null && prev.hasPrev;
+        // Carry the current floor's level feeling across momentary dungeon menus/overlays that hide Row 23.
+        int lfOff = o + CORE_STATS + StatusParser.IDX_LF_KNOWN;
+        if (depth > 0 && hasPrev && depth == prev.prevDepth && prev.hasLf && f[lfOff] == 0f) {
+            f[lfOff] = prev.lfKnown;
+            f[lfOff + 1] = prev.lfDanger;
+            f[lfOff + 2] = prev.lfStuff;
+        }
         float deltaHp = hasPrev && mhp > 0 ? clamp((float) (chp - prev.prevChp) / mhp, -1f, 1f) : 0f;
         float deltaSp = hasPrev && msp > 0 ? clamp((float) (csp - prev.prevCsp) / msp, -1f, 1f) : 0f;
         float deltaDepth = hasPrev ? clamp(depth - prev.prevDepth, -1f, 1f) : 0f;

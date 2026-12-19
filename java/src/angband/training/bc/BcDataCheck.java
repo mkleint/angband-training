@@ -28,6 +28,7 @@ public final class BcDataCheck {
             "au", "food", "dead", "has_@", "caster",
             "poisoned", "cut", "stun", "blind", "confused", "afraid", "paralyzed", "halluc",
             "amnesiac", "speed", "recall", "study_rdy", "dtrap", "ac", "mon_hp", "hunger",
+            "lf_known", "lf_danger", "lf_stuff",
             "delta_hp", "delta_sp", "delta_dep", "cur_on_@"
     };
 

@@ -32,7 +32,7 @@ public final class BcExamples {
         "log1p(msp)/8", "log1p(au)/16", "food/20000 (0..2)", "is_dead", "has_@", "caster (msp>0)",
         "poisoned", "cut_severity", "stun_severity", "blind", "confused", "afraid", "paralyzed",
         "halluc", "amnesiac", "speed/20", "recall", "study_ready", "dtrap", "ac/100", "mon_hp_bar",
-        "hunger_severity",
+        "hunger_severity", "lf_known", "lf_danger", "lf_stuff",
         "delta_hp", "delta_sp", "delta_depth", "cursor_on_@"};
     /** Angband colour letters (z-color.h), index = attr. */
     private static final String COLOUR_LETTERS = "dwsorgbuDWPyRGBUpvtmYiTVIMzZ";

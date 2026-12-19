@@ -209,7 +209,8 @@ public final class BcTrain {
                 if (!String.valueOf(firstBatch).equals(loaded)) {
                     throw new IllegalStateException("expected batch " + firstBatch + " from " + resume + ", got " + loaded);
                 }
-                System.out.println("resumed from " + resume + " batch " + loaded);
+                String widened = ((BcPolicyV2) model.getBlock()).wasWidenedFromLegacy35() ? " (widened stats 35->38)" : "";
+                System.out.println("resumed from " + resume + " batch " + loaded + widened);
             } else if (initFrom != null) {
                 String desc = loadInitWeights(model, initFrom);
                 System.out.println("initialized weights (fresh batch 0 + EMA) from " + desc);
@@ -598,22 +599,29 @@ public final class BcTrain {
 
     /** Loads weights for --init-from (directory preferring bc-ema-*.params, or explicit .params file). */
     private static String loadInitWeights(Model model, Path path) throws Exception {
+        String desc;
         if (Files.isDirectory(path)) {
             long emaBatch = latestBatchOrNone(path, "bc-ema");
             if (emaBatch >= 0) {
                 model.load(path, "bc-ema", Map.of("epoch", String.valueOf(emaBatch)));
-                return path + " (bc-ema-" + emaBatch + ".params)";
+                desc = path + " (bc-ema-" + emaBatch + ".params)";
+            } else {
+                long batch = latestBatch(path);
+                model.load(path, "bc", Map.of("epoch", String.valueOf(batch)));
+                desc = path + " (bc-" + batch + ".params)";
             }
-            long batch = latestBatch(path);
-            model.load(path, "bc", Map.of("epoch", String.valueOf(batch)));
-            return path + " (bc-" + batch + ".params)";
+        } else {
+            Matcher m = Pattern.compile("(.+)-(\\d+)\\.params").matcher(path.getFileName().toString());
+            if (!m.matches()) {
+                throw new IllegalArgumentException("--init-from expects a run directory or <prefix>-NNNN.params: " + path);
+            }
+            model.load(path.toAbsolutePath().getParent(), m.group(1), Map.of("epoch", m.group(2)));
+            desc = path.toString();
         }
-        Matcher m = Pattern.compile("(.+)-(\\d+)\\.params").matcher(path.getFileName().toString());
-        if (!m.matches()) {
-            throw new IllegalArgumentException("--init-from expects a run directory or <prefix>-NNNN.params: " + path);
+        if (((BcPolicyV2) model.getBlock()).wasWidenedFromLegacy35()) {
+            desc += " [widened stats 35->38]";
         }
-        model.load(path.toAbsolutePath().getParent(), m.group(1), Map.of("epoch", m.group(2)));
-        return path.toString();
+        return desc;
     }
 
     /** Batch count in the newest bc-N.params of a run directory. */

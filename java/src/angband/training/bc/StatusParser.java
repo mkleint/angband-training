@@ -12,7 +12,7 @@ import angband.training.Snapshot;
 public final class StatusParser {
 
     /** Number of parsed status/sidebar floats written by {@link #parse}. */
-    public static final int COUNT = 16;
+    public static final int COUNT = 19;
 
     public static final int IDX_POISONED = 0;
     public static final int IDX_CUT = 1;
@@ -30,6 +30,9 @@ public final class StatusParser {
     public static final int IDX_AC = 13;
     public static final int IDX_MON_HP = 14;
     public static final int IDX_HUNGER = 15;
+    public static final int IDX_LF_KNOWN = 16;
+    public static final int IDX_LF_DANGER = 17;
+    public static final int IDX_LF_STUFF = 18;
 
     private static final int COLOUR_WHITE = 1;
 
@@ -110,9 +113,63 @@ public final class StatusParser {
         out[off + IDX_AC] = ac;
         out[off + IDX_MON_HP] = monHp;
         out[off + IDX_HUNGER] = hunger;
+        parseLevelFeeling(bar, out, off + IDX_LF_KNOWN);
 
         return poisoned > 0f || cut >= 0.30f || stun > 0f || blind > 0f
                 || confused > 0f || afraid > 0f || paralyzed > 0f || hunger > 0f;
+    }
+
+    /**
+     * Parses Angband 4.2's persistent Row-23 level-feeling indicator {@code LF:<danger>-<stuff>}
+     * (from {@code prt_level_feeling()} in {@code ui-display.c}) into three consecutive floats:
+     * {@code [lf_known, lf_danger, lf_stuff]} at {@code out[off .. off + 3)}.
+     *
+     * <ul>
+     *   <li>{@code lf_known}: {@code 1.0} once the danger digit is {@code 0..9}, else {@code 0.0}.</li>
+     *   <li>{@code lf_danger}: {@code danger / 9.0f} ({@code 9/9} = "Omens of death",
+     *       {@code 1/9} = "quiet, peaceful"), or {@code 0.0} when unknown.</li>
+     *   <li>{@code lf_stuff}: {@code stuff / 9.0f} for {@code 0..9}, {@code 1.0} for {@code '$'}
+     *       ("item of wondrous power" special feeling), or {@code 0.0} for {@code '?'} / {@code '*'}.</li>
+     * </ul>
+     *
+     * @return true if a well-formed {@code LF:<d>-<s>} token was present on {@code bar}
+     */
+    static boolean parseLevelFeeling(String bar, float[] out, int off) {
+        int len = bar.length();
+        int idx = -1;
+        for (int from = 0; from < len; ) {
+            int pos = bar.indexOf("LF:", from);
+            if (pos < 0) break;
+            if ((pos == 0 || bar.charAt(pos - 1) == ' ')
+                    && pos + 5 < len && bar.charAt(pos + 4) == '-') {
+                idx = pos;
+                break;
+            }
+            from = pos + 3;
+        }
+        if (idx < 0) {
+            out[off] = 0f;
+            out[off + 1] = 0f;
+            out[off + 2] = 0f;
+            return false;
+        }
+        char d = bar.charAt(idx + 3);
+        char st = bar.charAt(idx + 5);
+        if (d >= '0' && d <= '9') {
+            out[off] = 1f;
+            out[off + 1] = (d - '0') / 9f;
+        } else {
+            out[off] = 0f;
+            out[off + 1] = 0f;
+        }
+        if (st >= '0' && st <= '9') {
+            out[off + 2] = (st - '0') / 9f;
+        } else if (st == '$') {
+            out[off + 2] = 1f;
+        } else {
+            out[off + 2] = 0f;
+        }
+        return true;
     }
 
     /**

@@ -2,6 +2,8 @@ package angband.training.bc;
 
 import angband.training.Snapshot;
 
+import ai.djl.Device;
+import ai.djl.MalformedModelException;
 import ai.djl.ndarray.NDArray;
 import ai.djl.ndarray.NDArrays;
 import ai.djl.ndarray.NDList;
@@ -22,6 +24,12 @@ import ai.djl.nn.recurrent.GRU;
 import ai.djl.training.ParameterStore;
 import ai.djl.util.PairList;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+
 /**
  * Behavior-cloning policy V2 (~12.2M parameters):
  * <ul>
@@ -32,8 +40,8 @@ import ai.djl.util.PairList;
  *   <li>Separate full-width (INVEN/EQUIP/MONLIST) and 48-entry half-width (SPELLS) panel row
  *       encoders, aggregated with permutation-invariant multi-query attention pooling for
  *       inventory, monster list, and spells, plus a fixed 12-slot head for equipment.</li>
- *   <li>35-dim enriched stats (core + Row-23 status flags + sidebar + step deltas), fused into
- *       a 1-layer 768-dim LSTM.</li>
+ *   <li>38-dim enriched stats (core + Row-23 status flags/level feeling + sidebar + step deltas),
+ *       fused into a 1-layer 768-dim LSTM.</li>
  *   <li>Wider GRU key decoder (512 hidden, 256 step context) with 4-head cross-attention over
  *       the 96 entity rows (24 inventory + 24 monster list + 48 spells).</li>
  * </ul>
@@ -50,6 +58,8 @@ public final class BcPolicyV2 extends AbstractBlock {
     static final int EQUIP_SLOTS = 12;
     static final int MEM_LEN = Snapshot.ROWS + Snapshot.ROWS + ObservationEncoder.SPELL_ENTRIES; // 24+24+48 = 96
     static final int DEC_HEADS = 4, DEC_HEAD_DIM = 32, DEC_ATTN_DIM = DEC_HEADS * DEC_HEAD_DIM; // 128
+    static final int LEGACY_STATS_35 = 35;
+    static final int LEGACY_LF_INSERT_COL = ObservationEncoder.CORE_STATS + StatusParser.IDX_LF_KNOWN; // 31
 
     private final IdEmbedding charEmb, attrEmb, raceEmb, classEmb, tokenEmb;
     private final Block msgNet, msgHead;
@@ -63,6 +73,7 @@ public final class BcPolicyV2 extends AbstractBlock {
     private final Block lstmX, lstmH;
     private final Block ctxProj, initProj, decoder;
     private final Block decQ, decK, decV, out;
+    private boolean widenedFromLegacy35;
 
     public BcPolicyV2() {
         charEmb = addChildBlock("charEmb", new IdEmbedding(ObservationEncoder.CHAR_VOCAB, CHAR_DIM));
@@ -461,6 +472,76 @@ public final class BcPolicyV2 extends AbstractBlock {
                 new Shape(a.get(0), HIDDEN),
                 new Shape(a.get(0), HIDDEN)
         };
+    }
+
+    /** True if {@link #loadParameters} widened a legacy {@code stats=35} checkpoint to {@code stats=38}. */
+    public boolean wasWidenedFromLegacy35() {
+        return widenedFromLegacy35;
+    }
+
+    Block statsNetBlock() {
+        return statsNet;
+    }
+
+    /**
+     * Loads parameters, transparently widening legacy {@code stats=35} checkpoints to {@code stats=38}
+     * by zero-initializing the 3 new {@code lf_known / lf_danger / lf_stuff} columns of {@code statsNet}'s
+     * first linear layer (preserving bit-identical logits at step 0).
+     */
+    @Override
+    public void loadParameters(NDManager manager, DataInputStream is)
+            throws IOException, MalformedModelException {
+        super.loadParameters(manager, is);
+        widenedFromLegacy35 = widenLegacyStatsNetIfNeeded(manager);
+    }
+
+    private boolean widenLegacyStatsNetIfNeeded(NDManager manager)
+            throws IOException, MalformedModelException {
+        Block firstLinear = statsNet.getChildren().valueAt(0);
+        Parameter weightParam = firstLinear.getDirectParameters().get("weight");
+        if (weightParam == null || !weightParam.isInitialized()) return false;
+        NDArray oldArr = weightParam.getArray();
+        Shape shape = oldArr.getShape();
+        int expectedCols = ObservationEncoder.STATS + 2 * CAT_DIM;
+        int legacyCols = LEGACY_STATS_35 + 2 * CAT_DIM;
+        if (shape.dimension() != 2 || shape.get(1) != legacyCols) {
+            return false;
+        }
+        int rows = Math.toIntExact(shape.get(0));
+        int insertAt = LEGACY_LF_INSERT_COL;
+        int insertLen = expectedCols - legacyCols;
+        float[] oldW;
+        try (NDManager sub = oldArr.getManager().newSubManager()) {
+            oldArr.tempAttach(sub);
+            oldW = oldArr.toFloatArray();
+        }
+        float[] newW = new float[rows * expectedCols];
+        for (int r = 0; r < rows; r++) {
+            int src = r * legacyCols;
+            int dst = r * expectedCols;
+            System.arraycopy(oldW, src, newW, dst, insertAt);
+            // Columns [insertAt .. insertAt + insertLen) remain 0.0f for bit-identical step-0 logits.
+            System.arraycopy(oldW, src + insertAt, newW, dst + insertAt + insertLen, legacyCols - insertAt);
+        }
+        byte[] encoded;
+        try (NDManager cpu = NDManager.newBaseManager(Device.cpu())) {
+            NDArray arr = cpu.create(newW, new Shape(rows, expectedCols));
+            arr.setName(weightParam.getName());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(newW.length * 4 + 128);
+            try (DataOutputStream dos = new DataOutputStream(baos)) {
+                dos.writeChar('P');
+                dos.writeByte(1);
+                dos.writeUTF(weightParam.getName());
+                dos.write(arr.encode());
+            }
+            encoded = baos.toByteArray();
+        }
+        DataType dt = oldArr.getDataType();
+        oldArr.close();
+        weightParam.load(manager, new DataInputStream(new ByteArrayInputStream(encoded)));
+        // Update Linear.inputFeatures and SequentialBlock inputShapes from 59 -> 62 while keeping all loaded arrays.
+        statsNet.initialize(manager, dt, new Shape(1, expectedCols));
+        return true;
     }
 
     @Override
