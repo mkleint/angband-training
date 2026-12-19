@@ -244,24 +244,33 @@ public final class GearTrain {
         float[] charF = new float[n * CD];
         long[] race = new long[n], cls = new long[n];
         float[] weights = new float[n];
-        long[] kitState = new long[3];
+        GearFeatureEncoder.KitState kitState = new GearFeatureEncoder.KitState();
 
         for (int i = 0; i < n; i++) {
             ParsedPair p = data.get(perm != null ? perm[off + i] : off + i);
+            boolean wornIsWinner = p.source == GearPairExtractor.SRC_DROP_GEAR
+                    || p.source == GearPairExtractor.SRC_SELL_GEAR;
+            GearItem worn = wornIsWinner ? p.winner : p.loser;
+            // For in-pack pairs, both items are already inside ctx.burdenLb(); for store buys, only worn is.
+            float extraSub = p.source == GearPairExtractor.SRC_BUY_GEAR
+                    ? 0f
+                    : (wornIsWinner ? (p.loser.present ? p.loser.weightLb : 0f)
+                            : (p.winner.present ? p.winner.weightLb : 0f));
+            CharContext baseCtx = GearFeatureEncoder.stripWornFromContext(p.ctx, worn, extraSub);
             for (int j = 0; j < K; j++) {
                 GearFeatureEncoder.encodeItem(p.other[j], othF, (i * K + j) * ID);
                 GearFeatureEncoder.encodeItemIds(p.other[j], othId, (i * K + j) * 3);
             }
-            GearFeatureEncoder.encodeKitAgg(p.other, kitA, i * KD, kitState);
+            GearFeatureEncoder.encodeKitAgg(p.other, p.eqSlot, baseCtx, kitA, i * KD, kitState);
             GearFeatureEncoder.encodeItem(p.winner, winF, i * ID);
             GearFeatureEncoder.encodeItemIds(p.winner, winId, i * 3);
             GearFeatureEncoder.encodeInteract(p.winner, kitState, winInt, i * IND);
             GearFeatureEncoder.encodeItem(p.loser, loseF, i * ID);
             GearFeatureEncoder.encodeItemIds(p.loser, loseId, i * 3);
             GearFeatureEncoder.encodeInteract(p.loser, kitState, loseInt, i * IND);
-            GearFeatureEncoder.encodeChar(p.ctx, GearProps.EQUIP_TO_SLOT[p.eqSlot], charF, i * CD);
-            race[i] = GearFeatureEncoder.clampRace(p.ctx.race());
-            cls[i] = GearFeatureEncoder.clampClass(p.ctx.cls());
+            GearFeatureEncoder.encodeChar(baseCtx, GearProps.EQUIP_TO_SLOT[p.eqSlot], charF, i * CD);
+            race[i] = GearFeatureEncoder.clampRace(baseCtx.race());
+            cls[i] = GearFeatureEncoder.clampClass(baseCtx.cls());
             weights[i] = p.weight;
         }
 
@@ -382,6 +391,30 @@ public final class GearTrain {
         fireKit[GearProps.EQ_BODY] = gc.parse("a Red Dragon Scale Mail (-2) [30,+10]   20.0 lb");
         fireKit[GearProps.EQ_LEFT] = gc.parse("a Ring of Free Action   0.2 lb");
         probeRank(eval, "Warrior L15 rings (already wearing Red DSM + Ring of Free Action)", warrior15, fireKit, GearProps.EQ_RIGHT, rings);
+
+        // P1: Low-STR L1 Dwarf Warrior heavy-weapon blow collapse probe (Dagger 1.2 lb vs Lance 30.0 lb)
+        CharContext dwarfW1 = new CharContext(CombatCalc.RACE_DWARF, CombatCalc.CLASS_WARRIOR,
+                1, 1, 1, 22, 0, 100, false, 17, 7, 12, 13, 17, true, 25f);
+        probeRank(eval, "Dwarf Warrior L1 weapons (STR 17: Dagger vs 30lb Lance)", dwarfW1, emptyKit, GearProps.EQ_WEAPON, List.of(
+                "a Dagger (1d4) (+0,+0)   1.2 lb",
+                "a Lance (2d8) (+4,+5)   30.0 lb",
+                "a Short Sword (1d7) (+2,+2)   8.0 lb"));
+
+        // P3: Gnome (intrinsic FREE_ACT) rings probe
+        CharContext gnome12 = new CharContext(CombatCalc.RACE_GNOME, CombatCalc.CLASS_MAGE,
+                12, 12, 12, 90, 50, 1500, true, 12, 18.5f, 12, 16, 14, true, 25f);
+        probeRank(eval, "Gnome Mage L12 rings (intrinsic FREE_ACT)", gnome12, emptyKit, GearProps.EQ_RIGHT, List.of(
+                "a Ring of Protection [+8]   0.2 lb",
+                "a Ring of Free Action   0.2 lb"));
+
+        // P1.3: Bow with matching ammo vs no matching ammo
+        CharContext archerWithArrows = new CharContext(CombatCalc.RACE_ELF, CombatCalc.CLASS_RANGER,
+                12, 12, 12, 140, 30, 1500, true, 16, 14, 15, 18, 14, true, 40f,
+                CombatCalc.AMMO_KNOWN | CombatCalc.AMMO_ARROW);
+        probeRank(eval, "Elf Ranger L12 bows (has arrows, no bolts/shots)", archerWithArrows, emptyKit, GearProps.EQ_BOW, List.of(
+                "a Short Bow (x2) (+4,+4)   3.0 lb",
+                "a Light Crossbow (x3) (+5,+5)   11.0 lb",
+                "a Sling (x2) (+4,+4)   0.5 lb"));
     }
 
     private static void probeRank(GearEvaluator eval, String title, CharContext ctx, GearItem[] eq,

@@ -69,11 +69,17 @@ public final class GearEvaluator implements AutoCloseable {
      * Scores a list of candidate items for physical equipment slot {@code eqSlot} (0..11) in the
      * context of the character and the other 11 equipped items in {@code equip12}.
      */
-    public synchronized float[] scoreSlot(CharContext ctx, GearItem[] equip12, int eqSlot, List<GearItem> candidates) {
+    public float[] scoreSlot(CharContext ctx, GearItem[] equip12, int eqSlot, List<GearItem> candidates) {
+        return scoreSlotInternal(ctx, equip12, eqSlot, candidates, 0f);
+    }
+
+    private synchronized float[] scoreSlotInternal(CharContext ctx, GearItem[] equip12, int eqSlot,
+            List<GearItem> candidates, float extraBurdenSubtractLb) {
         int n = candidates.size();
         if (n == 0) return new float[0];
         int slot = GearProps.EQUIP_TO_SLOT[eqSlot];
         GearItem[] other = GearFeatureEncoder.otherEquip(equip12, eqSlot);
+        CharContext baseCtx = GearFeatureEncoder.stripWornFromContext(ctx, equip12[eqSlot], extraBurdenSubtractLb);
 
         float[] otherFeats = new float[GearFeatureEncoder.NUM_OTHER * GearFeatureEncoder.ITEM_DIM];
         long[] otherIds = new long[GearFeatureEncoder.NUM_OTHER * 3];
@@ -82,11 +88,11 @@ public final class GearEvaluator implements AutoCloseable {
             GearFeatureEncoder.encodeItemIds(other[j], otherIds, j * 3);
         }
         float[] kitAgg = new float[GearFeatureEncoder.KIT_AGG_DIM];
-        long[] kitState = new long[3];
-        GearFeatureEncoder.encodeKitAgg(other, kitAgg, 0, kitState);
+        GearFeatureEncoder.KitState kitState = new GearFeatureEncoder.KitState();
+        GearFeatureEncoder.encodeKitAgg(other, eqSlot, baseCtx, kitAgg, 0, kitState);
 
         float[] charFeats = new float[GearFeatureEncoder.CHAR_DIM];
-        GearFeatureEncoder.encodeChar(ctx, slot, charFeats, 0);
+        GearFeatureEncoder.encodeChar(baseCtx, slot, charFeats, 0);
 
         float[] candFeats = new float[n * GearFeatureEncoder.ITEM_DIM];
         long[] candIds = new long[n * 3];
@@ -104,8 +110,8 @@ public final class GearEvaluator implements AutoCloseable {
                     sub.create(otherIds, new Shape(1, GearFeatureEncoder.NUM_OTHER, 3)),
                     sub.create(kitAgg, new Shape(1, GearFeatureEncoder.KIT_AGG_DIM)),
                     sub.create(charFeats, new Shape(1, GearFeatureEncoder.CHAR_DIM)),
-                    sub.create(new long[] {GearFeatureEncoder.clampRace(ctx.race())}, new Shape(1)),
-                    sub.create(new long[] {GearFeatureEncoder.clampClass(ctx.cls())}, new Shape(1)),
+                    sub.create(new long[] {GearFeatureEncoder.clampRace(baseCtx.race())}, new Shape(1)),
+                    sub.create(new long[] {GearFeatureEncoder.clampClass(baseCtx.cls())}, new Shape(1)),
                     false);
             NDArray ctxRep = n == 1 ? ctxEmb : ctxEmb.repeat(0, n);
             NDArray scores = scorer.scoreCandidates(ps,
@@ -130,17 +136,27 @@ public final class GearEvaluator implements AutoCloseable {
     public UpgradeResult evaluateUpgrade(Snapshot s, GearItem candidate) {
         CharContext ctx = GearCatalog.parseCharContext(s);
         GearItem[] eq = GearCatalog.get().parseEquipment(s);
-        return evaluateUpgrade(ctx, eq, candidate);
+        return evaluateUpgrade(ctx, eq, candidate, false);
     }
 
     public UpgradeResult evaluateUpgrade(CharContext ctx, GearItem[] eq, GearItem candidate) {
+        return evaluateUpgrade(ctx, eq, candidate, false);
+    }
+
+    /**
+     * Evaluates {@code candidate} against what is currently worn in its slot. Set {@code inPack}
+     * to {@code true} when {@code candidate} is already in the player's inventory so its weight
+     * is subtracted from {@code ctx.burdenLb()} once before comparing steady-state burden.
+     */
+    public UpgradeResult evaluateUpgrade(CharContext ctx, GearItem[] eq, GearItem candidate, boolean inPack) {
+        float extraSub = (inPack && candidate != null && candidate.present) ? candidate.weightLb : 0f;
         if (candidate.slot != GearProps.SLOT_RING) {
             int eqSlot = GearProps.primaryEquipSlot(candidate.slot);
-            float[] sc = scoreSlot(ctx, eq, eqSlot, List.of(candidate, eq[eqSlot]));
+            float[] sc = scoreSlotInternal(ctx, eq, eqSlot, List.of(candidate, eq[eqSlot]), extraSub);
             return new UpgradeResult(eqSlot, sc[0], sc[1], sc[0] - sc[1]);
         }
-        float[] scR = scoreSlot(ctx, eq, GearProps.EQ_RIGHT, List.of(candidate, eq[GearProps.EQ_RIGHT]));
-        float[] scL = scoreSlot(ctx, eq, GearProps.EQ_LEFT, List.of(candidate, eq[GearProps.EQ_LEFT]));
+        float[] scR = scoreSlotInternal(ctx, eq, GearProps.EQ_RIGHT, List.of(candidate, eq[GearProps.EQ_RIGHT]), extraSub);
+        float[] scL = scoreSlotInternal(ctx, eq, GearProps.EQ_LEFT, List.of(candidate, eq[GearProps.EQ_LEFT]), extraSub);
         float dR = scR[0] - scR[1], dL = scL[0] - scL[1];
         return dR >= dL
                 ? new UpgradeResult(GearProps.EQ_RIGHT, scR[0], scR[1], dR)
@@ -152,7 +168,12 @@ public final class GearEvaluator implements AutoCloseable {
      * every non-null wearable item in {@code candidates} in a single batched forward pass.
      * Null entries in {@code candidates} produce null entries in the returned array.
      */
-    public synchronized UpgradeResult[] evaluateUpgradesBatch(CharContext ctx, GearItem[] eq, List<GearItem> candidates) {
+    public UpgradeResult[] evaluateUpgradesBatch(CharContext ctx, GearItem[] eq, List<GearItem> candidates) {
+        return evaluateUpgradesBatch(ctx, eq, candidates, false);
+    }
+
+    public synchronized UpgradeResult[] evaluateUpgradesBatch(CharContext ctx, GearItem[] eq,
+            List<GearItem> candidates, boolean inPack) {
         int nCand = candidates.size();
         UpgradeResult[] out = new UpgradeResult[nCand];
         // Collect (candIdx, eqSlot) evaluation jobs
@@ -185,19 +206,21 @@ public final class GearEvaluator implements AutoCloseable {
         float[] candF = new float[2 * m * ID];
         long[] candId = new long[2 * m * 3];
         float[] candInt = new float[2 * m * IND];
-        long[] kitState = new long[3];
+        GearFeatureEncoder.KitState kitState = new GearFeatureEncoder.KitState();
 
         for (int j = 0; j < m; j++) {
             int eqSlot = jobSlot[j];
             GearItem cand = candidates.get(jobCand[j]);
             GearItem old = eq[eqSlot];
             GearItem[] other = GearFeatureEncoder.otherEquip(eq, eqSlot);
+            float extraSub = (inPack && cand.present) ? cand.weightLb : 0f;
+            CharContext baseCtx = GearFeatureEncoder.stripWornFromContext(ctx, old, extraSub);
             for (int k = 0; k < K; k++) {
                 GearFeatureEncoder.encodeItem(other[k], othF, (j * K + k) * ID);
                 GearFeatureEncoder.encodeItemIds(other[k], othId, (j * K + k) * 3);
             }
-            GearFeatureEncoder.encodeKitAgg(other, kitA, j * KD, kitState);
-            GearFeatureEncoder.encodeChar(ctx, GearProps.EQUIP_TO_SLOT[eqSlot], charF, j * CD);
+            GearFeatureEncoder.encodeKitAgg(other, eqSlot, baseCtx, kitA, j * KD, kitState);
+            GearFeatureEncoder.encodeChar(baseCtx, GearProps.EQUIP_TO_SLOT[eqSlot], charF, j * CD);
             race[j] = rVal;
             cls[j] = cVal;
 

@@ -2,7 +2,9 @@ package angband.training.bc;
 
 import angband.training.Keys;
 import angband.training.Snapshot;
+import angband.training.gear.CombatCalc;
 import angband.training.gear.GearCatalog;
+import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearProps;
 import org.junit.jupiter.api.Test;
@@ -142,5 +144,50 @@ class BcPlayTest {
         for (int i = 0; i < 2; i++) normalBurst.add(new BcPlay.BurstRec(0, okSnap, keys("T2"), 0));
         for (int i = 0; i < 10; i++) normalBurst.add(new BcPlay.BurstRec(0, okSnap, keys("6"), 0));
         assertFalse(BcPlay.isTunnelSpamBurst(normalBurst));
+    }
+
+    @Test
+    void allowAutoWieldEquipmentGuardsCasterMspBurdenSpeedAndHeavyWeapon() {
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] empty = new GearItem[GearProps.NUM_EQUIP];
+        for (int i = 0; i < GearProps.NUM_EQUIP; i++) empty[i] = GearItem.empty(GearProps.EQUIP_TO_SLOT[i]);
+
+        // 1. Heavy-weapon guard: L1 Dwarf Warrior (STR 17, hold 28 lb) wearing Dagger must NOT auto-wield 30 lb Lance
+        GearItem dagger = gc.parse("a Dagger (1d4) (+0,+0)   1.2 lb");
+        GearItem lance = gc.parse("a Lance (2d8) (+4,+5)   30.0 lb");
+        GearItem shortSword = gc.parse("a Short Sword (1d7) (+3,+3)   8.0 lb");
+        assertNotNull(dagger);
+        assertNotNull(lance);
+        assertNotNull(shortSword);
+
+        GearItem[] wEq = empty.clone();
+        wEq[GearProps.EQ_WEAPON] = dagger;
+        CharContext dwarfW1 = new CharContext(CombatCalc.RACE_DWARF, CombatCalc.CLASS_WARRIOR,
+                1, 1, 1, 22, 0, 100, false, 17f, 7f, 12f, 13f, 17f, true, 45f);
+        assertFalse(BcPlay.allowAutoWieldEquipment(dwarfW1, wEq, GearProps.EQ_WEAPON, lance, 6.84f, 0.75f));
+        assertTrue(BcPlay.allowAutoWieldEquipment(dwarfW1, wEq, GearProps.EQ_WEAPON, shortSword, 2.0f, 0.75f));
+        // Emergency margin overrides the guard
+        assertTrue(BcPlay.allowAutoWieldEquipment(dwarfW1, wEq, GearProps.EQ_WEAPON, lance, 9.0f, 0.75f));
+
+        // 2. Caster MSP guard: Mage (spell_weight 30 lb) wearing Robe must NOT auto-wield 38 lb Full Plate
+        GearItem robe = gc.parse("a Robe [2,+2]   2.0 lb");
+        GearItem plate = gc.parse("Full Plate Armour (-3) [25,+5]   38.0 lb");
+        GearItem elvenRobe = gc.parse("a Robe of Resist Acid [2,+6]   2.0 lb");
+        assertNotNull(robe);
+        assertNotNull(plate);
+        assertNotNull(elvenRobe);
+
+        GearItem[] mEq = empty.clone();
+        mEq[GearProps.EQ_BODY] = robe;
+        CharContext mage15 = new CharContext(CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE,
+                15, 15, 15, 110, 31, 2000, true, 14f, 23f, 12f, 15f, 13f, true, 50f);
+        assertFalse(BcPlay.allowAutoWieldEquipment(mage15, mEq, GearProps.EQ_BODY, plate, 3.5f, 0.75f));
+        assertTrue(BcPlay.allowAutoWieldEquipment(mage15, mEq, GearProps.EQ_BODY, elvenRobe, 2.0f, 0.75f));
+
+        // 3. Burden speed penalty guard: STR 10 (limit 120 lb, -1 speed at 72 lb) carrying 80 lb total with 38 lb Plate in pack
+        // Keeping Plate (drop 2 lb Robe) -> 78 lb (-1 speed); keeping Robe (drop 38 lb Plate) -> 42 lb (0 speed) -> BLOCK!
+        CharContext weakWarrior = new CharContext(CombatCalc.RACE_HOBBIT, CombatCalc.CLASS_WARRIOR,
+                5, 5, 5, 50, 0, 500, false, 10f, 10f, 10f, 15f, 12f, true, 80f);
+        assertFalse(BcPlay.allowAutoWieldEquipment(weakWarrior, mEq, GearProps.EQ_BODY, plate, 3.0f, 0.75f));
     }
 }

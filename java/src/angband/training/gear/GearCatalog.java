@@ -143,7 +143,15 @@ public final class GearCatalog {
     public record CharContext(int race, int cls, int clvl, int depth, int maxDepth,
             int mhp, int msp, int au, boolean caster,
             float str, float intel, float wis, float dex, float con, boolean hasSidebarStats,
-            float burdenLb) {}
+            float burdenLb, int ammoMask) {
+        public CharContext(int race, int cls, int clvl, int depth, int maxDepth,
+                int mhp, int msp, int au, boolean caster,
+                float str, float intel, float wis, float dex, float con, boolean hasSidebarStats,
+                float burdenLb) {
+            this(race, cls, clvl, depth, maxDepth, mhp, msp, au, caster,
+                    str, intel, wis, dex, con, hasSidebarStats, burdenLb, 0);
+        }
+    }
 
     private final List<KindDef> kinds = new ArrayList<>(); // index 0 is null, 1..N
     private final List<EgoDef> egos = new ArrayList<>();   // index 0 is null, 1..N
@@ -697,8 +705,55 @@ public final class GearCatalog {
         Matcher bm = BURDEN.matcher(s.panelRow(Snapshot.INVEN, 0));
         if (bm.find()) burden = Float.parseFloat(bm.group(1));
 
+        int ammoMask = parseAmmoMask(s);
+
         return new CharContext(race, cls, clvl, depth, maxDepth, mhp, msp, au, caster,
-                str, intel, wis, dex, con, hasStats, burden);
+                str, intel, wis, dex, con, hasStats, burden, ammoMask);
+    }
+
+    /**
+     * Scans quiver ({@link Snapshot#EQUIP}) and pack ({@link Snapshot#INVEN}) for matching ammo
+     * types ({@code shot}, {@code arrow}, {@code bolt}). Sets {@link CombatCalc#AMMO_KNOWN}.
+     */
+    public static int parseAmmoMask(Snapshot s) {
+        ItemCatalog ic = ItemCatalog.get();
+        int mask = CombatCalc.AMMO_KNOWN;
+        boolean inQuiver = false;
+        for (int y = 0; y < Snapshot.ROWS; y++) {
+            String r = s.panelRow(Snapshot.EQUIP, y);
+            if (!inQuiver) {
+                if (r.startsWith("In quiver")) inQuiver = true;
+                continue;
+            }
+            if (r.length() < 3 || r.charAt(1) != ')') continue;
+            int colon = r.indexOf(": ");
+            if (colon < 0) continue;
+            mask |= ammoBitForDesc(ic, r.substring(colon + 2).strip());
+        }
+        for (int y = 1; y < Snapshot.ROWS; y++) {
+            String r = s.panelRow(Snapshot.INVEN, y);
+            if (r.length() < 4 || r.charAt(1) != ')') continue;
+            char c = r.charAt(0);
+            if (c >= 128 || !Character.isLetter(c)) continue;
+            mask |= ammoBitForDesc(ic, r.substring(3).strip());
+        }
+        return mask;
+    }
+
+    private static int ammoBitForDesc(ItemCatalog ic, String desc) {
+        if (desc.isEmpty()) return 0;
+        String low = desc.toLowerCase(Locale.ROOT);
+        if (!low.contains("arrow") && !low.contains("bolt") && !low.contains("shot") && !low.contains("pebble")) {
+            return 0;
+        }
+        int id = ic.parse(desc);
+        if (id < 0) return 0;
+        return switch (ic.type(id)) {
+            case "shot" -> CombatCalc.AMMO_SHOT;
+            case "arrow" -> CombatCalc.AMMO_ARROW;
+            case "bolt" -> CombatCalc.AMMO_BOLT;
+            default -> 0;
+        };
     }
 
     /** Parses Angband stat display: "17" -> 17, "18/50" -> 23, "18/***" -> 40. */

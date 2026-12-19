@@ -334,7 +334,7 @@ public final class StoreFeatureEncoder {
             }
         }
         if (!any) return out;
-        GearEvaluator.UpgradeResult[] res = gearEval.evaluateUpgradesBatch(ctx, eq, cands);
+        GearEvaluator.UpgradeResult[] res = gearEval.evaluateUpgradesBatch(ctx, eq, cands, !isWare);
         for (int i = 0; i < res.length; i++) {
             if (res[i] != null) out[i] = new float[] {res[i].newScore(), res[i].oldScore(), res[i].delta()};
         }

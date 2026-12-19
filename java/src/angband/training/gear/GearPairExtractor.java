@@ -345,7 +345,7 @@ public final class GearPairExtractor {
         if (c.hasSidebarStats() || !hasLastStats) return c;
         return new CharContext(c.race(), c.cls(), c.clvl(), c.depth(), c.maxDepth(),
                 c.mhp(), c.msp(), c.au(), c.caster(),
-                lastStats[0], lastStats[1], lastStats[2], lastStats[3], lastStats[4], true, c.burdenLb());
+                lastStats[0], lastStats[1], lastStats[2], lastStats[3], lastStats[4], true, c.burdenLb(), c.ammoMask());
     }
 
     private static int wieldEquipSlot(int slot, GearItem[] eq, int[] k, int nextIdx) {
@@ -428,7 +428,7 @@ public final class GearPairExtractor {
         out.writeInt(c.mhp());
         out.writeInt(c.msp());
         out.writeInt(c.au());
-        out.writeByte((c.caster() ? 1 : 0) | (c.hasSidebarStats() ? 2 : 0));
+        out.writeByte((c.caster() ? 1 : 0) | (c.hasSidebarStats() ? 2 : 0) | ((c.ammoMask() & 0xF) << 2));
         out.writeFloat(c.str());
         out.writeFloat(c.intel());
         out.writeFloat(c.wis());
@@ -471,7 +471,7 @@ public final class GearPairExtractor {
                 float con = in.readFloat();
                 float burden = in.readFloat();
                 CharContext ctx = new CharContext(race, cls, clvl, depth, maxDepth, mhp, msp, au,
-                        (flags & 1) != 0, str, intel, wis, dex, con, (flags & 2) != 0, burden);
+                        (flags & 1) != 0, str, intel, wis, dex, con, (flags & 2) != 0, burden, (flags >>> 2) & 0xF);
                 out.add(new GearPair(src, eqSlot, winner, loser, other, ctx));
             }
         }

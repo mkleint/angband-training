@@ -4,10 +4,12 @@ import angband.training.AngbandEnv;
 import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.TraceWriter;
+import angband.training.gear.CombatCalc;
 import angband.training.gear.GearCatalog;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearEvaluator;
+import angband.training.gear.GearFeatureEncoder;
 import angband.training.gear.GearProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
@@ -1215,7 +1217,7 @@ public final class BcPlay {
                         GearItem[] eq = gc.parseEquipment(sc);
                         GearItem worn = eq[eqSlot];
                         if (worn.present && !worn.cursed && !worn.isDigger()) {
-                            GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
+                            GearCatalog.CharContext ctx = g.charContext(sc);
                             GearItem empty = GearItem.empty(GearProps.EQUIP_TO_SLOT[eqSlot]);
                             float[] scores = gear.scoreSlot(ctx, eq, eqSlot, List.of(empty, worn));
                             float delta = scores[0] - scores[1];
@@ -1254,7 +1256,7 @@ public final class BcPlay {
                 // Allow diggers unconditionally; allow unknown ({??}) items only when probing
                 // won't cause a large downgrade or ping-pong against auto-wield / artifacts.
                 GearItem[] eq = gc.parseEquipment(sc);
-                GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
+                GearCatalog.CharContext ctx = g.charContext(sc);
                 int bestIdx = -1;
                 GearEvaluator.UpgradeResult bestUp = null;
                 boolean hasDigger = false;
@@ -1264,7 +1266,7 @@ public final class BcPlay {
                         hasDigger = true;
                         continue;
                     }
-                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
+                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi, true);
                     if (bestUp == null || up.delta() > bestUp.delta()) {
                         bestUp = up;
                         bestIdx = i;
@@ -1314,10 +1316,12 @@ public final class BcPlay {
                 }
             } else if (items.size() > 1) {
                 // Drop or sell: when multiple copies share a base kind, pick the lowest-scoring one
+                GearItem[] eq = gc.parseEquipment(sc);
+                CharContext ctx = g.charContext(sc);
                 int worstIdx = 0;
                 float worstScore = Float.POSITIVE_INFINITY;
                 for (int i = 0; i < items.size(); i++) {
-                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(sc, items.get(i));
+                    GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, items.get(i), true);
                     if (up.newScore() < worstScore) {
                         worstScore = up.newScore();
                         worstIdx = i;
@@ -1372,6 +1376,81 @@ public final class BcPlay {
         return true;
     }
 
+    /** Score delta required to override P2 auto-wield safety guards (MSP drop, burden speed loss, heavy wield). */
+    static final float EMERGENCY_WIELD_MARGIN = 8.0f;
+
+    /**
+     * Hard safety guard for proactive {@link #autoWield} swaps (P2): blocks auto-wielding an item
+     * that drops a caster's maximum SP (via armor weight exceeding {@code spell_weight} or losing
+     * casting stat), worsens burden speed penalty ({@code < 0} speed), or triggers heavy-weapon /
+     * heavy-bow penalties, unless {@code delta} exceeds {@link #EMERGENCY_WIELD_MARGIN}.
+     */
+    static boolean allowAutoWieldEquipment(CharContext ctx, GearItem[] eq, int eqSlot,
+            GearItem cand, float delta, float wieldMargin) {
+        if (cand == null || !cand.present) return false;
+        float emergencyMargin = Math.max(EMERGENCY_WIELD_MARGIN, wieldMargin * 6.0f);
+        if (delta >= emergencyMargin) return true;
+
+        GearItem worn = eq[eqSlot];
+        CharContext baseCtx = GearFeatureEncoder.stripWornFromContext(ctx, worn, 0f);
+        int curStrInd = CombatCalc.statIndex(CombatCalc.baseStat(ctx, CombatCalc.STAT_STR));
+        int newStrInd = CombatCalc.statIndex(CombatCalc.baseStat(baseCtx, CombatCalc.STAT_STR)
+                + cand.mods[CombatCalc.STAT_STR]);
+
+        // 1. Caster MSP drop / armor weight encumbrance guard
+        if (CombatCalc.isCaster(ctx.cls())) {
+            int curArmorWgt = CombatCalc.totalArmorWeightTenths(eq);
+            int slot = GearProps.EQUIP_TO_SLOT[eqSlot];
+            int wornArmorWgt = (worn.present && CombatCalc.isArmorSlot(slot))
+                    ? Math.max(0, Math.round(worn.weightLb * 10f)) : 0;
+            int candArmorWgt = CombatCalc.isArmorSlot(slot)
+                    ? Math.max(0, Math.round(cand.weightLb * 10f)) : 0;
+            int newArmorWgt = curArmorWgt - wornArmorWgt + candArmorWgt;
+            int curLoss = CombatCalc.calcArmorManaLoss(ctx.cls(), curArmorWgt);
+            int newLoss = CombatCalc.calcArmorManaLoss(ctx.cls(), newArmorWgt);
+            int spellStat = CombatCalc.classSpellStat(ctx.cls());
+            int curSpInd = CombatCalc.statIndex(CombatCalc.baseStat(ctx, spellStat));
+            int newSpInd = CombatCalc.statIndex(CombatCalc.baseStat(baseCtx, spellStat) + cand.mods[spellStat]);
+            int curMsp = CombatCalc.calcNetMsp(ctx.cls(), ctx.clvl(), curSpInd, curArmorWgt);
+            int newMsp = CombatCalc.calcNetMsp(ctx.cls(), ctx.clvl(), newSpInd, newArmorWgt);
+            if (newMsp < curMsp || newLoss > curLoss) {
+                return false;
+            }
+        }
+
+        // 2. Over-burden speed penalty guard (both immediate -STR and steady-state weight increase)
+        if (ctx.burdenLb() > 0f) {
+            int curTotalWgt = Math.max(0, Math.round(ctx.burdenLb() * 10f));
+            int curImmPen = CombatCalc.burdenSpeedPenalty(curTotalWgt, curStrInd);
+            int newImmPen = CombatCalc.burdenSpeedPenalty(curTotalWgt, newStrInd);
+            if (newImmPen > curImmPen && newImmPen > 0) return false;
+
+            int keepCandWgt = Math.max(0, Math.round((ctx.burdenLb() - (worn.present ? worn.weightLb : 0f)) * 10f));
+            int keepWornWgt = Math.max(0, Math.round((ctx.burdenLb() - cand.weightLb) * 10f));
+            int curSteadyPen = CombatCalc.burdenSpeedPenalty(keepWornWgt, curStrInd);
+            int newSteadyPen = CombatCalc.burdenSpeedPenalty(keepCandWgt, newStrInd);
+            if (newSteadyPen > curSteadyPen && newSteadyPen > 0) return false;
+        }
+
+        // 3. Heavy weapon / heavy bow guard
+        if (ctx.hasSidebarStats()) {
+            if (eqSlot == GearProps.EQ_WEAPON) {
+                boolean curHeavy = worn.present && CombatCalc.isHeavyWield(curStrInd, worn.weightLb);
+                if (!curHeavy && CombatCalc.isHeavyWield(newStrInd, cand.weightLb)) return false;
+            } else if (eqSlot == GearProps.EQ_BOW) {
+                boolean curHeavy = worn.present && CombatCalc.isHeavyShoot(curStrInd, worn.weightLb);
+                if (!curHeavy && CombatCalc.isHeavyShoot(newStrInd, cand.weightLb)) return false;
+            } else {
+                GearItem wep = eq[GearProps.EQ_WEAPON];
+                if (wep.present && !CombatCalc.isHeavyWield(curStrInd, wep.weightLb)
+                        && CombatCalc.isHeavyWield(newStrInd, wep.weightLb)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     /**
      * Proactively wields a known, non-cursed, non-digger wearable item from the pack when it
      * clearly beats what is currently equipped ({@code delta > wieldMargin}, or {@code > 0} into
@@ -1385,7 +1464,7 @@ public final class BcPlay {
 
         GearCatalog gc = GearCatalog.get();
         GearItem[] eq = gc.parseEquipment(sc);
-        GearCatalog.CharContext ctx = GearCatalog.parseCharContext(sc);
+        GearCatalog.CharContext ctx = g.charContext(sc);
 
         int bestLetter = 0;
         GearItem bestItem = null;
@@ -1399,7 +1478,7 @@ public final class BcPlay {
             if (gi.slot == GearProps.SLOT_LIGHT && !allowAutoWieldLight(sc.stat(Snapshot.CLASS), eq[GearProps.EQ_LIGHT], gi)) {
                 continue;
             }
-            GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi);
+            GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi, true);
             int eqSlot = up.eqSlot();
             // Prevent A<->B auto-wield oscillation on the same slot
             if (g.actions - g.lastAutoWieldAction[eqSlot] < 20) continue;
@@ -1407,7 +1486,9 @@ public final class BcPlay {
             if (giKey.equals(g.recentlyRemovedKey[eqSlot]) && g.actions - g.lastAutoWieldAction[eqSlot] < 250) continue;
             boolean emptyTarget = !eq[eqSlot].present;
             float threshold = emptyTarget ? 0.0f : wieldMargin;
-            if (up.delta() > threshold && (bestUp == null || up.delta() > bestUp.delta())) {
+            if (up.delta() > threshold
+                    && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)
+                    && (bestUp == null || up.delta() > bestUp.delta())) {
                 bestUp = up;
                 bestItem = gi;
                 bestLetter = c;
@@ -1862,7 +1943,7 @@ public final class BcPlay {
             return new CharContext(c.race(), c.cls(), c.clvl(), c.depth(), c.maxDepth(),
                     c.mhp(), c.msp(), c.au(), c.caster(),
                     lastSidebarStats[0], lastSidebarStats[1], lastSidebarStats[2],
-                    lastSidebarStats[3], lastSidebarStats[4], true, c.burdenLb());
+                    lastSidebarStats[3], lastSidebarStats[4], true, c.burdenLb(), c.ammoMask());
         }
 
         void markStoreExited(Snapshot s) {
