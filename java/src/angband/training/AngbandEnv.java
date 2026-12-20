@@ -112,6 +112,111 @@ public final class AngbandEnv implements AutoCloseable {
         return dismissMore();
     }
 
+    /** Read-only ground-truth player/world telemetry from {@code main-headless.c} ("TLMT" frame). */
+    public record Telemetry(
+            int uniquesKilled,
+            int maxUniqueDepth,
+            int uniqueDepthSum,
+            short[] resLevel,
+            int protFlags,
+            int speed,
+            int numBlows,
+            int ac,
+            int curLight,
+            int knownRunes,
+            int lfDanger,
+            int lfStuff) {
+
+        public static final int ELEM_ACID = 0;
+        public static final int ELEM_ELEC = 1;
+        public static final int ELEM_FIRE = 2;
+        public static final int ELEM_COLD = 3;
+        public static final int ELEM_POIS = 4;
+        public static final int ELEM_LIGHT = 5;
+        public static final int ELEM_DARK = 6;
+        public static final int ELEM_SOUND = 7;
+        public static final int ELEM_SHARD = 8;
+        public static final int ELEM_NEXUS = 9;
+        public static final int ELEM_NETHER = 10;
+        public static final int ELEM_CHAOS = 11;
+        public static final int ELEM_DISEN = 12;
+        public static final int NUM_ELEMS = 13;
+
+        public static final int FLAG_FREE_ACT = 1 << 0;
+        public static final int FLAG_SEE_INVIS = 1 << 1;
+        public static final int FLAG_PROT_CONF = 1 << 2;
+        public static final int FLAG_PROT_BLIND = 1 << 3;
+        public static final int FLAG_PROT_FEAR = 1 << 4;
+        public static final int FLAG_PROT_STUN = 1 << 5;
+        public static final int FLAG_HOLD_LIFE = 1 << 6;
+        public static final int FLAG_TELEPATHY = 1 << 7;
+        public static final int FLAG_SLOW_DIGEST = 1 << 8;
+        public static final int FLAG_REGEN = 1 << 9;
+        public static final int FLAG_NO_FUEL = 1 << 10;
+        public static final int FLAG_SUST_STR = 1 << 11;
+        public static final int FLAG_SUST_INT = 1 << 12;
+        public static final int FLAG_SUST_WIS = 1 << 13;
+        public static final int FLAG_SUST_DEX = 1 << 14;
+        public static final int FLAG_SUST_CON = 1 << 15;
+        public static final int FLAG_FEATHER = 1 << 16;
+        public static final int FLAG_TRAP_IMMUNE = 1 << 17;
+        public static final int FLAG_HEAVY_WIELD = 1 << 18;
+        public static final int FLAG_CUMBER_ARMOR = 1 << 19;
+
+        public static final Telemetry EMPTY = new Telemetry(
+                0, 0, 0, new short[NUM_ELEMS], 0, 0, 100, 0, 0, 0, -1, -1);
+
+        public boolean hasFlag(int bit) {
+            return (protFlags & bit) != 0;
+        }
+
+        public boolean hasResist(int elem) {
+            return elem >= 0 && elem < resLevel.length && resLevel[elem] > 0;
+        }
+
+        public boolean hasBasic4() {
+            return hasResist(ELEM_ACID) && hasResist(ELEM_ELEC)
+                    && hasResist(ELEM_FIRE) && hasResist(ELEM_COLD);
+        }
+    }
+
+    /**
+     * Queries read-only ground-truth telemetry (uniques killed, combined {@code player->state}
+     * resists/flags/speed/blows/AC/light, known runes, level feelings) on the current waiting frame
+     * without advancing game time, perturbing RNG, or mutating the screen.
+     */
+    public Telemetry queryTelemetry() throws IOException {
+        out.write("telemetry\n");
+        out.flush();
+        byte[] buf = new byte[54];
+        try {
+            in.readFully(buf);
+        } catch (EOFException e) {
+            throw new IOException(exitDetail("angband exited during telemetry query"), e);
+        }
+        if (buf[0] != 'T' || buf[1] != 'L' || buf[2] != 'M' || buf[3] != 'T') {
+            throw new IOException(exitDetail("bad telemetry frame from angband"));
+        }
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        int uniquesKilled = Short.toUnsignedInt(bb.getShort(4));
+        int maxUniqueDepth = Short.toUnsignedInt(bb.getShort(6));
+        int uniqueDepthSum = bb.getInt(8);
+        short[] res = new short[Telemetry.NUM_ELEMS];
+        for (int i = 0; i < Telemetry.NUM_ELEMS; i++) {
+            res[i] = bb.getShort(12 + i * 2);
+        }
+        int protFlags = bb.getInt(38);
+        int speed = bb.getShort(42);
+        int numBlows = bb.getShort(44);
+        int ac = bb.getShort(46);
+        int curLight = bb.getShort(48);
+        int knownRunes = Short.toUnsignedInt(bb.getShort(50));
+        int lfDanger = bb.get(52);
+        int lfStuff = bb.get(53);
+        return new Telemetry(uniquesKilled, maxUniqueDepth, uniqueDepthSum, res, protFlags,
+                speed, numBlows, ac, curLight, knownRunes, lfDanger, lfStuff);
+    }
+
     /** Result of an on-demand Borg oracle query on the current waiting frame. */
     public record OracleResult(OracleStatus status, int[] keys, int queuedDirection) {
         public boolean isOk() {

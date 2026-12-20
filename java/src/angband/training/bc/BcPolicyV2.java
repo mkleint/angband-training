@@ -74,6 +74,15 @@ public final class BcPolicyV2 extends AbstractBlock {
     private final Block ctxProj, initProj, decoder;
     private final Block decQ, decK, decV, out;
     private boolean widenedFromLegacy35;
+    private boolean returnContext;
+
+    /**
+     * When true, {@link #forwardInternal} appends the 768-dim LSTM {@code context [N, HIDDEN]}
+     * as a 4th output for Phase 4B critic / AWR training without adding parameters to checkpoints.
+     */
+    public void setReturnContext(boolean returnContext) {
+        this.returnContext = returnContext;
+    }
 
     public BcPolicyV2() {
         charEmb = addChildBlock("charEmb", new IdEmbedding(ObservationEncoder.CHAR_VOCAB, CHAR_DIM));
@@ -255,6 +264,9 @@ public final class BcPolicyV2 extends AbstractBlock {
         long B = actionIn.getShape().get(0), T = actionIn.getShape().get(1), L = actionIn.getShape().get(2);
         NDArray logits = decode(ps, core.get(0), core.get(3), core.get(4), actionIn.reshape(B * T, L), training)
                 .reshape(B, T, L, ActionCodec.VOCAB);
+        if (returnContext) {
+            return new NDList(logits, core.get(1), core.get(2), core.get(0));
+        }
         return new NDList(logits, core.get(1), core.get(2));
     }
 

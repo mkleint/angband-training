@@ -134,7 +134,7 @@ public final class StatusParser {
      *
      * @return true if a well-formed {@code LF:<d>-<s>} token was present on {@code bar}
      */
-    static boolean parseLevelFeeling(String bar, float[] out, int off) {
+    public static boolean parseLevelFeeling(String bar, float[] out, int off) {
         int len = bar.length();
         int idx = -1;
         for (int from = 0; from < len; ) {

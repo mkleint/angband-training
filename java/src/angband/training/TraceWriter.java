@@ -68,28 +68,29 @@ public final class TraceWriter implements AutoCloseable {
         out.write(h.array());
     }
 
-    /** Appends one labeled decision record and updates the .progress sidecar periodically. */
-    public synchronized void write(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
+    /** Appends one labeled decision record and returns its assigned sequence number (or -1 if skipped). */
+    public synchronized long write(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
         if (closed) throw new IOException("TraceWriter already closed: " + path);
-        if (keys == null || keys.length == 0) return;
-        writeRecord(life, snap, keys, queuedDirection);
+        if (keys == null || keys.length == 0) return -1L;
+        return writeRecord(life, snap, keys, queuedDirection);
     }
 
     /**
      * Appends one context-only observation record ({@code nkeys = 0, qdir = 0}) used to warm up
-     * the LSTM hidden state and temporal deltas before a DAgger burst without contributing to the
-     * action loss ({@link angband.training.bc.BatchLoader} sets {@code actionMask = 0}).
+     * the LSTM hidden state and temporal deltas without contributing to the action loss
+     * ({@link angband.training.bc.BatchLoader} sets {@code actionMask = 0}).
      */
-    public synchronized void writeContext(long life, Snapshot snap) throws IOException {
+    public synchronized long writeContext(long life, Snapshot snap) throws IOException {
         if (closed) throw new IOException("TraceWriter already closed: " + path);
-        writeRecord(life, snap, EMPTY_KEYS, 0);
+        return writeRecord(life, snap, EMPTY_KEYS, 0);
     }
 
     private static final int[] EMPTY_KEYS = new int[0];
 
-    private void writeRecord(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
+    private long writeRecord(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
+        long recSeq = seq;
         fixedBB.clear();
-        fixedBB.putInt((int) seq);
+        fixedBB.putInt((int) recSeq);
         fixedBB.putInt((int) life);
         snap.write(fixedBB);
         fixedBB.order(ByteOrder.LITTLE_ENDIAN);
@@ -118,6 +119,7 @@ public final class TraceWriter implements AutoCloseable {
         if (count % PROGRESS_EVERY == 0) {
             writeProgress();
         }
+        return recSeq;
     }
 
     /**

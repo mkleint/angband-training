@@ -223,16 +223,32 @@ Implemented (`STATS: 35 → 38`, `StatusParser.COUNT: 16 → 19`):
 
 ---
 
-## 9. Non-Breaking C Telemetry Hook (`main-headless.c`)
+## 9. Non-Breaking C Telemetry Hook (`main-headless.c`) — **Implemented**
 
-`Snapshot` + `GearCatalog` + `ItemGroups` + `SpellPanel` already expose `depth`, `clvl`, `exp`, `HP/SP`, `food`, `turn`,learned spells, consumables, and static equipment flags in Java. Two signals needed for exact Phase 4B scoring are **not** in `ui_snapshot.h`:
+`Snapshot` + `GearCatalog` + `ItemGroups` + `SpellPanel` already expose `depth`, `clvl`, `exp`, `HP/SP`, `food`, `turn`, learned spells, consumables, and static equipment flags in Java. Two signals needed for exact Phase 4B scoring are **not** in `ui_snapshot.h`:
 1. **Unique kills (`r_info[u].max_num == 0` and each dead unique's `r_info[u].level`)** once the kill message leaves Row 0.
 2. **True combined `player->state`**: racial/class intrinsics (e.g. High-Elf `SEE_INVIS`, Gnome `FREE_ACT`, Dwarf `PROT_BLIND`), temporary resistance buffs, actual `num_blows`, `speed`, and random hidden ego resists (e.g. random high resist on *Elvenkind* armor).
 
-**Recommended implementation (~35 lines in `angband/src/main-headless.c`):**
-- Add a read-only `telemetry` stdin command in `drive_agent()` right next to `oracle` / `oracle_reset` (leaving `ui_snapshot.h` and v3 `.btr.zst` trace compatibility 100% untouched).
-- Reply with a fixed `"TLMT"` binary frame containing:
-  - `uint16 uniques_killed`, `uint16 max_unique_depth`, `uint32 unique_depth_sum` (and/or weighted sum)
+Implemented in `angband/src/main-headless.c` (`write_telemetry_frame()`) + `AngbandEnv.queryTelemetry()` (`TelemetryTest.java`):
+- Read-only `telemetry` stdin command in `drive_agent()` right next to `oracle` / `oracle_reset` (leaving `ui_snapshot.h` and v3 `.btr.zst` trace compatibility 100% untouched).
+- Replies with a fixed 54-byte `"TLMT"` binary frame containing:
+  - `uint16 uniques_killed`, `uint16 max_unique_depth`, `uint32 unique_depth_sum`
   - `int16 res_level[13]` (`player->state.el_info[e].res_level` for `ACID..DISEN`)
-  - `uint32 prot_flags` (`OF_FREE_ACT`, `OF_SEE_INVIS`, `OF_PROT_CONF`, `OF_PROT_BLIND`, `OF_PROT_FEAR`, `OF_PROT_STUN`, `OF_HOLD_LIFE`, `OF_TELEPATHY`, `OF_SLOW_DIGEST`, `OF_REGEN`, `OF_NO_FUEL`, `OF_SUST_*`)
-  - `int16 speed`, `int16 num_blows` (×100), `int16 ac`, `uint16 known_runes`, `int8 lf_danger`, `int8 lf_stuff`.
+  - `uint32 prot_flags` (`OF_FREE_ACT`, `OF_SEE_INVIS`, `OF_PROT_CONF`, `OF_PROT_BLIND`, `OF_PROT_FEAR`, `OF_PROT_STUN`, `OF_HOLD_LIFE`, `OF_TELEPATHY`, `OF_SLOW_DIGEST`, `OF_REGEN`, `OF_NO_FUEL`, `OF_SUST_*`, `OF_FEATHER`, `OF_TRAP_IMMUNE`, `heavy_wield`, `cumber_armor`)
+  - `int16 speed` (`state.speed - 110`), `int16 num_blows` (×100), `int16 ac`, `int16 cur_light`, `uint16 known_runes`, `int8 lf_danger`, `int8 lf_stuff`.
+
+---
+
+## 10. Implemented Phase 4B Pipeline (ReST & Step-Level AWR)
+
+- **Reward, Readiness & Floor-Visit Scorer:** `angband.training.rl.TrajectoryScorer` + `RlSidecar` (`.rlw` aligned per-step `restWeight` + `mcReturn` sidecar).
+- **Self-Play Collector:** `angband.training.rl.SelfPlayCollect` (`scripts/collect-selfplay.sh`), reusing `BcPlay` inference and latest `gear`/`store` helpers with zero Borg-oracle overhead (~250–300 steps/s across 12 workers).
+- **Critic & Training:** `angband.training.rl.ValueHead` (`768 → 256 → 1`, saved as `val-NNNN.params` so `bc-*.params` stay 100% compatible) + `BatchLoader` self-play lanes + `BcTrain` `--rl-mode rest|awr` (`scripts/train-rl.sh`, end-to-end `scripts/rl-iter.sh`).
+- **Quick Start:**
+  ```sh
+  # Full iteration 1 (~2M self-play steps + 10M mixed AWR fine-tune + paired 50-game sweep):
+  scripts/rl-iter.sh
+
+  # Or ReST-only mode with 100-game eval:
+  MODE=rest GAMES=100 scripts/rl-iter.sh
+  ```

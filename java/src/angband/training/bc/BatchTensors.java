@@ -27,7 +27,8 @@ public final class BatchTensors {
             CROP_CHARS = "cropChars", CROP_ATTRS = "cropAttrs", MAP_META = "mapMeta",
             STATS = "stats", RACE = "race", CLASS = "class",
             ACTION_IN = "actionIn", ACTION_OUT = "actionOut",
-            ACTION_MASK = "actionMask", ACTION_WEIGHT = "actionWeight", RESET = "reset";
+            ACTION_MASK = "actionMask", ACTION_WEIGHT = "actionWeight",
+            RL_RETURN = "rlReturn", RL_VALUE_MASK = "rlValueMask", RESET = "reset";
 
     /** Distinct full panels are padded to a multiple of this so MPS reuses compiled kernels. */
     public static final int FULL_PANEL_BUCKET = 64;
@@ -69,13 +70,15 @@ public final class BatchTensors {
                 m.create(b.actionOut, new Shape(B, T, L)).toType(DataType.INT64, false),
                 m.create(b.actionMask, new Shape(B, T)),
                 m.create(b.actionWeight, new Shape(B, T)),
+                m.create(b.rlReturn, new Shape(B, T)),
+                m.create(b.rlValueMask, new Shape(B, T)),
                 m.create(b.reset, new Shape(B, T)));
         String[] names = {
                 SCREEN_CHARS, SCREEN_ATTRS,
                 FULL_PANEL_CHARS, FULL_PANEL_ATTRS, FULL_PANEL_MASK, FULL_PANEL_INDEX,
                 SPELL_PANEL_CHARS, SPELL_PANEL_ATTRS, SPELL_PANEL_MASK, SPELL_PANEL_INDEX,
                 CROP_CHARS, CROP_ATTRS, MAP_META, STATS, RACE, CLASS,
-                ACTION_IN, ACTION_OUT, ACTION_MASK, ACTION_WEIGHT, RESET
+                ACTION_IN, ACTION_OUT, ACTION_MASK, ACTION_WEIGHT, RL_RETURN, RL_VALUE_MASK, RESET
         };
         for (int i = 0; i < names.length; i++) list.get(i).setName(names[i]);
         return list;

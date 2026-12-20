@@ -50,30 +50,6 @@ class BcPlayTest {
     }
 
     @Test
-    void gearMgmtCommandDetectsWieldAndTakeoff() {
-        assertTrue(BcPlay.isGearMgmtCommand(keys("wp")));
-        assertTrue(BcPlay.isGearMgmtCommand(keys("tf")));
-        assertTrue(BcPlay.isGearMgmtCommand(new int[] {Keys.ESCAPE, 'w', 'a'}));
-        assertFalse(BcPlay.isGearMgmtCommand(keys("qa")));
-        assertFalse(BcPlay.isGearMgmtCommand(keys("6")));
-        assertFalse(BcPlay.isGearMgmtCommand(new int[0]));
-    }
-
-    @Test
-    void borgHousekeepingDetectsIgnoreAndUninscribe() {
-        assertTrue(BcPlay.isBorgHousekeeping(keys("k-aa")));
-        assertTrue(BcPlay.isBorgHousekeeping(keys("}syy<")));
-        assertTrue(BcPlay.isBorgHousekeeping(keys("{iborg ignore\u009cdi")));
-        assertTrue(BcPlay.isBorgHousekeeping(keys("{vborg ignore\u009cdv")));
-        assertTrue(BcPlay.isBorgHousekeeping(keys("{aorg ignore\u009cda")));
-        assertTrue(BcPlay.isBorgHousekeeping(new int[] {Keys.ESCAPE, 'k', '-', 'a', 'a'}));
-        assertFalse(BcPlay.isBorgHousekeeping(keys("6")));
-        assertFalse(BcPlay.isBorgHousekeeping(keys("qa")));
-        assertFalse(BcPlay.isBorgHousekeeping(keys("da")));
-        assertFalse(BcPlay.isBorgHousekeeping(keys("{a@m1\u009c")));
-    }
-
-    @Test
     void allowAutoWieldLightPreventsLowFuelEgoPingPongAndNecroLights() {
         GearCatalog gc = GearCatalog.get();
         GearItem empty = GearItem.empty(GearProps.SLOT_LIGHT);
@@ -112,38 +88,6 @@ class BcPlayTest {
         assertFalse(BcPlay.allowAutoWieldLight(necro, empty, plainFull));
         assertFalse(BcPlay.allowAutoWieldLight(necro, empty, brightFull));
         assertFalse(BcPlay.allowAutoWieldLight(necro, empty, everburning));
-    }
-
-    @Test
-    void tunnelSpamBurstDropsFutileAndExcessiveTunneling() {
-        Snapshot okSnap = snapWithRow0("");
-        Snapshot futileSnap = snapWithRow0("You chip away futilely with your swap digger at the granite wall.");
-        Snapshot permSnap = snapWithRow0("This seems to be permanent rock.");
-
-        // 2 futile messages -> drop
-        List<BcPlay.BurstRec> futileBurst = List.of(
-                new BcPlay.BurstRec(0, futileSnap, keys("T8"), 0),
-                new BcPlay.BurstRec(0, futileSnap, keys("T8"), 0),
-                new BcPlay.BurstRec(0, okSnap, keys("6"), 0));
-        assertTrue(BcPlay.isTunnelSpamBurst(futileBurst));
-
-        // 2 permanent rock messages -> drop
-        List<BcPlay.BurstRec> permBurst = List.of(
-                new BcPlay.BurstRec(0, permSnap, keys("T4"), 0),
-                new BcPlay.BurstRec(0, permSnap, keys("T4"), 0));
-        assertTrue(BcPlay.isTunnelSpamBurst(permBurst));
-
-        // 4 tunnels in a 12-step burst (>= 1/3) -> drop
-        List<BcPlay.BurstRec> heavyTunnel = new ArrayList<>();
-        for (int i = 0; i < 4; i++) heavyTunnel.add(new BcPlay.BurstRec(0, okSnap, keys("T2"), 0));
-        for (int i = 0; i < 8; i++) heavyTunnel.add(new BcPlay.BurstRec(0, okSnap, keys("6"), 0));
-        assertTrue(BcPlay.isTunnelSpamBurst(heavyTunnel));
-
-        // 2 normal rubble tunnels in a 12-step burst -> keep
-        List<BcPlay.BurstRec> normalBurst = new ArrayList<>();
-        for (int i = 0; i < 2; i++) normalBurst.add(new BcPlay.BurstRec(0, okSnap, keys("T2"), 0));
-        for (int i = 0; i < 10; i++) normalBurst.add(new BcPlay.BurstRec(0, okSnap, keys("6"), 0));
-        assertFalse(BcPlay.isTunnelSpamBurst(normalBurst));
     }
 
     @Test

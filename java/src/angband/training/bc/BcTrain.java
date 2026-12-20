@@ -17,6 +17,7 @@ import ai.djl.training.loss.Loss;
 import ai.djl.training.optimizer.Optimizer;
 import ai.djl.training.tracker.Tracker;
 import ai.djl.util.Pair;
+import angband.training.rl.ValueHead;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -47,44 +48,52 @@ import java.util.stream.Stream;
 public final class BcTrain {
 
     private static final long FIXED_VAL_SEED = 1337L;
-    private static final long FIXED_DAGGER_VAL_SEED = 2674L;
+    private static final long FIXED_SELFPLAY_VAL_SEED = 2674L;
 
     private static void usage() {
         System.err.println("""
                 usage: BcTrain [options] <trace files or directories>...
-                  --out DIR               output directory (default runs/bc-<timestamp>)
-                  --device mps|cpu        (default mps)
-                  --decisions N           stop after N more training decisions (default 250000000)
-                  --total-decisions N     total schedule horizon for cosine LR decay (default = decisions + resumed)
-                  --lanes B               parallel trace streams per batch (default 32)
-                  --steps T               decisions per lane per batch / BPTT length (default 64)
-                  --lr X                  peak Adam learning rate (default 3e-4)
-                  --min-lr X              minimum cosine learning rate (default 1e-5; set == lr for fixed)
-                  --warmup-batches N      linear warmup batches from 0 to peak lr (default 1000)
-                  --death-tail N          drop last N decisions before each Borg death (default 50; 0 disables)
-                  --no-loop-filter        disable BorgLoopFilter (time-advancing rest/tunnel/repeat loop filter)
-                  --early-frac F          fraction of lanes dedicated to early-game lives (default 0.20; 0 disables)
-                  --early-max-lev L       max character level for early-game lanes (default 8)
-                  --early-min-depth D     min maxDepth a life must reach for early-game lanes (default 5; 0 = all)
-                  --ema-decay D           per-batch EMA weight decay saved as bc-ema-NNNN.params (default 0.9995; 0 disables)
-                  --ema-every N           batches between EMA updates (default 10)
-                  --non-move-weight W     loss weight for non-movement/multi-key decisions (default 1.0)
-                  --danger-mult M         extra loss multiplier when low HP or bad status (default 1.0)
-                  --log-every N           batches between log lines (default 50)
-                  --val-every N           batches between validation runs (default 1000)
-                  --val-batches N         batches per validation run (default 50)
-                  --val-percent P         files held out for validation (default 5)
-                  --save-every N          batches between checkpoints (default 2000)
-                  --resume DIR            load the latest bc-*.params from DIR first and continue its
-                                          batch numbering (checkpoints, metrics.csv, cosine LR schedule)
-                  --init-from DIR|FILE    initialize live weights & EMA from DIR (prefers bc-ema-*.params)
-                                          or a .params file, starting a fresh fine-tune at batch 0
-                  --dagger-dir PATH       DAgger trace file or directory (repeatable); mixed into dedicated
-                                          lanes with BorgLoopFilter (no DeathTailFilter)
-                  --dagger-frac F         fraction of lanes dedicated to DAgger traces (default 0.20 when
-                                          --dagger-dir is given, else 0.0)
-                  --dagger-val-percent P  DAgger files held out for val_dagger metric (default 10)
-                  --seed S                (default 1)
+                  --out DIR                 output directory (default runs/bc-<timestamp>)
+                  --device mps|cpu          (default mps)
+                  --decisions N             stop after N more training decisions (default 250000000)
+                  --total-decisions N       total schedule horizon for cosine LR decay (default = decisions + resumed)
+                  --lanes B                 parallel trace streams per batch (default 32)
+                  --steps T                 decisions per lane per batch / BPTT length (default 64)
+                  --lr X                    peak Adam learning rate (default 3e-4)
+                  --min-lr X                minimum cosine learning rate (default 1e-5; set == lr for fixed)
+                  --warmup-batches N        linear warmup batches from 0 to peak lr (default 1000)
+                  --death-tail N            drop last N decisions before each Borg death (default 50; 0 disables)
+                  --no-loop-filter          disable BorgLoopFilter (time-advancing rest/tunnel/repeat loop filter)
+                  --early-frac F            fraction of lanes dedicated to early-game lives (default 0.20; 0 disables)
+                  --early-max-lev L         max character level for early-game lanes (default 8)
+                  --early-min-depth D       min maxDepth a life must reach for early-game lanes (default 5; 0 = all)
+                  --ema-decay D             per-batch EMA weight decay saved as bc-ema-NNNN.params (default 0.9995; 0 disables)
+                  --ema-every N             batches between EMA updates (default 10)
+                  --non-move-weight W       loss weight for non-movement/multi-key decisions (default 1.0)
+                  --danger-mult M           extra loss multiplier when low HP or bad status (default 1.0)
+                  --log-every N             batches between log lines (default 50)
+                  --val-every N             batches between validation runs (default 1000)
+                  --val-batches N           batches per validation run (default 50)
+                  --val-percent P           files held out for validation (default 5)
+                  --save-every N            batches between checkpoints (default 2000)
+                  --resume DIR              load the latest bc-*.params (and val-*.params) from DIR first and continue
+                                            its batch numbering (checkpoints, metrics.csv, cosine LR schedule)
+                  --init-from DIR|FILE      initialize live weights & EMA from DIR (prefers bc-ema-*.params)
+                                            or a .params file, starting a fresh fine-tune at batch 0
+                  --selfplay-dir PATH       Phase 4B self-play trace file or directory (repeatable); loads aligned
+                                            .rlw sidecars and mixes into dedicated lanes (no DeathTailFilter)
+                  --selfplay-frac F         fraction of lanes dedicated to self-play traces (default 0.25 when
+                                            --selfplay-dir is given, else 0.0)
+                  --selfplay-val-percent P  self-play files held out for val_selfplay metric (default 10)
+                  --rl-mode rest|awr        Phase 4B weighting mode on self-play lanes (default rest):
+                                            rest = precomputed floor-visit ReST weights from .rlw;
+                                            awr  = train scalar ValueHead V(s) and weight by exp((R_t - V(s_t)) / beta)
+                  --awr-beta X              AWR temperature beta (default 1.5)
+                  --awr-max-weight X        maximum AWR weight clip w_max (default 5.0)
+                  --value-lr X              Adam learning rate for ValueHead in awr mode (default 3e-4)
+                  --value-warmup-batches N  batches to calibrate ValueHead using ReST weights before AWR (default 500)
+                  --value-huber-delta X     Huber loss delta for ValueHead (default 5.0)
+                  --seed S                  (default 1)
                 """);
         System.exit(2);
     }
@@ -105,12 +114,18 @@ public final class BcTrain {
         float lr = 3e-4f, minLr = 1e-5f;
         float nonMoveWeight = BatchLoader.DEFAULT_NON_MOVE_WEIGHT;
         float dangerMult = BatchLoader.DEFAULT_DANGER_MULT;
-        float daggerFrac = -1f;
-        int daggerValPercent = 10;
+        float selfplayFrac = -1f;
+        int selfplayValPercent = 10;
+        String rlMode = "rest";
+        float awrBeta = 1.5f;
+        float awrMaxWeight = 5.0f;
+        float valueLr = 3e-4f;
+        int valueWarmupBatches = 500;
+        float valueHuberDelta = 5.0f;
         long seed = 1;
         Path out = null, resume = null, initFrom = null;
         List<Path> roots = new ArrayList<>();
-        List<Path> daggerRoots = new ArrayList<>();
+        List<Path> selfplayRoots = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--out" -> out = Path.of(args[++i]);
@@ -138,9 +153,15 @@ public final class BcTrain {
                 case "--save-every" -> saveEvery = Integer.parseInt(args[++i]);
                 case "--resume" -> resume = Path.of(args[++i]);
                 case "--init-from" -> initFrom = Path.of(args[++i]);
-                case "--dagger-dir" -> daggerRoots.add(Path.of(args[++i]));
-                case "--dagger-frac" -> daggerFrac = Float.parseFloat(args[++i]);
-                case "--dagger-val-percent" -> daggerValPercent = Integer.parseInt(args[++i]);
+                case "--selfplay-dir" -> selfplayRoots.add(Path.of(args[++i]));
+                case "--selfplay-frac" -> selfplayFrac = Float.parseFloat(args[++i]);
+                case "--selfplay-val-percent" -> selfplayValPercent = Integer.parseInt(args[++i]);
+                case "--rl-mode" -> rlMode = args[++i].toLowerCase();
+                case "--awr-beta" -> awrBeta = Float.parseFloat(args[++i]);
+                case "--awr-max-weight" -> awrMaxWeight = Float.parseFloat(args[++i]);
+                case "--value-lr" -> valueLr = Float.parseFloat(args[++i]);
+                case "--value-warmup-batches" -> valueWarmupBatches = Integer.parseInt(args[++i]);
+                case "--value-huber-delta" -> valueHuberDelta = Float.parseFloat(args[++i]);
                 case "--seed" -> seed = Long.parseLong(args[++i]);
                 case "-h", "--help" -> usage();
                 default -> {
@@ -149,12 +170,15 @@ public final class BcTrain {
                 }
             }
         }
-        if (roots.isEmpty() && daggerRoots.isEmpty()) usage();
+        if (roots.isEmpty() && selfplayRoots.isEmpty()) usage();
         if (resume != null && initFrom != null) {
             throw new IllegalArgumentException("--resume and --init-from are mutually exclusive");
         }
-        if (daggerFrac < 0f) {
-            daggerFrac = daggerRoots.isEmpty() ? 0.0f : (roots.isEmpty() ? 1.0f : 0.20f);
+        if (!"rest".equals(rlMode) && !"awr".equals(rlMode)) {
+            throw new IllegalArgumentException("unknown --rl-mode '" + rlMode + "' (expected rest or awr)");
+        }
+        if (selfplayFrac < 0f) {
+            selfplayFrac = selfplayRoots.isEmpty() ? 0.0f : (roots.isEmpty() ? 1.0f : 0.15f);
         }
         if (out == null) {
             out = Path.of("runs", "bc-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
@@ -167,22 +191,26 @@ public final class BcTrain {
         List<Path> all = roots.isEmpty() ? List.of() : BatchLoader.findTraces(roots);
         List<Path> trainFiles = BatchLoader.split(all, false, valPercent);
         List<Path> valFiles = BatchLoader.split(all, true, valPercent);
-        List<Path> allDagger = daggerRoots.isEmpty() ? List.of() : BatchLoader.findTraces(daggerRoots);
-        List<Path> daggerTrainFiles = BatchLoader.splitByPath(allDagger, false, daggerValPercent);
-        List<Path> daggerValFiles = BatchLoader.splitByPath(allDagger, true, daggerValPercent);
-        if (trainFiles.isEmpty() && daggerTrainFiles.isEmpty()) {
-            throw new IllegalArgumentException("no training trace files under " + roots + " / " + daggerRoots);
+        List<Path> allSelfplay = selfplayRoots.isEmpty() ? List.of() : BatchLoader.findTraces(selfplayRoots);
+        List<Path> selfplayTrainFiles = BatchLoader.splitByPath(allSelfplay, false, selfplayValPercent);
+        List<Path> selfplayValFiles = BatchLoader.splitByPath(allSelfplay, true, selfplayValPercent);
+        if (trainFiles.isEmpty() && selfplayTrainFiles.isEmpty()) {
+            throw new IllegalArgumentException("no training trace files under " + roots + " / " + selfplayRoots);
         }
+        boolean awrMode = "awr".equals(rlMode) && !selfplayTrainFiles.isEmpty();
+
         StringBuilder runTxt = new StringBuilder();
         runTxt.append("args: ").append(String.join(" ", args)).append('\n')
                 .append("policy: BcPolicyV2 (hidden=").append(BcPolicyV2.HIDDEN)
                 .append(", decoder=").append(BcPolicyV2.DECODER)
-                .append(", stats=").append(ObservationEncoder.STATS).append(")\n")
+                .append(", stats=").append(ObservationEncoder.STATS)
+                .append(awrMode ? ", rl=awr" : (!allSelfplay.isEmpty() ? ", rl=rest" : ""))
+                .append(")\n")
                 .append("train files (").append(trainFiles.size()).append("):\n").append(join(trainFiles))
                 .append("validation files (").append(valFiles.size()).append("):\n").append(join(valFiles));
-        if (!allDagger.isEmpty()) {
-            runTxt.append("dagger train files (").append(daggerTrainFiles.size()).append("):\n").append(join(daggerTrainFiles))
-                    .append("dagger validation files (").append(daggerValFiles.size()).append("):\n").append(join(daggerValFiles));
+        if (!allSelfplay.isEmpty()) {
+            runTxt.append("selfplay train files (").append(selfplayTrainFiles.size()).append("):\n").append(join(selfplayTrainFiles))
+                    .append("selfplay validation files (").append(selfplayValFiles.size()).append("):\n").append(join(selfplayValFiles));
         }
         Files.writeString(out.resolve("run.txt"), runTxt.toString(),
                 StandardOpenOption.CREATE, resume == null ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND,
@@ -196,44 +224,78 @@ public final class BcTrain {
                 : (firstBatch + batches);
         CosineSchedule schedule = new CosineSchedule(firstBatch, warmupBatches, totalBatches, lr, minLr);
 
-        System.out.printf("BcPolicyV2 on %s, %d train / %d val offline (+ %d/%d dagger @ %.0f%%), %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
-                dev, trainFiles.size(), valFiles.size(), daggerTrainFiles.size(), daggerValFiles.size(),
-                daggerFrac * 100f, batches, lanes, steps, lr, minLr, warmupBatches, totalBatches,
-                emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, earlyMinDepth, filterLoops, out);
+        System.out.printf("BcPolicyV2 on %s, %d train / %d val offline (+ %d/%d selfplay @ %.0f%%, mode=%s), %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
+                dev, trainFiles.size(), valFiles.size(), selfplayTrainFiles.size(), selfplayValFiles.size(),
+                selfplayFrac * 100f, allSelfplay.isEmpty() ? "bc" : rlMode, batches, lanes, steps, lr, minLr,
+                warmupBatches, totalBatches, emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, earlyMinDepth,
+                filterLoops, out);
+        if (awrMode) {
+            System.out.printf("  AWR critic: ValueHead(768->%d->1), value-lr %.1e, warmup %,d batches, beta %.2f, max-w %.2f, huber %.1f%n",
+                    ValueHead.HIDDEN, valueLr, valueWarmupBatches, awrBeta, awrMaxWeight, valueHuberDelta);
+        }
 
-        try (Model model = Model.newInstance("bc", dev)) {
-            model.setBlock(new BcPolicyV2());
+        try (Model model = Model.newInstance("bc", dev);
+             Model valModel = awrMode ? Model.newInstance("val", dev) : null) {
+            BcPolicyV2 policy = new BcPolicyV2();
+            if (awrMode) policy.setReturnContext(true);
+            model.setBlock(policy);
             if (resume != null) {
                 model.load(resume, "bc", Map.of("epoch", String.valueOf(firstBatch)));
                 String loaded = model.getProperty("Epoch");
                 if (!String.valueOf(firstBatch).equals(loaded)) {
                     throw new IllegalStateException("expected batch " + firstBatch + " from " + resume + ", got " + loaded);
                 }
-                String widened = ((BcPolicyV2) model.getBlock()).wasWidenedFromLegacy35() ? " (widened stats 35->38)" : "";
+                String widened = policy.wasWidenedFromLegacy35() ? " (widened stats 35->38)" : "";
                 System.out.println("resumed from " + resume + " batch " + loaded + widened);
             } else if (initFrom != null) {
                 String desc = loadInitWeights(model, initFrom);
                 System.out.println("initialized weights (fresh batch 0 + EMA) from " + desc);
             }
+            if (valModel != null) {
+                valModel.setBlock(new ValueHead());
+                if (resume != null) {
+                    long valBatch = latestBatchOrNone(resume, "val");
+                    if (valBatch >= 0) {
+                        valModel.load(resume, "val", Map.of("epoch", String.valueOf(valBatch)));
+                        System.out.println("resumed ValueHead from " + resume + " batch " + valBatch);
+                    }
+                }
+            }
             DefaultTrainingConfig config = new DefaultTrainingConfig(Loss.l2Loss()) // loss computed below
                     .optOptimizer(Optimizer.adam().optLearningRateTracker(schedule).optClipGrad(1f).build())
                     .optDevices(new Device[] {dev});
+            DefaultTrainingConfig valConfig = awrMode
+                    ? new DefaultTrainingConfig(Loss.l2Loss())
+                            .optOptimizer(Optimizer.adam().optLearningRateTracker(Tracker.fixed(valueLr)).optClipGrad(1f).build())
+                            .optDevices(new Device[] {dev})
+                    : null;
             try (Trainer trainer = model.newTrainer(config);
+                    Trainer valTrainer = valModel != null ? valModel.newTrainer(valConfig) : null;
                     PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("metrics.csv"),
                             StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                             csvHeader ? StandardOpenOption.TRUNCATE_EXISTING : StandardOpenOption.APPEND))) {
                 trainer.initialize(BcPolicyV2.initShapes(lanes, steps));
+                if (valTrainer != null) {
+                    valTrainer.initialize(ValueHead.initShapes());
+                }
                 long params = 0;
                 for (Pair<String, Parameter> p : model.getBlock().getParameters()) params += p.getValue().getArray().size();
-                System.out.printf("parameters: %,d%n", params);
+                if (valModel != null) {
+                    long vParams = 0;
+                    for (Pair<String, Parameter> p : valModel.getBlock().getParameters()) vParams += p.getValue().getArray().size();
+                    System.out.printf("parameters: %,d (+ %,d ValueHead)%n", params, vParams);
+                } else {
+                    System.out.printf("parameters: %,d%n", params);
+                }
                 EmaWeights ema = emaDecay > 0 ? EmaWeights.init(model, resume, firstBatch, emaDecay) : null;
                 if (csvHeader) csv.println("batch,decisions,split,loss,token_acc,action_acc,first_key_acc,decisions_per_s");
 
                 NDManager root = trainer.getManager();
                 Metrics m = new Metrics();
+                float maxLogW = (float) Math.log(Math.max(1.01f, awrMaxWeight));
                 long start = System.nanoTime(), lastLog = start;
                 try (Lanes train = new Lanes(root, lanes);
-                        BatchLoader loader = new BatchLoader(trainFiles, daggerTrainFiles, daggerFrac, lanes, steps, seed,
+                        BatchLoader loader = new BatchLoader(trainFiles, selfplayTrainFiles, selfplayFrac, lanes, steps, seed,
                                 BatchLoader.DEFAULT_MAX_FROZEN_RUN, deathTail, nonMoveWeight, dangerMult,
                                 filterLoops, earlyFrac, earlyMaxLev, earlyMinDepth, 4)) {
                     long lastBatch = firstBatch + batches;
@@ -244,19 +306,83 @@ public final class BcTrain {
                             int len = maxActionLength(batch);
                             NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
                             NDArray target = nd.get(BatchTensors.ACTION_OUT).get(":, :, :" + len);
+                            NDArray actionMask = nd.get(BatchTensors.ACTION_MASK);
+                            NDArray baseWeight = nd.get(BatchTensors.ACTION_WEIGHT);
+                            NDArray rlRet = nd.get(BatchTensors.RL_RETURN);
+                            NDArray rlVMask = nd.get(BatchTensors.RL_VALUE_MASK);
                             NDList outputs;
                             NDArray stats;
+                            NDArray detCtx = null;
+                            float spWeightSum = 0f, spActiveSum = 0f, spTotalSum = 0f;
                             try (GradientCollector gc = trainer.newGradientCollector()) {
                                 outputs = trainer.forward(BcPolicyV2.inputs(nd, actionIn, train.h(sub), train.c(sub)));
-                                NDArray[] lossAndStats = loss(outputs.get(0), target,
-                                        nd.get(BatchTensors.ACTION_MASK), nd.get(BatchTensors.ACTION_WEIGHT));
+                                NDArray effWeight = baseWeight;
+                                if (valTrainer != null) {
+                                    detCtx = outputs.get(3).stopGradient();
+                                    if (b > valueWarmupBatches) {
+                                        NDArray predV = valTrainer.evaluate(new NDList(detCtx))
+                                                .singletonOrThrow().reshape(lanes, steps).stopGradient();
+                                        // Batch-normalize advantages on valid self-play steps so awrBeta is scale-invariant.
+                                        NDArray vCount = rlVMask.sum().maximum(1f);
+                                        NDArray adv = rlRet.sub(predV);
+                                        NDArray advMean = adv.mul(rlVMask).sum().div(vCount);
+                                        NDArray advCent = adv.sub(advMean).mul(rlVMask);
+                                        NDArray advStd = advCent.mul(advCent).sum().div(vCount).sqrt().maximum(0.5f);
+                                        NDArray advNorm = advCent.div(advStd);
+                                        NDArray rawAwr = advNorm.div(awrBeta).clip(-6f, maxLogW).exp().clip(0f, awrMaxWeight);
+                                        // Gate on baseWeight > 0 so fatal-floor & frozen steps stay masked, then cap
+                                        // mean self-play weight <= 1.0 so selfplayFrac accurately bounds gradient share.
+                                        NDArray spActive = baseWeight.gt(0f).toType(DataType.FLOAT32, false)
+                                                .mul(actionMask).mul(rlVMask);
+                                        NDArray awrMasked = rawAwr.mul(spActive);
+                                        NDArray meanSpW = awrMasked.sum().div(vCount).maximum(1.0f);
+                                        NDArray awrNorm = awrMasked.div(meanSpW);
+                                        NDArray keepOffline = rlVMask.mul(-1f).add(1f);
+                                        effWeight = baseWeight.mul(keepOffline).add(awrNorm);
+                                    } else {
+                                        // Warmup (ReST): cap mean self-play weight <= 1.0 against offline anchor.
+                                        NDArray vCount = rlVMask.sum().maximum(1f);
+                                        NDArray spW = baseWeight.mul(rlVMask);
+                                        NDArray meanSpW = spW.sum().div(vCount).maximum(1.0f);
+                                        NDArray keepOffline = rlVMask.mul(-1f).add(1f);
+                                        effWeight = baseWeight.mul(keepOffline).add(spW.div(meanSpW));
+                                    }
+                                } else if (!selfplayTrainFiles.isEmpty()) {
+                                    // Pure ReST: normalize self-play lane mean weight <= 1.0 so offline anchor isn't drowned out.
+                                    NDArray vCount = rlVMask.sum().maximum(1f);
+                                    NDArray spW = baseWeight.mul(rlVMask);
+                                    NDArray meanSpW = spW.sum().div(vCount).maximum(1.0f);
+                                    NDArray keepOffline = rlVMask.mul(-1f).add(1f);
+                                    effWeight = baseWeight.mul(keepOffline).add(spW.div(meanSpW));
+                                }
+                                if (!selfplayTrainFiles.isEmpty()) {
+                                    NDArray spEff = effWeight.stopGradient().mul(rlVMask);
+                                    spWeightSum = spEff.sum().getFloat();
+                                    spActiveSum = spEff.gt(0f).toType(DataType.FLOAT32, false).sum().getFloat();
+                                    spTotalSum = rlVMask.sum().getFloat();
+                                }
+                                NDArray[] lossAndStats = loss(outputs.get(0), target, actionMask, effWeight);
                                 gc.backward(lossAndStats[0]);
                                 stats = lossAndStats[1];
                             }
                             trainer.step();
                             train.update(outputs.get(1), outputs.get(2));
                             m.add(stats.toFloatArray());
+                            m.addSelfplay(spWeightSum, spActiveSum, spTotalSum);
                             m.decisions += batch.size();
+
+                            if (valTrainer != null && detCtx != null) {
+                                float[] vStats;
+                                try (GradientCollector vgc = valTrainer.newGradientCollector()) {
+                                    NDArray predV = valTrainer.forward(new NDList(detCtx))
+                                            .singletonOrThrow().reshape(lanes, steps);
+                                    NDArray[] vLoss = ValueHead.huberLoss(predV, rlRet, rlVMask, valueHuberDelta);
+                                    vgc.backward(vLoss[0]);
+                                    vStats = vLoss[1].toFloatArray();
+                                }
+                                valTrainer.step();
+                                m.addValue(vStats);
+                            }
                         }
                         if (ema != null && (b % emaEvery == 0 || b == lastBatch)) {
                             ema.update(model, b);
@@ -267,9 +393,13 @@ public final class BcTrain {
                             double rate = m.decisions * 1e9 / (now - lastLog);
                             long done = b * batchSize;
                             float curLr = schedule.atGlobalStep(b);
-                            System.out.printf("batch %,d  decisions %,d  loss %.4f  token %.4f  action %.4f  first-key %.4f"
+                            String spStr = !selfplayTrainFiles.isEmpty()
+                                    ? String.format("  sp_w %.2f(%.0f%%)", m.spMeanWeight(), m.spActivePct()) : "";
+                            String vStr = awrMode ? String.format("  vloss %.3f%s", m.valueLoss(),
+                                    b <= valueWarmupBatches ? "(warm)" : "") : "";
+                            System.out.printf("batch %,d  decisions %,d  loss %.4f  token %.4f  action %.4f  first-key %.4f%s%s"
                                             + "  lr %.2e  %,.0f dec/s  epoch %d  rss %.1fG  %s%n",
-                                    b, done, m.loss(), m.tokenAcc(), m.actionAcc(), m.firstAcc(),
+                                    b, done, m.loss(), m.tokenAcc(), m.actionAcc(), m.firstAcc(), spStr, vStr,
                                     curLr, rate, loader.epoch(), rssGb(), elapsed(start));
                             csv.printf("%d,%d,train,%.5f,%.5f,%.5f,%.5f,%.0f%n", b, done, m.loss(), m.tokenAcc(),
                                     m.actionAcc(), m.firstAcc(), rate);
@@ -277,7 +407,7 @@ public final class BcTrain {
                             m = new Metrics();
                             lastLog = now;
                         }
-                        if ((!valFiles.isEmpty() || !daggerValFiles.isEmpty()) && (b % valEvery == 0 || b == lastBatch)) {
+                        if ((!valFiles.isEmpty() || !selfplayValFiles.isEmpty()) && (b % valEvery == 0 || b == lastBatch)) {
                             if (!valFiles.isEmpty()) {
                                 // Fixed seed & fresh loader/LSTM state so every checkpoint and run
                                 // validates on the exact same held-out offline slices.
@@ -294,19 +424,19 @@ public final class BcTrain {
                                             v.tokenAcc(), v.actionAcc(), v.firstAcc());
                                 }
                             }
-                            if (!daggerValFiles.isEmpty()) {
-                                int dBatches = Math.min(valBatches, 25);
-                                try (Lanes daggerVal = new Lanes(root, lanes);
-                                        BatchLoader daggerValLoader = new BatchLoader(List.of(), daggerValFiles, 1.0f,
-                                                lanes, steps, FIXED_DAGGER_VAL_SEED, BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0,
+                            if (!selfplayValFiles.isEmpty()) {
+                                int sBatches = Math.min(valBatches, 25);
+                                try (Lanes spVal = new Lanes(root, lanes);
+                                        BatchLoader spValLoader = new BatchLoader(List.of(), selfplayValFiles, 1.0f,
+                                                lanes, steps, FIXED_SELFPLAY_VAL_SEED, BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0,
                                                 1.0f, 1.0f, false, 0.0f, earlyMaxLev, 0, 4)) {
-                                    Metrics dv = ema != null
-                                            ? ema.validate(dev, daggerValLoader, daggerVal, dBatches)
-                                            : validate(trainer, daggerValLoader, daggerVal, dBatches);
-                                    System.out.printf("  validation-dagger%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
-                                            ema != null ? " (ema)" : "", dv.loss(), dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
-                                    csv.printf("%d,%d,val_dagger,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, dv.loss(),
-                                            dv.tokenAcc(), dv.actionAcc(), dv.firstAcc());
+                                    Metrics sv = ema != null
+                                            ? ema.validate(dev, spValLoader, spVal, sBatches)
+                                            : validate(trainer, spValLoader, spVal, sBatches);
+                                    System.out.printf("  validation-selfplay%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                            ema != null ? " (ema)" : "", sv.loss(), sv.tokenAcc(), sv.actionAcc(), sv.firstAcc());
+                                    csv.printf("%d,%d,val_selfplay,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, sv.loss(),
+                                            sv.tokenAcc(), sv.actionAcc(), sv.firstAcc());
                                 }
                             }
                             csv.flush();
@@ -319,6 +449,11 @@ public final class BcTrain {
                             if (ema != null) {
                                 ema.save(out, b);
                                 System.out.println("  saved " + out.resolve(String.format("bc-ema-%04d.params", b)));
+                            }
+                            if (valModel != null) {
+                                valModel.setProperty("Epoch", String.valueOf(b));
+                                valModel.save(out, "val");
+                                System.out.println("  saved " + out.resolve(String.format("val-%04d.params", b)));
                             }
                             System.out.println("  loader: " + loader.filterReport());
                             lastLog = System.nanoTime();
@@ -461,6 +596,8 @@ public final class BcTrain {
 
     private static final class Metrics {
         double lossSum, tokens, correct, actions, actionsOk, firstOk;
+        double valueLossSum, valueCount;
+        double spWeightSum, spActiveSum, spTotalSum;
         long decisions;
 
         void add(float[] s) {
@@ -472,10 +609,24 @@ public final class BcTrain {
             firstOk += s[5];
         }
 
+        void addValue(float[] s) {
+            valueLossSum += s[0];
+            valueCount += s[1];
+        }
+
+        void addSelfplay(float wSum, float actSum, float totSum) {
+            spWeightSum += wSum;
+            spActiveSum += actSum;
+            spTotalSum += totSum;
+        }
+
         double loss() { return lossSum / Math.max(tokens, 1); }
         double tokenAcc() { return correct / Math.max(tokens, 1); }
         double actionAcc() { return actionsOk / Math.max(actions, 1); }
         double firstAcc() { return firstOk / Math.max(actions, 1); }
+        double valueLoss() { return valueLossSum / Math.max(valueCount, 1); }
+        double spMeanWeight() { return spWeightSum / Math.max(spTotalSum, 1); }
+        double spActivePct() { return 100.0 * spActiveSum / Math.max(spTotalSum, 1); }
     }
 
     /**

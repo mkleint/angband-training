@@ -13,6 +13,8 @@ import angband.training.gear.GearFeatureEncoder;
 import angband.training.gear.GearProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
+import angband.training.rl.RlSidecar;
+import angband.training.rl.TrajectoryScorer;
 import angband.training.store.StoreController;
 import angband.training.store.StoreScreen;
 
@@ -167,36 +169,28 @@ public final class BcPlay {
         }
     }
 
-    /** Configuration for On-Policy Expert-Recovery Burst DAgger rollout collection. */
-    record DaggerConfig(
+    /** Configuration for Phase 4B outcome-weighted self-play (ReST / AWR) rollout collection. */
+    public record SelfPlayConfig(
             Path traceDir,
             long targetDecisions,
-            int burstLen,
-            int burstMax,
-            double probeProb,
-            int burstCooldown,
-            int unstickAfter,
-            int maxRecordsPerGame,
-            double[] temperatures,
-            boolean recordPrompts,
-            int contextSteps) {}
+            double[] temperatures) {}
 
-    static void runDagger(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
+    public static void runSelfPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int maxGames, int parallel, int maxActions, int stuck, int escapeAfter,
             int record, int recordScreens, boolean fixed, boolean autoStudy, long seed,
-            DaggerConfig dagger) throws Exception {
+            SelfPlayConfig selfPlay) throws Exception {
         new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, maxGames, parallel,
-                maxActions, stuck, escapeAfter, dagger.temperatures()[0], record, recordScreens,
-                fixed, autoStudy, seed, dagger).run();
+                maxActions, stuck, escapeAfter, selfPlay.temperatures()[0], record, recordScreens,
+                fixed, autoStudy, seed, selfPlay).run();
     }
 
     /** Loads a run directory's latest checkpoint (preferring bc-ema-*.params), or a given .params file. */
-    static Model loadModel(Path path, Device dev) throws Exception {
+    public static Model loadModel(Path path, Device dev) throws Exception {
         return loadModel(path, dev, false);
     }
 
-    static Model loadModel(Path path, Device dev, boolean rawWeights) throws Exception {
+    public static Model loadModel(Path path, Device dev, boolean rawWeights) throws Exception {
         Model model = Model.newInstance("bc", dev);
         model.setBlock(new BcPolicyV2());
         String prefix;
@@ -234,8 +228,8 @@ public final class BcPlay {
     private final double temperature;
     private final boolean fixed, autoStudy;
     private final long seed;
-    private final DaggerConfig dagger;
-    private final DaggerStats daggerStats;
+    private final SelfPlayConfig selfPlay;
+    private final SelfPlayStats selfPlayStats;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
@@ -243,7 +237,7 @@ public final class BcPlay {
     private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
-            int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger) {
+            int recordScreens, boolean fixed, boolean autoStudy, long seed, SelfPlayConfig selfPlay) {
         this.model = model;
         this.policy = (BcPolicyV2) model.getBlock();
         this.gear = gear;
@@ -264,8 +258,8 @@ public final class BcPlay {
         this.fixed = fixed;
         this.autoStudy = autoStudy;
         this.seed = seed;
-        this.dagger = dagger;
-        this.daggerStats = dagger != null ? new DaggerStats() : null;
+        this.selfPlay = selfPlay;
+        this.selfPlayStats = selfPlay != null ? new SelfPlayStats() : null;
     }
 
     /** Deterministic per-game 64-bit seed (SplitMix64) so game N is paired across configs regardless of slot scheduling. */
@@ -276,92 +270,40 @@ public final class BcPlay {
         return x ^ (x >>> 31);
     }
 
-    record BurstRec(long life, Snapshot snap, int[] keys, int qdir) {}
-
-    private enum BurstTrigger { DANGER, STUCK, OSCILLATE, PROBE }
-
     /** One game slot: an Angband process and the game currently played in it. */
     private final class Slot {
         final AngbandEnv env;
         final ObservationEncoder.StepState stepState = new ObservationEncoder.StepState();
         final TraceWriter writer;
+        final RlSidecar.Writer rlwWriter;
         long life = -1;
-        boolean inDanger;
         Game game;
         Snapshot screen;
         boolean reset = true;
-        int burstRemaining;
-        int burstMaxRemaining;
-        boolean burstIsStart;
-        boolean burstWasDanger;
-        BurstTrigger burstTrigger;
-        int burstCooldown;
-        int dangerCooldown;
-        int oscCooldown;
-        int gameDaggerRecords;
-        final int[] recentMoveDirs = new int[6];
-        int recentMovePos;
-        int recentMoveCount;
-        final ArrayDeque<Snapshot> contextRing = new ArrayDeque<>();
-        final List<Snapshot> burstContext = new ArrayList<>();
-        final List<BurstRec> burstBuf = new ArrayList<>();
+        AngbandEnv.Telemetry lastTelemetry = AngbandEnv.Telemetry.EMPTY;
+        int lastTelemetryTurn = Integer.MIN_VALUE;
+        final List<TrajectoryScorer.StepMeta> gameSteps = new ArrayList<>();
 
         Slot(int i) throws IOException {
-            env = new AngbandEnv(angband, (dagger != null ? "dg" : "bc") + i, fixed, true, true);
-            writer = dagger != null
-                    ? new TraceWriter(dagger.traceDir().resolve(String.format("worker-%02d.btr.zst", i)))
-                    : null;
-        }
-
-        void resetBurstState() {
-            burstRemaining = 0;
-            burstMaxRemaining = 0;
-            burstIsStart = false;
-            burstWasDanger = false;
-            burstTrigger = null;
-            burstCooldown = 0;
-            dangerCooldown = 0;
-            oscCooldown = 0;
-            gameDaggerRecords = 0;
-            clearRecentMoves();
-            contextRing.clear();
-            burstContext.clear();
-            burstBuf.clear();
-        }
-
-        void recordContext(Snapshot snap, int maxSteps) {
-            if (maxSteps <= 0 || snap == null) return;
-            contextRing.addLast(snap);
-            while (contextRing.size() > maxSteps) contextRing.removeFirst();
-        }
-
-        void clearRecentMoves() {
-            Arrays.fill(recentMoveDirs, 0);
-            recentMovePos = 0;
-            recentMoveCount = 0;
-        }
-
-        void recordStudentMove(int[] action) {
-            int dir = (action != null && action.length == 1 && action[0] >= '1' && action[0] <= '9' && action[0] != '5')
-                    ? (action[0] - '0') : 0;
-            recentMoveDirs[recentMovePos] = dir;
-            recentMovePos = (recentMovePos + 1) % recentMoveDirs.length;
-            if (recentMoveCount < recentMoveDirs.length) recentMoveCount++;
-        }
-
-        /** True if the student's recent moves contain >= 3 immediate opposite-direction reversals (e.g. 4<->6, 1<->9). */
-        boolean isOscillating() {
-            if (recentMoveCount < 4) return false;
-            int n = recentMoveCount;
-            int start = (recentMovePos - n + recentMoveDirs.length) % recentMoveDirs.length;
-            int reversals = 0;
-            int prev = recentMoveDirs[start];
-            for (int k = 1; k < n; k++) {
-                int cur = recentMoveDirs[(start + k) % recentMoveDirs.length];
-                if (prev != 0 && cur != 0 && prev + cur == 10) reversals++;
-                prev = cur;
+            env = new AngbandEnv(angband, (selfPlay != null ? "sp" : "bc") + i, fixed, true, true);
+            if (selfPlay != null) {
+                Path tracePath = selfPlay.traceDir().resolve(String.format("worker-%02d.btr.zst", i));
+                writer = new TraceWriter(tracePath);
+                rlwWriter = new RlSidecar.Writer(RlSidecar.forTrace(tracePath));
+            } else {
+                writer = null;
+                rlwWriter = null;
             }
-            return reversals >= 3;
+        }
+
+        AngbandEnv.Telemetry refreshTelemetry() throws IOException {
+            if (screen == null || screen.isDead()) return lastTelemetry;
+            int turn = screen.stat(Snapshot.TURN);
+            if (turn != lastTelemetryTurn) {
+                lastTelemetry = env.queryTelemetry();
+                lastTelemetryTurn = turn;
+            }
+            return lastTelemetry;
         }
     }
 
@@ -380,11 +322,11 @@ public final class BcPlay {
             NDArray h = stateManager.zeros(new Shape(parallel, BcPolicyV2.HIDDEN));
             NDArray c = stateManager.zeros(new Shape(parallel, BcPolicyV2.HIDDEN));
             while (Arrays.stream(slots).anyMatch(s -> s.game != null)) {
-                if (dagger != null && daggerStats.recordsWritten.get() >= dagger.targetDecisions()) {
+                if (selfPlay != null && selfPlayStats.recordsWritten.get() >= selfPlay.targetDecisions()) {
                     for (Slot s : slots) {
-                        flushBurst(s);
                         if (s.game != null && s.game.outcome == null) {
                             s.game.outcome = "target";
+                            finishSelfPlayGame(s);
                             s.game.finish();
                             synchronized (finished) {
                                 finished.add(s.game);
@@ -402,7 +344,7 @@ public final class BcPlay {
                     for (int i = 0; i < parallel; i++) {
                         boolean reset = slots[i].reset || slots[i].game == null;
                         if (reset) slots[i].stepState.reset();
-                        slots[i].inDanger = ObservationEncoder.encode(slots[i].screen, slots[i].stepState, reset, b, i);
+                        ObservationEncoder.encode(slots[i].screen, slots[i].stepState, reset, b, i);
                         b.reset[i] = reset ? 1 : 0;
                         slots[i].reset = false;
                     }
@@ -423,7 +365,7 @@ public final class BcPlay {
 
                 for (Slot s : slots) {
                     if (s.game != null && s.game.outcome != null) {
-                        if (dagger != null) flushBurst(s);
+                        if (selfPlay != null) finishSelfPlayGame(s);
                         s.game.finish();
                         synchronized (finished) {
                             finished.add(s.game);
@@ -435,7 +377,7 @@ public final class BcPlay {
                     }
                 }
                 List<Slot> idle = new ArrayList<>();
-                boolean moreNeeded = dagger == null || daggerStats.recordsWritten.get() < dagger.targetDecisions();
+                boolean moreNeeded = selfPlay == null || selfPlayStats.recordsWritten.get() < selfPlay.targetDecisions();
                 for (Slot s : slots) if (s.game == null && started < games && moreNeeded) idle.add(s);
                 if (!idle.isEmpty()) parallelFor(pool, idle.toArray(new Slot[0]), s -> startGame(s));
 
@@ -443,16 +385,14 @@ public final class BcPlay {
                 if (now - lastReport > 30_000_000_000L) {
                     long total = Arrays.stream(slots).filter(s -> s.game != null).mapToLong(s -> s.game.actions).sum()
                             + finished.stream().mapToLong(g -> g.actions).sum();
-                    if (dagger != null) {
-                        long rec = daggerStats.recordsWritten.get();
-                        System.out.printf("  %s  %,d / %,d DAgger records (%.1f%%), %d games done, %,.0f rec/s, bursts %,d (D:%d S:%d O:%d P:%d), entry-agree %.1f%% (danger %.1f%%)%n",
-                                elapsed(now - start), rec, dagger.targetDecisions(),
-                                100.0 * rec / Math.max(1, dagger.targetDecisions()),
+                    if (selfPlay != null) {
+                        long rec = selfPlayStats.recordsWritten.get();
+                        System.out.printf("  %s  %,d / %,d self-play steps (%.1f%%), %d games done, %,.0f steps/s, score %.2f, cdepth %.2f, retreats %d%n",
+                                elapsed(now - start), rec, selfPlay.targetDecisions(),
+                                100.0 * rec / Math.max(1, selfPlay.targetDecisions()),
                                 finished.size(), rec * 1e9 / (now - start),
-                                daggerStats.burstsFlushed.get(),
-                                daggerStats.burstsDanger.get(), daggerStats.burstsStuck.get(),
-                                daggerStats.burstsOscillate.get(), daggerStats.burstsProbe.get(),
-                                daggerStats.agreePct(), daggerStats.dangerAgreePct());
+                                selfPlayStats.meanScore(), selfPlayStats.meanConsolidatedDepth(),
+                                selfPlayStats.smartRetreats.get());
                     } else {
                         System.out.printf("  %s  %d/%d games done, %,d actions, %,.0f actions/s%n", elapsed(now - start),
                                 finished.size(), games, total, total * 1e9 / (now - start));
@@ -464,6 +404,13 @@ public final class BcPlay {
             pool.shutdownNow();
             for (Slot s : slots) {
                 if (s != null) {
+                    if (s.rlwWriter != null) {
+                        try {
+                            s.rlwWriter.close();
+                        } catch (IOException e) {
+                            System.err.println("error closing " + s.rlwWriter.path() + ": " + e.getMessage());
+                        }
+                    }
                     if (s.writer != null) {
                         try {
                             s.writer.close();
@@ -479,12 +426,12 @@ public final class BcPlay {
         String summary = summary(dur);
         System.out.print(summary);
         Files.writeString(out.resolve("summary.txt"), summary);
-        if (dagger != null) {
-            String dReport = daggerStats.report(dur);
-            System.out.print(dReport);
-            Files.writeString(out.resolve("dagger-stats.txt"), dReport);
-            if (!out.toAbsolutePath().equals(dagger.traceDir().toAbsolutePath())) {
-                Files.writeString(dagger.traceDir().resolve("dagger-stats.txt"), dReport);
+        if (selfPlay != null) {
+            String spReport = selfPlayStats.report(dur);
+            System.out.print(spReport);
+            Files.writeString(out.resolve("selfplay-stats.txt"), spReport);
+            if (!out.toAbsolutePath().equals(selfPlay.traceDir().toAbsolutePath())) {
+                Files.writeString(selfPlay.traceDir().resolve("selfplay-stats.txt"), spReport);
             }
         }
     }
@@ -502,15 +449,19 @@ public final class BcPlay {
         }
         try {
             long gSeed = gameSeed(seed, id);
-            double gameTemp = dagger != null
-                    ? dagger.temperatures()[(id - 1) % dagger.temperatures().length]
+            double gameTemp = selfPlay != null
+                    ? selfPlay.temperatures()[(id - 1) % selfPlay.temperatures().length]
                     : temperature;
             s.screen = s.env.reset(gSeed);
-            if (dagger != null) s.life++;
+            if (selfPlay != null) {
+                s.life++;
+                s.gameSteps.clear();
+                s.lastTelemetryTurn = Integer.MIN_VALUE;
+                s.refreshTelemetry();
+            }
             s.game = new Game(id, gSeed, gameTemp, s.screen, id <= record);
             s.reset = true;
             s.stepState.reset();
-            s.resetBurstState();
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -528,7 +479,7 @@ public final class BcPlay {
         ItemActions.Available[] avail = new ItemActions.Available[p];
         int[][] prefix = new int[p][maxLen];
         for (int i = 0; i < p; i++) {
-            done[i] = slots[i].game == null || (dagger != null && slots[i].burstRemaining > 0);
+            done[i] = slots[i].game == null;
             if (!done[i]) avail[i] = ItemActions.available(slots[i].screen);
         }
         for (int k = 0; k < maxLen; k++) {
@@ -626,173 +577,17 @@ public final class BcPlay {
         if (g == null) return;
         Snapshot preScreen = s.screen;
         if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
-            if (dagger != null) {
-                flushBurst(s);
-                s.contextRing.clear();
-            }
             try {
                 handleStore(s);
                 if (autoStudy && !s.screen.isDead()) study(s);
                 if (autoWield && !s.screen.isDead()) autoWield(s);
+                if (selfPlay != null && !s.screen.isDead()) s.refreshTelemetry();
             } catch (IOException e) {
                 g.outcome = "crashed";
                 g.cause = e.getMessage();
             }
             s.stepState.update(preScreen);
             return;
-        }
-        if (dagger != null && !s.screen.isDead()) {
-            int depth = preScreen.stat(Snapshot.DEPTH);
-            boolean inTownOrStore = depth <= 0 || StoreScreen.isRealStore(preScreen) || isHome(preScreen);
-            if (inTownOrStore) {
-                flushBurst(s);
-                s.contextRing.clear();
-                if (dagger.unstickAfter() > 0 && g.frozen >= dagger.unstickAfter()) {
-                    try {
-                        AngbandEnv.OracleResult or = s.env.queryOracle(true);
-                        if (or.isOk() || (or.status() == AngbandEnv.OracleStatus.PROMPT && or.keys().length > 0)) {
-                            daggerStats.townUnsticks.incrementAndGet();
-                            g.before(s.screen, "[oracle-town-unstick] " + ActionCodec.describe(or.keys()));
-                            sendBorg(s, g, or.keys(), or.queuedDirection());
-                            g.after(s.screen);
-                            if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
-                            if (autoStudy && !s.screen.isDead()) study(s);
-                            if (autoWield && !s.screen.isDead()) autoWield(s);
-                            s.stepState.update(preScreen);
-                            updateOutcome(s, g);
-                            return;
-                        }
-                    } catch (IOException e) {
-                        g.outcome = "crashed";
-                        g.cause = e.getMessage();
-                        return;
-                    }
-                }
-            } else {
-                if (s.burstRemaining == 0) {
-                    s.recordStudentMove(action);
-                    BurstTrigger trigger = null;
-                    if (dagger.unstickAfter() > 0 && g.frozen >= dagger.unstickAfter()) {
-                        trigger = BurstTrigger.STUCK;
-                    } else if (s.inDanger && s.dangerCooldown == 0) {
-                        trigger = BurstTrigger.DANGER;
-                    } else if (s.oscCooldown == 0 && s.isOscillating()) {
-                        trigger = BurstTrigger.OSCILLATE;
-                    } else if (s.burstCooldown == 0 && dagger.probeProb() > 0
-                            && g.rng.nextDouble() < dagger.probeProb()) {
-                        trigger = BurstTrigger.PROBE;
-                    }
-                    if (trigger != null) {
-                        s.burstTrigger = trigger;
-                        s.burstRemaining = dagger.burstLen();
-                        s.burstMaxRemaining = Math.max(dagger.burstLen(), dagger.burstMax());
-                        s.burstIsStart = true;
-                        s.burstWasDanger = s.inDanger || trigger == BurstTrigger.DANGER;
-                        s.burstContext.clear();
-                        s.burstContext.addAll(s.contextRing);
-                        s.contextRing.clear();
-                        s.clearRecentMoves();
-                        switch (trigger) {
-                            case DANGER -> daggerStats.burstsDanger.incrementAndGet();
-                            case STUCK -> daggerStats.burstsStuck.incrementAndGet();
-                            case OSCILLATE -> daggerStats.burstsOscillate.incrementAndGet();
-                            case PROBE -> daggerStats.burstsProbe.incrementAndGet();
-                        }
-                    } else {
-                        s.recordContext(preScreen, dagger.contextSteps());
-                        if (s.burstCooldown > 0) s.burstCooldown--;
-                        if (s.dangerCooldown > 0) s.dangerCooldown--;
-                        if (s.oscCooldown > 0) s.oscCooldown--;
-                    }
-                }
-                if (s.burstRemaining > 0) {
-                    try {
-                        boolean wasStart = s.burstIsStart;
-                        AngbandEnv.OracleResult or = s.env.queryOracle(wasStart);
-                        s.burstIsStart = false;
-                        switch (or.status()) {
-                            case OK -> daggerStats.oracleOk.incrementAndGet();
-                            case PROMPT -> daggerStats.oraclePrompt.incrementAndGet();
-                            case SKIP -> daggerStats.oracleSkip.incrementAndGet();
-                        }
-                        if (wasStart && or.isOk() && action.length > 0) {
-                            boolean agree = actionsAgree(preScreen, action, or.keys(), or.queuedDirection());
-                            daggerStats.studentTotal.incrementAndGet();
-                            if (agree) daggerStats.studentAgree.incrementAndGet();
-                            if (s.inDanger) {
-                                daggerStats.dangerTotal.incrementAndGet();
-                                if (agree) daggerStats.dangerAgree.incrementAndGet();
-                            }
-                        }
-                        boolean canExec = or.isOk()
-                                || (or.status() == AngbandEnv.OracleStatus.PROMPT && or.keys().length > 0);
-                        if (canExec) {
-                            boolean skipGear = gear != null && or.isOk() && isGearMgmtCommand(or.keys());
-                            if (skipGear) {
-                                daggerStats.gearSkipped.incrementAndGet();
-                            }
-                            boolean skipHousekeeping = or.isOk() && isBorgHousekeeping(or.keys());
-                            if (skipHousekeeping) {
-                                daggerStats.housekeepingSkipped.incrementAndGet();
-                            }
-                            // Only record ESCAPE on PROMPT when --record-prompts is enabled (never single-key 'y').
-                            boolean recordPromptEsc = dagger.recordPrompts()
-                                    && or.status() == AngbandEnv.OracleStatus.PROMPT
-                                    && or.keys().length == 1 && or.keys()[0] == Keys.ESCAPE;
-                            boolean recordThis = !skipGear && !skipHousekeeping && !isEscapeSpam(or.keys())
-                                    && (or.isOk() || recordPromptEsc);
-                            if (recordThis) {
-                                s.burstBuf.add(new BurstRec(s.life, preScreen,
-                                        ItemActions.stripNoRepeat(or.keys()),
-                                        or.isOk() ? or.queuedDirection() : 0));
-                            } else {
-                                // Break sequence cleanly so an unrecorded executed action never causes a silent state jump.
-                                flushBurstRecords(s);
-                            }
-                            String tag = "[oracle-" + s.burstTrigger.name().toLowerCase() + "] ";
-                            g.before(s.screen, tag + ActionCodec.describe(or.keys()));
-                            sendBorg(s, g, or.keys(), or.isOk() ? or.queuedDirection() : 0);
-                            g.after(s.screen);
-                            s.stepState.update(preScreen);
-                            s.burstRemaining--;
-                            s.burstMaxRemaining--;
-                            if (s.burstRemaining == 0 && s.burstTrigger == BurstTrigger.DANGER
-                                    && s.burstMaxRemaining > 0 && !s.screen.isDead() && isInDanger(s.screen)) {
-                                s.burstRemaining = 1;
-                            }
-                            boolean capReached = dagger.maxRecordsPerGame() > 0
-                                    && (s.gameDaggerRecords + s.burstBuf.size()) >= dagger.maxRecordsPerGame();
-                            boolean ended = s.burstRemaining <= 0 || capReached || s.screen.isDead()
-                                    || s.screen.stat(Snapshot.DEPTH) <= 0
-                                    || StoreScreen.isRealStore(s.screen) || isHome(s.screen);
-                            if (ended) {
-                                flushBurst(s);
-                                s.contextRing.clear();
-                                if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) {
-                                    handleStore(s);
-                                }
-                                if (autoStudy && !s.screen.isDead()) study(s);
-                                if (autoWield && !s.screen.isDead()) autoWield(s);
-                            }
-                            updateOutcome(s, g);
-                            return;
-                        } else {
-                            flushBurst(s);
-                            s.contextRing.clear();
-                            if (action.length == 0) {
-                                s.stepState.update(preScreen);
-                                return;
-                            }
-                        }
-                    } catch (IOException e) {
-                        flushBurst(s);
-                        s.contextRing.clear();
-                        g.outcome = "crashed";
-                        g.cause = e.getMessage();
-                        return;
-                    }
-                }
-            }
         }
         if (action.length == 0) {
             s.stepState.update(preScreen);
@@ -806,12 +601,14 @@ public final class BcPlay {
         int[] keys = resolved.keys();
         if (Arrays.stream(action).anyMatch(ItemActions::isItem)) g.itemActions++;
         String gearNote = null;
+        boolean gearBlocked = false;
         if (gear != null && resolved.ok()) {
             GearAdjust adj = adjustGearAction(s.screen, action, keys, g);
             if (adj != null) {
                 keys = adj.keys;
                 gearNote = adj.note;
                 if (adj.blocked) {
+                    gearBlocked = true;
                     g.gearBlocked++;
                     g.recordGearBlock(s.screen.stat(Snapshot.TURN), adj.blockedCmd);
                 } else if (adj.repicked) {
@@ -832,13 +629,27 @@ public final class BcPlay {
             g.note("substitute: " + resolved.note());
         }
         try {
+            AngbandEnv.Telemetry preTel = selfPlay != null ? s.refreshTelemetry() : null;
             int turnBefore = s.screen.stat(Snapshot.TURN);
-            send(s, g, keys);
+            SentAction sent = send(s, g, keys);
             if (isTunnelCommand(keys) && !s.screen.isDead() && s.screen.stat(Snapshot.TURN) == turnBefore) {
                 boolean permRock = s.screen.row(0).toLowerCase().contains("permanent rock");
                 g.recordTurnlessTunnel(turnBefore, permRock);
             }
             g.after(s.screen);
+            boolean frozenStep = !s.screen.isDead() && s.screen.stat(Snapshot.TURN) == turnBefore;
+            int frozenStreak = g.frozen;
+            if (selfPlay != null) {
+                boolean actionValid = resolved.ok() && !gearBlocked && !frozenStep && sent.baseKeys().length > 0;
+                long recSeq = actionValid
+                        ? s.writer.write(s.life, preScreen, sent.baseKeys(), sent.qdir())
+                        : s.writer.writeContext(s.life, preScreen);
+                if (recSeq >= 0) {
+                    s.gameSteps.add(TrajectoryScorer.capture(recSeq, preScreen, preTel,
+                            actionValid, frozenStep, frozenStreak));
+                    selfPlayStats.recordsWritten.incrementAndGet();
+                }
+            }
             if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
                 s.screen = s.env.step(Keys.ESCAPE);
                 g.escapes++;
@@ -847,6 +658,7 @@ public final class BcPlay {
             if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
             if (autoStudy && !s.screen.isDead()) study(s);
             if (autoWield && !s.screen.isDead()) autoWield(s);
+            if (selfPlay != null && !s.screen.isDead()) s.refreshTelemetry();
         } catch (IOException e) {
             g.outcome = "crashed";
             g.cause = e.getMessage();
@@ -865,147 +677,32 @@ public final class BcPlay {
             g.cause = "no game time for " + g.frozen + " actions";
         } else if (g.actions >= maxActions) {
             g.outcome = "limit";
-        } else if (dagger != null && dagger.maxRecordsPerGame() > 0 && s.gameDaggerRecords >= dagger.maxRecordsPerGame()) {
-            g.outcome = "cap";
         }
     }
 
-    /** Ends an active DAgger burst and flushes its on-policy Borg records with a sequence reset gap. */
-    private void flushBurst(Slot s) {
-        if (s.burstRemaining > 0 || s.burstTrigger != null) {
-            s.burstRemaining = 0;
-            s.burstMaxRemaining = 0;
-            s.burstIsStart = false;
-            if (dagger != null) {
-                s.burstCooldown = dagger.burstCooldown();
-                if (s.burstTrigger == BurstTrigger.DANGER) {
-                    s.dangerCooldown = Math.max(8, dagger.burstCooldown() / 2);
-                } else if (s.burstTrigger == BurstTrigger.OSCILLATE) {
-                    s.oscCooldown = Math.max(40, dagger.burstCooldown() * 2);
-                }
-            }
-            s.burstTrigger = null;
-        }
-        flushBurstRecords(s);
-    }
-
-    /**
-     * Filters and writes the buffered burst segment (plus any preceding student LSTM warm-up
-     * context frames) with an explicit sequence reset gap, without ending an active burst.
-     */
-    private void flushBurstRecords(Slot s) {
-        if (s.burstBuf.isEmpty()) {
-            s.burstContext.clear();
+    /** Scores a completed self-play game and appends its aligned per-step RL sidecar records. */
+    private void finishSelfPlayGame(Slot s) throws IOException {
+        if (s.rlwWriter == null || s.gameSteps.isEmpty()) {
+            s.gameSteps.clear();
             return;
         }
-        // Drop trivial 1-step non-danger '<' exits from L1 back to Town (Borg town-prep bias).
-        boolean dropTrivialClimb = s.burstBuf.size() == 1
-                && !s.burstWasDanger
-                && s.burstBuf.get(0).snap().stat(Snapshot.DEPTH) == 1
-                && s.burstBuf.get(0).keys().length == 1
-                && s.burstBuf.get(0).keys()[0] == '<';
-        if (dropTrivialClimb) {
-            daggerStats.burstsDropped.incrementAndGet();
-            s.burstBuf.clear();
-            s.burstContext.clear();
-            return;
+        String outcome = s.game != null && s.game.outcome != null ? s.game.outcome : "target";
+        TrajectoryScorer.ScoredTrajectory scored = TrajectoryScorer.score(s.gameSteps, outcome);
+        float[] rw = scored.restWeights();
+        float[] ret = scored.mcReturns();
+        long positiveSteps = 0;
+        for (int k = 0; k < s.gameSteps.size(); k++) {
+            s.rlwWriter.write(s.gameSteps.get(k).seq(), rw[k], ret[k]);
+            if (rw[k] > 0f) positiveSteps++;
         }
-        // Drop bursts where the Borg itself got stuck oscillating back-and-forth (e.g. 2<->8).
-        if (isOscillatingBurst(s.burstBuf)) {
-            daggerStats.burstsDroppedOsc.incrementAndGet();
-            if (dagger != null) {
-                s.oscCooldown = Math.max(s.oscCooldown, 60);
-                s.burstCooldown = Math.max(s.burstCooldown, 40);
-            }
-            s.burstBuf.clear();
-            s.burstContext.clear();
-            return;
-        }
-        // Drop bursts dominated by futile granite/permanent-rock tunneling.
-        if (isTunnelSpamBurst(s.burstBuf)) {
-            daggerStats.burstsDroppedTunnel.incrementAndGet();
-            if (dagger != null) {
-                s.burstCooldown = Math.max(s.burstCooldown, 40);
-            }
-            s.burstBuf.clear();
-            s.burstContext.clear();
-            return;
-        }
-        try {
-            // Advance seq by 100 (> BatchLoader.SEQ_RESET_GAP) so LSTM resets cleanly at segment start.
-            s.writer.advanceSeq(100);
-            long life = s.burstBuf.get(0).life();
-            for (Snapshot ctxSnap : s.burstContext) {
-                s.writer.writeContext(life, ctxSnap);
-                daggerStats.contextWritten.incrementAndGet();
-            }
-            for (BurstRec rec : s.burstBuf) {
-                s.writer.write(rec.life(), rec.snap(), rec.keys(), rec.qdir());
-                s.gameDaggerRecords++;
-                daggerStats.recordsWritten.incrementAndGet();
-            }
-            daggerStats.burstsFlushed.incrementAndGet();
-        } catch (IOException e) {
-            if (s.game != null) {
-                s.game.outcome = "crashed";
-                s.game.cause = e.getMessage();
-            }
-        } finally {
-            s.burstBuf.clear();
-            s.burstContext.clear();
-        }
-    }
+        s.rlwWriter.flush();
 
-    /** True if a burst's Borg moves contain pathological back-and-forth oscillation (e.g. 2<->8 bounce). */
-    static boolean isOscillatingBurst(List<BurstRec> buf) {
-        int totalMoves = 0, oppMoves = 0, prevDir = 0;
-        for (BurstRec rec : buf) {
-            int[] k = rec.keys();
-            if (k.length == 1 && k[0] >= '1' && k[0] <= '9' && k[0] != '5') {
-                int d = k[0] - '0';
-                totalMoves++;
-                if (prevDir != 0 && d + prevDir == 10) oppMoves++;
-                prevDir = d;
-            } else {
-                prevDir = 0;
-            }
+        int maxUniques = 0;
+        for (TrajectoryScorer.StepMeta sm : s.gameSteps) {
+            if (sm.telemetry().uniquesKilled() > maxUniques) maxUniques = sm.telemetry().uniquesKilled();
         }
-        return oppMoves >= 4 && (oppMoves * 4 >= totalMoves);
-    }
-
-    /** True if a burst contains futile or excessive tunneling (e.g. chipping granite/permanent rock). */
-    static boolean isTunnelSpamBurst(List<BurstRec> buf) {
-        int tunnelCmds = 0, futileMsgs = 0;
-        for (BurstRec rec : buf) {
-            if (isTunnelCommand(rec.keys())) tunnelCmds++;
-            String r0 = rec.snap().row(0).toLowerCase();
-            if (r0.contains("chip away futilely") || r0.contains("permanent rock")) futileMsgs++;
-        }
-        return futileMsgs >= 2 || tunnelCmds >= 6 || (tunnelCmds >= 4 && tunnelCmds * 3 >= buf.size());
-    }
-
-    static boolean isHome(Snapshot s) {
-        for (int y = 0; y < 5; y++) {
-            String row = s.row(y);
-            if (row.contains("Your Home") || row.contains("Home Inventory")) return true;
-        }
-        return false;
-    }
-
-    static boolean isEscapeSpam(int[] keys) {
-        if (keys.length < 2) return false;
-        for (int k : keys) {
-            if (k != Keys.ESCAPE) return false;
-        }
-        return true;
-    }
-
-    /** True if the action starts with a manual gear-management command ('w' wield or 't' take off). */
-    static boolean isGearMgmtCommand(int[] keys) {
-        if (keys == null) return false;
-        int i = 0;
-        while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
-        return i < keys.length && (keys[i] == 'w' || keys[i] == 't');
+        selfPlayStats.recordGame(scored, positiveSteps, maxUniques);
+        s.gameSteps.clear();
     }
 
     /** True if the action starts with a tunnel command ('T'). */
@@ -1016,34 +713,7 @@ public final class BcPlay {
         return i < keys.length && keys[i] == 'T';
     }
 
-    /**
-     * True for Borg-internal ignore/uninscribe housekeeping ({@code k-aa}, {@code }...}, or
-     * {@code {...borg ignore...}}) that adds noise to DAgger student policies.
-     */
-    static boolean isBorgHousekeeping(int[] keys) {
-        if (keys == null) return false;
-        int i = 0;
-        while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
-        if (i >= keys.length) return false;
-        int k = keys[i];
-        if (k == 'k' || k == '}') return true;
-        if (k == '{') {
-            StringBuilder sb = new StringBuilder(keys.length - i);
-            for (int j = i; j < keys.length; j++) {
-                if (keys[j] >= 0x20 && keys[j] <= 0x7E) sb.append((char) keys[j]);
-            }
-            String s = sb.toString();
-            return s.contains("borg ignore") || s.contains("org ignore");
-        }
-        return false;
-    }
-
-    private static boolean isInDanger(Snapshot s) {
-        int mhp = s.stat(Snapshot.MHP);
-        int chp = s.stat(Snapshot.CHP);
-        if (mhp > 0 && chp * 2 < mhp) return true;
-        return StatusParser.parse(s, new float[StatusParser.COUNT], 0);
-    }
+    private record SentAction(int[] baseKeys, int qdir) {}
 
     /**
      * Sends an action's keys. The direction digit at the end goes only if the game asks for one
@@ -1051,7 +721,8 @@ public final class BcPlay {
      * opened its list of throwing weapons, which has its own letters, '/' switches to the
      * inventory first so the letter picks the item the action names.
      */
-    private void send(Slot s, Game g, int[] keys) throws IOException {
+    private SentAction send(Slot s, Game g, int[] keys) throws IOException {
+        int[] origKeys = keys;
         int split = throwLetter(keys);
         if (split > 0) {
             s.screen = s.env.step(Arrays.copyOf(keys, split));
@@ -1064,104 +735,73 @@ public final class BcPlay {
         int last = keys.length > 0 ? keys[keys.length - 1] : 0;
         if (keys.length >= 2 && last >= '1' && last <= '9') {
             s.screen = s.env.step(Arrays.copyOf(keys, keys.length - 1));
+            int[] base = Arrays.copyOf(origKeys, origKeys.length - 1);
             if (asksDirection(s.screen)) {
                 s.screen = s.env.step(last);
                 g.directionsSent++;
+                return new SentAction(base, last);
             } else {
                 g.directionsDropped++;
                 g.note("direction " + (char) last + " not asked for; screen top: " + s.screen.row(0).strip());
+                return new SentAction(base, 0);
             }
         } else if (keys.length > 0) {
             s.screen = s.env.step(keys);
         }
+        return new SentAction(origKeys, 0);
     }
 
-    /** Sends raw Borg oracle keys and (if asked) its queued direction. */
-    private void sendBorg(Slot s, Game g, int[] keys, int qdir) throws IOException {
-        int split = throwLetter(keys);
-        if (split > 0) {
-            s.screen = s.env.step(Arrays.copyOf(keys, split));
-            if (s.screen.row(0).contains("Throwing items")) {
-                s.screen = s.env.step('/');
-                g.throwSwitches++;
-            }
-            keys = Arrays.copyOfRange(keys, split, keys.length);
-        }
-        if (keys.length > 0) {
-            s.screen = s.env.step(keys);
-        }
-        if (qdir != 0 && !s.screen.isDead() && asksDirection(s.screen)) {
-            s.screen = s.env.step(qdir);
-            g.directionsSent++;
-        }
-    }
-
-    /** True if the student's symbolic action matches the Borg oracle's symbolized action + queued dir. */
-    private static boolean actionsAgree(Snapshot snap, int[] studentSymbolic, int[] oracleKeys, int oracleQdir) {
-        int[] oracleSym = ItemActions.symbolize(snap, oracleKeys);
-        int[] sTok = new int[ActionCodec.MAX_LEN];
-        int[] oTok = new int[ActionCodec.MAX_LEN];
-        int sn = ActionCodec.encode(studentSymbolic, 0, sTok, 0);
-        int on = ActionCodec.encode(oracleSym, oracleQdir, oTok, 0);
-        if (sn <= 0 || on <= 0 || sn != on) return false;
-        for (int i = 0; i < sn; i++) {
-            if (sTok[i] != oTok[i]) return false;
-        }
-        return true;
-    }
-
-    /** Thread-safe telemetry for On-Policy Expert-Recovery Burst DAgger rollouts. */
-    private static final class DaggerStats {
-        final AtomicLong oracleOk = new AtomicLong();
-        final AtomicLong oraclePrompt = new AtomicLong();
-        final AtomicLong oracleSkip = new AtomicLong();
+    /** Thread-safe summary statistics for Phase 4B self-play rollout collection. */
+    private static final class SelfPlayStats {
         final AtomicLong recordsWritten = new AtomicLong();
-        final AtomicLong studentTotal = new AtomicLong();
-        final AtomicLong studentAgree = new AtomicLong();
-        final AtomicLong dangerTotal = new AtomicLong();
-        final AtomicLong dangerAgree = new AtomicLong();
-        final AtomicLong burstsDanger = new AtomicLong();
-        final AtomicLong burstsStuck = new AtomicLong();
-        final AtomicLong burstsOscillate = new AtomicLong();
-        final AtomicLong burstsProbe = new AtomicLong();
-        final AtomicLong burstsFlushed = new AtomicLong();
-        final AtomicLong burstsDropped = new AtomicLong();
-        final AtomicLong burstsDroppedOsc = new AtomicLong();
-        final AtomicLong burstsDroppedTunnel = new AtomicLong();
-        final AtomicLong townUnsticks = new AtomicLong();
-        final AtomicLong gearSkipped = new AtomicLong();
-        final AtomicLong housekeepingSkipped = new AtomicLong();
-        final AtomicLong contextWritten = new AtomicLong();
+        final AtomicLong gamesScored = new AtomicLong();
+        final AtomicLong eliteGames = new AtomicLong();
+        final AtomicLong positiveSteps = new AtomicLong();
+        final AtomicLong fatalMaskedSteps = new AtomicLong();
+        final AtomicLong smartRetreats = new AtomicLong();
+        final AtomicLong survivedDungeonVisits = new AtomicLong();
+        final AtomicLong totalConsolidatedDepth = new AtomicLong();
+        final AtomicLong totalUniquesKilled = new AtomicLong();
+        private double scoreSum;
 
-        double agreePct() {
-            return 100.0 * studentAgree.get() / Math.max(1L, studentTotal.get());
+        synchronized void recordGame(TrajectoryScorer.ScoredTrajectory scored, long posSteps, int uniques) {
+            gamesScored.incrementAndGet();
+            if (scored.elite()) eliteGames.incrementAndGet();
+            positiveSteps.addAndGet(posSteps);
+            fatalMaskedSteps.addAndGet(scored.fatalStepsMasked());
+            smartRetreats.addAndGet(scored.smartRetreats());
+            survivedDungeonVisits.addAndGet(scored.survivedDungeonVisits());
+            totalConsolidatedDepth.addAndGet(scored.consolidatedDepth());
+            totalUniquesKilled.addAndGet(uniques);
+            scoreSum += scored.totalScore();
         }
 
-        double dangerAgreePct() {
-            return 100.0 * dangerAgree.get() / Math.max(1L, dangerTotal.get());
+        synchronized double meanScore() {
+            return scoreSum / Math.max(1L, gamesScored.get());
+        }
+
+        double meanConsolidatedDepth() {
+            return totalConsolidatedDepth.get() / (double) Math.max(1L, gamesScored.get());
         }
 
         String report(long elapsedNanos) {
-            long ok = oracleOk.get(), pr = oraclePrompt.get(), sk = oracleSkip.get();
-            long tot = Math.max(1L, ok + pr + sk);
             long rec = recordsWritten.get();
-            long flushed = burstsFlushed.get();
-            double meanLen = rec / (double) Math.max(1L, flushed);
+            long g = gamesScored.get();
+            long el = eliteGames.get();
+            long pos = positiveSteps.get();
+            long fatal = fatalMaskedSteps.get();
             double rate = rec * 1e9 / Math.max(1L, elapsedNanos);
             return String.format("""
-                    DAgger burst-oracle stats:
-                      records written : %,d labeled + %,d context (%,.0f rec/s) across %,d flushed bursts (mean %.1f steps, %,d L1->town, %,d osc & %,d tunnel dropped, %,d gear w/t & %,d housekeeping skipped)
-                      burst triggers  : danger %,d, stuck %,d, oscillate %,d, probe %,d (town unsticks unrecorded: %,d)
-                      oracle status   : OK %,d (%.1f%%), PROMPT %,d (%.1f%%), SKIP %,d (%.1f%%)
-                      entry agreement : %.2f%% overall (%,d / %,d), %.2f%% in danger (%,d / %,d)
+                    Phase 4B self-play rollout stats:
+                      steps written     : %,d (%,.0f steps/s) across %,d scored games (%,d elite = %.1f%%)
+                      ReST active steps : %,d (%.1f%% positive weight), %,d fatal-floor masked (%.1f%%)
+                      progression       : mean score %.2f, mean consolidated depth %.2f, survived dungeon visits %,d
+                      tactics           : smart retreats %,d, uniques killed %,d
                     """,
-                    rec, contextWritten.get(), rate, flushed, meanLen,
-                    burstsDropped.get(), burstsDroppedOsc.get(), burstsDroppedTunnel.get(),
-                    gearSkipped.get(), housekeepingSkipped.get(),
-                    burstsDanger.get(), burstsStuck.get(), burstsOscillate.get(), burstsProbe.get(), townUnsticks.get(),
-                    ok, 100.0 * ok / tot, pr, 100.0 * pr / tot, sk, 100.0 * sk / tot,
-                    agreePct(), studentAgree.get(), studentTotal.get(),
-                    dangerAgreePct(), dangerAgree.get(), dangerTotal.get());
+                    rec, rate, g, el, 100.0 * el / Math.max(1L, g),
+                    pos, 100.0 * pos / Math.max(1L, rec), fatal, 100.0 * fatal / Math.max(1L, rec),
+                    meanScore(), meanConsolidatedDepth(), survivedDungeonVisits.get(),
+                    smartRetreats.get(), totalUniquesKilled.get());
         }
     }
 

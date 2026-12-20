@@ -4,6 +4,7 @@ import angband.training.Snapshot;
 import angband.training.TraceReader;
 import angband.training.TraceReader.Record;
 import angband.training.items.ItemActions;
+import angband.training.rl.RlSidecar;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -49,17 +50,17 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
     /** Sequence jump larger than this (from dropped frozen/loop runs) resets the LSTM state. */
     private static final long SEQ_RESET_GAP = 20;
 
-    private enum LaneKind { REGULAR, EARLY, DAGGER }
+    private enum LaneKind { REGULAR, EARLY, SELFPLAY }
 
     private final List<Path> files;
-    private final List<Path> daggerFiles;
-    private final int lanes, steps, maxFrozenRun, deathTail, earlyLanes, daggerLanes, earlyMaxLev, earlyMinDepth;
+    private final List<Path> selfplayFiles;
+    private final int lanes, steps, maxFrozenRun, deathTail, earlyLanes, selfplayLanes, earlyMaxLev, earlyMinDepth;
     private final boolean filterLoops;
     private final float nonMoveWeight, dangerMult;
     private final Random random;
     private final Deque<Path> queue = new ArrayDeque<>();
     private final Deque<Path> earlyQueue = new ArrayDeque<>();
-    private final Deque<Path> daggerQueue = new ArrayDeque<>();
+    private final Deque<Path> selfplayQueue = new ArrayDeque<>();
     private List<Path> earlyFiles = List.of();
     private java.util.Map<Path, List<LifeIndex.Entry>> qualifyingByFile = java.util.Map.of();
     private final Lane[] laneState;
@@ -71,7 +72,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
     private volatile boolean closed;
     private volatile int epoch;
     private volatile int totalLivesIndexed, qualifyingLivesIndexed;
-    private volatile long tooLong, records, earlyRecords, daggerRecords;
+    private volatile long tooLong, records, earlyRecords, selfplayRecords, selfplaySidecarHits;
 
     public BatchLoader(List<Path> files, int lanes, int steps, long seed) {
         this(files, lanes, steps, seed, DEFAULT_MAX_FROZEN_RUN, DEFAULT_DEATH_TAIL,
@@ -99,14 +100,14 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
                 filterLoops, earlyFrac, earlyMaxLev, earlyMinDepth, prefetch);
     }
 
-    public BatchLoader(List<Path> files, List<Path> daggerFiles, float daggerFrac, int lanes, int steps, long seed,
+    public BatchLoader(List<Path> files, List<Path> selfplayFiles, float selfplayFrac, int lanes, int steps, long seed,
             int maxFrozenRun, int deathTail, float nonMoveWeight, float dangerMult,
             boolean filterLoops, float earlyFrac, int earlyMaxLev, int earlyMinDepth, int prefetch) {
-        if (files.isEmpty() && (daggerFiles == null || daggerFiles.isEmpty())) {
+        if (files.isEmpty() && (selfplayFiles == null || selfplayFiles.isEmpty())) {
             throw new IllegalArgumentException("no trace files");
         }
         this.files = List.copyOf(files);
-        this.daggerFiles = daggerFiles == null ? List.of() : List.copyOf(daggerFiles);
+        this.selfplayFiles = selfplayFiles == null ? List.of() : List.copyOf(selfplayFiles);
         this.lanes = lanes;
         this.steps = steps;
         this.maxFrozenRun = maxFrozenRun;
@@ -115,18 +116,18 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         this.dangerMult = dangerMult;
         this.filterLoops = filterLoops;
 
-        int dl = 0;
-        if (!this.daggerFiles.isEmpty() && daggerFrac > 0f) {
-            if (this.files.isEmpty() || daggerFrac >= 1f) {
-                dl = lanes;
+        int sl = 0;
+        if (!this.selfplayFiles.isEmpty() && selfplayFrac > 0f) {
+            if (this.files.isEmpty() || selfplayFrac >= 1f) {
+                sl = lanes;
             } else {
-                dl = Math.round(lanes * Math.max(0f, Math.min(1f, daggerFrac)));
-                if (lanes > 1) dl = Math.max(1, Math.min(lanes - 1, dl));
+                sl = Math.round(lanes * Math.max(0f, Math.min(1f, selfplayFrac)));
+                if (lanes > 1) sl = Math.max(1, Math.min(lanes - 1, sl));
             }
         }
-        this.daggerLanes = dl;
+        this.selfplayLanes = sl;
 
-        int offlineLanes = lanes - dl;
+        int offlineLanes = lanes - sl;
         int el = 0;
         if (offlineLanes > 0 && earlyFrac > 0f) {
             el = Math.round(offlineLanes * Math.max(0f, Math.min(1f, earlyFrac)));
@@ -139,8 +140,8 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         this.random = new Random(seed);
         this.laneState = new Lane[lanes];
         for (int i = 0; i < lanes; i++) {
-            LaneKind kind = i < daggerLanes ? LaneKind.DAGGER
-                    : (i < daggerLanes + earlyLanes ? LaneKind.EARLY : LaneKind.REGULAR);
+            LaneKind kind = i < selfplayLanes ? LaneKind.SELFPLAY
+                    : (i < selfplayLanes + earlyLanes ? LaneKind.EARLY : LaneKind.REGULAR);
             laneState[i] = new Lane(kind);
         }
         this.ready = new ArrayBlockingQueue<>(prefetch);
@@ -214,8 +215,8 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         return earlyLanes;
     }
 
-    public int daggerLanes() {
-        return daggerLanes;
+    public int selfplayLanes() {
+        return selfplayLanes;
     }
 
     /** Frozen-turn, Borg-loop and death-tail filter counters; read while the producer runs, so approximate. */
@@ -238,10 +239,11 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
                     100.0 * earlyRecords / Math.max(1, records),
                     qualifyingLivesIndexed, totalLivesIndexed));
         }
-        if (daggerLanes > 0) {
-            sb.append(String.format("; dagger-lanes: %d/%d (%,d / %,d = %.1f%%, %d files)",
-                    daggerLanes, lanes, daggerRecords, records,
-                    100.0 * daggerRecords / Math.max(1, records), daggerFiles.size()));
+        if (selfplayLanes > 0) {
+            sb.append(String.format("; selfplay-lanes: %d/%d (%,d / %,d = %.1f%%, sidecar %.1f%%, %d files)",
+                    selfplayLanes, lanes, selfplayRecords, records,
+                    100.0 * selfplayRecords / Math.max(1, records),
+                    100.0 * selfplaySidecarHits / Math.max(1, selfplayRecords), selfplayFiles.size()));
         }
         return sb.toString();
     }
@@ -306,8 +308,8 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
                     first[i] = nextEarlyFile();
                     List<LifeIndex.Entry> ql = qualifyingByFile.get(first[i]);
                     earlyStartIdx[i] = ql.size() > 1 ? random.nextInt(ql.size()) : 0;
-                } else if (laneState[i].kind == LaneKind.DAGGER) {
-                    first[i] = nextDaggerFile();
+                } else if (laneState[i].kind == LaneKind.SELFPLAY) {
+                    first[i] = nextSelfplayFile();
                     long count = recordCount(first[i]);
                     skips[i] = count > 0 ? (long) (random.nextDouble() * count * 0.9) : 0;
                 } else {
@@ -350,10 +352,39 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         l.lastLife = r.life();
         l.lastSeq = r.seq();
         records++;
-        if (l.kind == LaneKind.DAGGER) daggerRecords++;
+        if (l.kind == LaneKind.SELFPLAY) selfplayRecords++;
         if (r.snapshot().stat(Snapshot.LEV) <= earlyMaxLev) earlyRecords++;
         int[] symKeys = ItemActions.symbolize(r.snapshot(), r.keys());
         if (encodeStep(r, symKeys, l.stepState, reset, nonMoveWeight, dangerMult, b, i) < 0) tooLong++;
+        if (l.kind == LaneKind.SELFPLAY) {
+            if (l.sidecar != null) {
+                int sIdx = l.sidecar.findIndex(r.seq());
+                if (sIdx >= 0) {
+                    selfplaySidecarHits++;
+                    float rw = Math.max(0f, l.sidecar.restWeight(sIdx));
+                    float ret = l.sidecar.mcReturn(sIdx);
+                    b.actionWeight[i] *= rw;
+                    if (Float.isFinite(ret)) {
+                        b.rlReturn[i] = ret;
+                        b.rlValueMask[i] = 1f;
+                    } else {
+                        b.rlReturn[i] = 0f;
+                        b.rlValueMask[i] = 0f;
+                    }
+                } else {
+                    // Unscored record (e.g. truncated game at cutoff): keep LSTM warm with zero loss weight.
+                    b.actionWeight[i] = 0f;
+                    b.rlReturn[i] = 0f;
+                    b.rlValueMask[i] = 0f;
+                }
+            } else {
+                b.rlReturn[i] = 0f;
+                b.rlValueMask[i] = 0f;
+            }
+        } else {
+            b.rlReturn[i] = 0f;
+            b.rlValueMask[i] = 0f;
+        }
         l.stepState.update(r.snapshot());
     }
 
@@ -428,13 +459,13 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         return earlyQueue.poll();
     }
 
-    private Path nextDaggerFile() {
-        if (daggerQueue.isEmpty()) {
-            List<Path> shuffled = new ArrayList<>(daggerFiles);
+    private Path nextSelfplayFile() {
+        if (selfplayQueue.isEmpty()) {
+            List<Path> shuffled = new ArrayList<>(selfplayFiles);
             Collections.shuffle(shuffled, random);
-            daggerQueue.addAll(shuffled);
+            selfplayQueue.addAll(shuffled);
         }
-        return daggerQueue.poll();
+        return selfplayQueue.poll();
     }
 
     /**
@@ -466,6 +497,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
     private final class Lane {
         final LaneKind kind;
         TraceReader reader;
+        RlSidecar.Table sidecar;
         Iterator<Record> it;
         Path file;
         List<LifeIndex.Entry> qualifying;
@@ -483,7 +515,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
         Record next() {
             int poolSize = switch (kind) {
                 case EARLY -> earlyFiles.size();
-                case DAGGER -> daggerFiles.size();
+                case SELFPLAY -> selfplayFiles.size();
                 case REGULAR -> files.size();
             };
             int maxAttempts = Math.max(1, poolSize + 1);
@@ -491,7 +523,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
                 if (it == null) {
                     switch (kind) {
                         case EARLY -> openEarly(nextEarlyFile(), 0);
-                        case DAGGER -> open(nextDaggerFile(), 0);
+                        case SELFPLAY -> open(nextSelfplayFile(), 0);
                         case REGULAR -> open(nextFile(), 0);
                     }
                     attempts++;
@@ -546,6 +578,8 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
             try {
                 reader = new TraceReader(file);
                 if (skip > 0) reader.skipRecords(skip);
+                Path rlw = kind == LaneKind.SELFPLAY ? RlSidecar.forTrace(file) : null;
+                sidecar = (rlw != null && Files.isRegularFile(rlw)) ? RlSidecar.Table.load(rlw) : null;
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -570,10 +604,11 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
 
         private void initFilters() {
             Iterator<Record> pipe = new FrozenTurnFilter(reader.iterator(), maxFrozenRun, filterStats);
-            // Filter rest/tunnel/repeat loops on both offline and DAgger lanes; keep death tails
-            // on DAgger lanes since Borg emergency-recovery bursts near deaths are valuable labels.
+            // Filter rest/tunnel/repeat loops on both offline and self-play lanes; keep death tails
+            // on self-play lanes because Phase 4B handles fatal-floor masking via .rlw sidecars
+            // while retaining fatal-visit returns for the AWR critic V(s).
             if (filterLoops) pipe = new BorgLoopFilter(pipe, loopStats);
-            if (kind != LaneKind.DAGGER && deathTail > 0) {
+            if (kind != LaneKind.SELFPLAY && deathTail > 0) {
                 pipe = new DeathTailFilter(pipe, deathTail, deathStats);
             }
             it = pipe;
@@ -591,6 +626,7 @@ public final class BatchLoader implements Iterator<Batch>, AutoCloseable {
                 }
             }
             reader = null;
+            sidecar = null;
             it = null;
             qualifying = null;
         }

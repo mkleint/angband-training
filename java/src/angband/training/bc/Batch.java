@@ -65,6 +65,10 @@ public final class Batch {
     public final float[] actionMask;
     /** [B, T] per-decision loss importance weight (0 when actionMask == 0). */
     public final float[] actionWeight;
+    /** [B, T] Phase 4B discounted return-to-go R_t on self-play steps (0 elsewhere). */
+    public final float[] rlReturn;
+    /** [B, T] 1 if rlReturn is a valid Phase 4B critic target, else 0. */
+    public final float[] rlValueMask;
     /** [B, T] 1 if the recurrent state must be zeroed before this step. */
     public final float[] reset;
     /** [B, T] trace record sequence numbers, for debugging. */
@@ -101,6 +105,8 @@ public final class Batch {
         actionOut = new int[n * ActionCodec.MAX_LEN];
         actionMask = new float[n];
         actionWeight = new float[n];
+        rlReturn = new float[n];
+        rlValueMask = new float[n];
         reset = new float[n];
         seq = new long[n];
         laneFile = new String[lanes];

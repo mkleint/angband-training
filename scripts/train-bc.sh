@@ -27,7 +27,7 @@ CHUNK=${CHUNK:-50000000}
 CHUNK=${CHUNK//_/}
 
 # Find --out, --decisions, --total-decisions, --lanes, --steps, --resume, --init-from and whether any trace path was given (options below take a value).
-value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --init-from --dagger-dir --dagger-frac --dagger-val-percent --seed "
+value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --save-every --resume --init-from --selfplay-dir --selfplay-frac --selfplay-val-percent --rl-mode --awr-beta --awr-max-weight --value-lr --value-warmup-batches --value-huber-delta --seed "
 default_decisions=250000000
 out="" decisions="" total_decisions="" lanes=32 steps=64 resume="" init_from="" paths=0 help=0 prev=""
 args=()
@@ -60,7 +60,7 @@ resumed_decisions=0
 if [[ -n "$resume" && -d "$resume" ]]; then
     latest_batch=$(for f in "$resume"/bc-[0-9]*.params; do [[ -e "$f" ]] || continue; basename "$f"; done | sed -nE 's/^bc-([0-9]+)\.params$/\1/p' | sort -n | tail -1)
     if [[ -n "$latest_batch" ]]; then
-        resumed_decisions=$(( latest_batch * lanes * steps ))
+        resumed_decisions=$(( 10#$latest_batch * lanes * steps ))
     fi
 fi
 if [[ -z "$decisions" ]]; then
