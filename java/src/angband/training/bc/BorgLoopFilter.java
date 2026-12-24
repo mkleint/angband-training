@@ -18,7 +18,8 @@ import java.util.NoSuchElementException;
  *   <li>Pathological inscribe-drop loops (e.g. {@code {vborg ignore<Enter>dv} + step cycles):
  *       rolling-window gate for {@code {} commands ({@value #INSCRIBE_HIGH}..{@value #INSCRIBE_LOW}).</li>
  *   <li>Consecutive identical non-movement actions (e.g. repeated {@code R*}, {@code T*},
- *       {@code zt6}): capped at {@value #MAX_SAME_NON_MOVE} repetitions per streak.</li>
+ *       {@code zt6}): capped at {@value #MAX_SAME_NON_MOVE} repetitions per streak
+ *       (basic movement {@code 1..9/./,} and melee attacks {@code +1..+9} are exempt).</li>
  * </ul>
  */
 final class BorgLoopFilter implements Iterator<Record> {
@@ -143,7 +144,7 @@ final class BorgLoopFilter implements Iterator<Record> {
                 continue;
             }
 
-            if (BatchLoader.isBasicMove(keys, qd)) {
+            if (BatchLoader.isBasicMove(keys, qd) || isMeleeAttack(keys, qd)) {
                 lastKeys = null;
                 sameNonMoveRun = 0;
             } else if (lastKeys != null && qd == lastQd && Arrays.equals(keys, lastKeys)) {
@@ -163,6 +164,12 @@ final class BorgLoopFilter implements Iterator<Record> {
             next = r;
         }
         return true;
+    }
+
+    /** True for Borg melee-attack commands ({@code '+' + '1'..'9'}) with no queued direction. */
+    static boolean isMeleeAttack(int[] keys, int queuedDirection) {
+        return queuedDirection == 0 && keys.length == 2 && keys[0] == '+'
+                && keys[1] >= '1' && keys[1] <= '9';
     }
 
     @Override
