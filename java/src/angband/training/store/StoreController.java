@@ -1,5 +1,6 @@
 package angband.training.store;
 
+import angband.training.MpsAutoreleasePool;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearEvaluator;
@@ -49,6 +50,10 @@ public final class StoreController implements AutoCloseable {
         this.policy = (StorePolicy) model.getBlock();
         this.dev = dev;
         this.ps = new ParameterStore(model.getNDManager(), false);
+    }
+
+    public Device device() {
+        return dev;
     }
 
     /** Loads a store-model run dir's latest checkpoint or a specific {@code store-NNNN.params} file. */
@@ -122,7 +127,8 @@ public final class StoreController implements AutoCloseable {
         }
 
         float[] logits;
-        try (NDManager sub = model.getNDManager().newSubManager(dev)) {
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+             NDManager sub = model.getNDManager().newSubManager(dev)) {
             NDList in = new NDList(
                     sub.create(ctxF, new Shape(1, CD)),
                     sub.create(new long[] {sc.storeType}, new Shape(1)),

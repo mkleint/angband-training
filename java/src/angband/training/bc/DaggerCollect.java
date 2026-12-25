@@ -146,11 +146,11 @@ public final class DaggerCollect {
                 maxRecordsPerGame, Arrays.toString(temps), seed);
 
         try (Model model = BcPlay.loadModel(modelPath, dev, rawWeights);
-             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, dev) : null;
-             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, dev) : null) {
+             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, Device.cpu()) : null;
+             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, Device.cpu()) : null) {
             boolean useAutoWield = autoWield && gear != null;
-            if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, useAutoWield, wieldMargin);
-            if (storeCtrl != null) System.out.printf("store model %s (leave-bias=%.2f)%n", storeModelPath, leaveBias);
+            if (gear != null) System.out.printf("gear model %s on %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, gear.device(), useAutoWield, wieldMargin);
+            if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f)%n", storeModelPath, storeCtrl.device(), leaveBias);
             BcPlay.DaggerConfig cfg = new BcPlay.DaggerConfig(out, targetDecisions, burstLen, burstMax,
                     probeProb, burstCooldown, unstickAfter, maxRecordsPerGame, temps, recordPrompts, contextSteps);
             BcPlay.runDagger(model, gear, useAutoWield, wieldMargin, storeCtrl, leaveBias, angband, out,

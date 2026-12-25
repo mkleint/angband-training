@@ -33,6 +33,11 @@
             <groupId>ai.djl</groupId>
             <artifactId>api</artifactId>
         </dependency>
+        <dependency>
+            <groupId>net.java.dev.jna</groupId>
+            <artifactId>jna</artifactId>
+            <version>5.17.0</version>
+        </dependency>
         <!-- downloads libtorch for the platform on first use; the osx-aarch64 build supports MPS -->
         <dependency>
             <groupId>ai.djl.pytorch</groupId>

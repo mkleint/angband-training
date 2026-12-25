@@ -2,6 +2,7 @@ package angband.training;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 
 /**
  * One screen + panels + player status snapshot, matching angband/src/ui-snapshot.h.
@@ -91,6 +92,14 @@ public final class Snapshot {
 
     public String panelRow(int panel, int y) {
         return new String(panelChars, panel * CELLS + y * COLS, COLS);
+    }
+
+    /** True if {@code panel}'s character grid equals {@code other}'s (zero allocation). */
+    public boolean samePanelChars(int panel, Snapshot other) {
+        if (other == null) return false;
+        if (this == other) return true;
+        int off = panel * CELLS;
+        return Arrays.equals(panelChars, off, off + CELLS, other.panelChars, off, off + CELLS);
     }
 
     /** The panel's text, trailing blank lines removed. */

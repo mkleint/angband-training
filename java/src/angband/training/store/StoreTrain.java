@@ -1,5 +1,6 @@
 package angband.training.store;
 
+import angband.training.MpsAutoreleasePool;
 import angband.training.gear.GearCatalog;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
@@ -272,7 +273,8 @@ public final class StoreTrain {
 
     private static void trainStep(List<ParsedExample> data, int[] perm, int off, int n,
             StorePolicy policy, ParameterStore ps, Trainer trainer, Device dev, TrainEpochStats stats) {
-        try (NDManager sub = trainer.getManager().newSubManager(dev);
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+             NDManager sub = trainer.getManager().newSubManager(dev);
              GradientCollector gc = trainer.newGradientCollector()) {
             BatchData bd = buildBatch(data, perm, off, n, sub);
             NDArray logits = policy.forward(ps, bd.inputs, true).singletonOrThrow();
@@ -431,7 +433,8 @@ public final class StoreTrain {
 
     private static void evalBatch(List<ParsedExample> data, int off, int n, StorePolicy policy,
             ParameterStore ps, NDManager root, Device dev, EvalResult ev, double[] lossSum) {
-        try (NDManager sub = root.newSubManager(dev)) {
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+             NDManager sub = root.newSubManager(dev)) {
             BatchData bd = buildBatch(data, null, off, n, sub);
             NDArray logits = policy.forward(ps, bd.inputs, false).singletonOrThrow();
             NDArray logP = logits.logSoftmax(1);

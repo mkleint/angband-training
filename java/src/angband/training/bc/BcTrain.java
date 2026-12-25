@@ -1,5 +1,7 @@
 package angband.training.bc;
 
+import angband.training.MpsAutoreleasePool;
+
 import ai.djl.Device;
 import ai.djl.Model;
 import ai.djl.ndarray.NDArray;
@@ -239,7 +241,8 @@ public final class BcTrain {
                     long lastBatch = firstBatch + batches;
                     for (long b = firstBatch + 1; b <= lastBatch; b++) {
                         Batch batch = loader.next();
-                        try (NDManager sub = root.newSubManager()) {
+                        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+                             NDManager sub = root.newSubManager()) {
                             NDList nd = BatchTensors.toNDList(sub, batch);
                             int len = maxActionLength(batch);
                             NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
@@ -334,7 +337,8 @@ public final class BcTrain {
         Metrics m = new Metrics();
         for (int k = 0; k < batches; k++) {
             Batch batch = loader.next();
-            try (NDManager sub = trainer.getManager().newSubManager()) {
+            try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(trainer.getManager());
+                 NDManager sub = trainer.getManager().newSubManager()) {
                 NDList nd = BatchTensors.toNDList(sub, batch);
                 int len = maxActionLength(batch);
                 NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
@@ -521,7 +525,8 @@ public final class BcTrain {
          * parameter's long-lived NDManager when the parameter resides on MPS/GPU.
          */
         private static float[] toFloatArrayScoped(NDArray arr) {
-            try (NDManager sub = arr.getManager().newSubManager()) {
+            try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(arr.getDevice());
+                 NDManager sub = arr.getManager().newSubManager()) {
                 arr.tempAttach(sub);
                 return arr.toFloatArray();
             }
@@ -581,7 +586,8 @@ public final class BcTrain {
                 ParameterStore ps = new ParameterStore(evalMgr, false);
                 for (int k = 0; k < batches; k++) {
                     Batch batch = loader.next();
-                    try (NDManager sub = evalMgr.newSubManager()) {
+                    try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+                         NDManager sub = evalMgr.newSubManager()) {
                         NDList nd = BatchTensors.toNDList(sub, batch);
                         int len = maxActionLength(batch);
                         NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);

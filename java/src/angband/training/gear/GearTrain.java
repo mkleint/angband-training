@@ -1,5 +1,6 @@
 package angband.training.gear;
 
+import angband.training.MpsAutoreleasePool;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearPairExtractor.GearPair;
@@ -145,7 +146,8 @@ public final class GearTrain {
                     long trCorrect = 0, trCount = 0;
                     for (int off = 0; off < perm.length; off += batch) {
                         int n = Math.min(batch, perm.length - off);
-                        try (NDManager sub = trainer.getManager().newSubManager(dev);
+                        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+                             NDManager sub = trainer.getManager().newSubManager(dev);
                              GradientCollector gc = trainer.newGradientCollector()) {
                             BatchData bd = buildBatch(train, perm, off, n, sub);
                             NDArray ctx = scorer.encodeContext(ps, bd.otherFeats, bd.otherIds, bd.kitAgg,
@@ -321,7 +323,8 @@ public final class GearTrain {
         double lossSum = 0;
         for (int off = 0; off < val.size(); off += batch) {
             int n = Math.min(batch, val.size() - off);
-            try (NDManager sub = root.newSubManager(dev)) {
+            try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+                 NDManager sub = root.newSubManager(dev)) {
                 BatchData bd = buildBatch(val, null, off, n, sub);
                 NDArray ctx = scorer.encodeContext(ps, bd.otherFeats, bd.otherIds, bd.kitAgg,
                         bd.charFeats, bd.race, bd.cls, false);

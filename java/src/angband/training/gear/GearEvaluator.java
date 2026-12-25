@@ -1,5 +1,6 @@
 package angband.training.gear;
 
+import angband.training.MpsAutoreleasePool;
 import angband.training.Snapshot;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
@@ -37,6 +38,10 @@ public final class GearEvaluator implements AutoCloseable {
         this.scorer = (GearScorer) model.getBlock();
         this.dev = dev;
         this.ps = new ParameterStore(model.getNDManager(), false);
+    }
+
+    public Device device() {
+        return dev;
     }
 
     /** Loads a gear-model run directory's latest checkpoint, or a specific {@code gear-NNNN.params} file. */
@@ -104,7 +109,8 @@ public final class GearEvaluator implements AutoCloseable {
             GearFeatureEncoder.encodeInteract(c, kitState, candInteract, i * GearFeatureEncoder.INTERACT_DIM);
         }
 
-        try (NDManager sub = model.getNDManager().newSubManager(dev)) {
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+             NDManager sub = model.getNDManager().newSubManager(dev)) {
             NDArray ctxEmb = scorer.encodeContext(ps,
                     sub.create(otherFeats, new Shape(1, GearFeatureEncoder.NUM_OTHER, GearFeatureEncoder.ITEM_DIM)),
                     sub.create(otherIds, new Shape(1, GearFeatureEncoder.NUM_OTHER, 3)),
@@ -234,7 +240,8 @@ public final class GearEvaluator implements AutoCloseable {
         }
 
         float[] scores;
-        try (NDManager sub = model.getNDManager().newSubManager(dev)) {
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+             NDManager sub = model.getNDManager().newSubManager(dev)) {
             NDArray ctxEmb = scorer.encodeContext(ps,
                     sub.create(othF, new Shape(m, K, ID)),
                     sub.create(othId, new Shape(m, K, 3)),

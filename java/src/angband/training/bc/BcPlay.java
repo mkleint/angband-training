@@ -2,6 +2,7 @@ package angband.training.bc;
 
 import angband.training.AngbandEnv;
 import angband.training.Keys;
+import angband.training.MpsAutoreleasePool;
 import angband.training.Snapshot;
 import angband.training.TraceWriter;
 import angband.training.gear.CombatCalc;
@@ -158,10 +159,10 @@ public final class BcPlay {
 
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         try (Model model = loadModel(modelPath, dev, rawWeights);
-             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, dev) : null;
-             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, dev) : null) {
-            if (gear != null) System.out.printf("gear model %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, autoWield, wieldMargin);
-            if (storeCtrl != null) System.out.printf("store model %s (leave-bias=%.2f)%n", storeModelPath, leaveBias);
+             GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, Device.cpu()) : null;
+             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, Device.cpu()) : null) {
+            if (gear != null) System.out.printf("gear model %s on %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, gear.device(), autoWield, wieldMargin);
+            if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f)%n", storeModelPath, storeCtrl.device(), leaveBias);
             new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, games, parallel,
                     maxActions, stuck, escapeAfter, temperature, record, recordScreens, fixed, autoStudy, seed, null).run();
         }
@@ -397,7 +398,8 @@ public final class BcPlay {
                     break;
                 }
                 int[][] actions;
-                try (NDManager sub = root.newSubManager()) {
+                try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(root);
+                     NDManager sub = root.newSubManager()) {
                     Batch b = new Batch(parallel, 1);
                     for (int i = 0; i < parallel; i++) {
                         boolean reset = slots[i].reset || slots[i].game == null;
@@ -1452,6 +1454,147 @@ public final class BcPlay {
         return true;
     }
 
+    /** Outcome of scanning a snapshot for an auto-wield upgrade candidate. */
+    record AutoWieldCandidate(int letter, int eqSlot, GearItem item, GearItem prevEq, float delta) {}
+
+    /**
+     * Batch gear-upgrade evaluator hook (implemented by {@link GearEvaluator#evaluateUpgradesBatch})
+     * so auto-wield state gating and cooldown logic can be unit-tested without loading a neural net.
+     */
+    @FunctionalInterface
+    interface UpgradeBatchEvaluator {
+        GearEvaluator.UpgradeResult[] evaluate(CharContext ctx, GearItem[] eq, List<GearItem> candidates, boolean inPack);
+    }
+
+    /**
+     * Per-game state gate for {@link #autoWield}: skips re-scanning pack items and invoking
+     * {@link GearEvaluator} when inventory panel, equipment panel, and character context are
+     * unchanged since the last completed no-upgrade check and no action-count cooldown has expired.
+     */
+    static final class AutoWieldState {
+        private Snapshot lastSnap;
+        private CharContext lastCtx;
+        private int nextCooldownExpiry = Integer.MAX_VALUE;
+        private boolean valid;
+
+        void invalidate() {
+            valid = false;
+            lastSnap = null;
+            lastCtx = null;
+            nextCooldownExpiry = Integer.MAX_VALUE;
+        }
+
+        boolean canSkip(Snapshot sc, CharContext ctx, int actions) {
+            if (!valid) return false;
+            if (actions >= nextCooldownExpiry) return false;
+            if (!sc.samePanelChars(Snapshot.INVEN, lastSnap)) return false;
+            if (!sc.samePanelChars(Snapshot.EQUIP, lastSnap)) return false;
+            return ctx.equals(lastCtx);
+        }
+
+        void recordNoUpgrade(Snapshot sc, CharContext ctx, int earliestCooldownExpiry) {
+            this.lastSnap = sc;
+            this.lastCtx = ctx;
+            this.nextCooldownExpiry = earliestCooldownExpiry;
+            this.valid = true;
+        }
+    }
+
+    /**
+     * Checks early-return guards, consults {@code cache}, batch-evaluates eligible pack wearable
+     * candidates via {@code evaluator}, enforces slot/recently-removed cooldowns and safety guards,
+     * and updates {@code cache} on a completed no-upgrade check (or invalidates it when returning a
+     * candidate to wield).
+     */
+    static AutoWieldCandidate selectAutoWieldCandidate(
+            Snapshot sc,
+            CharContext ctx,
+            int actions,
+            int nextWieldAt,
+            int[] lastAutoWieldAction,
+            String[] recentlyRemovedKey,
+            float wieldMargin,
+            AutoWieldState cache,
+            UpgradeBatchEvaluator evaluator) {
+        if (actions < nextWieldAt || !waitsForCommand(sc) || ItemActions.inStore(sc)) return null;
+        if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return null;
+        if (cache.canSkip(sc, ctx, actions)) return null;
+
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = gc.parseEquipment(sc);
+        int cls = ctx.cls();
+
+        List<GearItem> candidates = new ArrayList<>();
+        int[] candLetters = new int[Snapshot.ROWS];
+        for (int y = 1; y < Snapshot.ROWS; y++) {
+            String r = sc.panelRow(Snapshot.INVEN, y);
+            char c = r.charAt(0);
+            if (r.charAt(1) != ')' || c >= 128 || !Character.isLetter(c)) continue;
+            GearItem gi = gc.parse(r.substring(3));
+            if (gi == null || gi.unknown || gi.cursed || gi.isDigger()) continue;
+            if (gi.slot == GearProps.SLOT_LIGHT && !allowAutoWieldLight(cls, eq[GearProps.EQ_LIGHT], gi)) {
+                continue;
+            }
+            candLetters[candidates.size()] = c;
+            candidates.add(gi);
+        }
+
+        if (candidates.isEmpty()) {
+            cache.recordNoUpgrade(sc, ctx, Integer.MAX_VALUE);
+            return null;
+        }
+
+        GearEvaluator.UpgradeResult[] results = evaluator.evaluate(ctx, eq, candidates, true);
+
+        int bestLetter = 0;
+        GearItem bestItem = null;
+        GearEvaluator.UpgradeResult bestUp = null;
+        int earliestCooldownExpiry = Integer.MAX_VALUE;
+
+        for (int i = 0; i < candidates.size(); i++) {
+            GearEvaluator.UpgradeResult up = results[i];
+            if (up == null) continue;
+            GearItem gi = candidates.get(i);
+            int eqSlot = up.eqSlot();
+            boolean emptyTarget = !eq[eqSlot].present;
+            float threshold = emptyTarget ? 0.0f : wieldMargin;
+
+            // Prevent A<->B auto-wield oscillation on the same slot
+            String giKey = gi.kindId + ":" + gi.egoId + ":" + gi.artId;
+            boolean slotCooldown = actions - lastAutoWieldAction[eqSlot] < 20;
+            boolean removedCooldown = giKey.equals(recentlyRemovedKey[eqSlot])
+                    && actions - lastAutoWieldAction[eqSlot] < 250;
+            if (slotCooldown || removedCooldown) {
+                if (up.delta() > threshold
+                        && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)) {
+                    int readyAt = removedCooldown
+                            ? lastAutoWieldAction[eqSlot] + 250
+                            : lastAutoWieldAction[eqSlot] + 20;
+                    if (readyAt < earliestCooldownExpiry) {
+                        earliestCooldownExpiry = readyAt;
+                    }
+                }
+                continue;
+            }
+
+            if (up.delta() > threshold
+                    && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)
+                    && (bestUp == null || up.delta() > bestUp.delta())) {
+                bestUp = up;
+                bestItem = gi;
+                bestLetter = candLetters[i];
+            }
+        }
+
+        if (bestItem == null) {
+            cache.recordNoUpgrade(sc, ctx, earliestCooldownExpiry);
+            return null;
+        }
+        cache.invalidate();
+        int eqSlot = bestUp.eqSlot();
+        return new AutoWieldCandidate(bestLetter, eqSlot, bestItem, eq[eqSlot], bestUp.delta());
+    }
+
     /**
      * Proactively wields a known, non-cursed, non-digger wearable item from the pack when it
      * clearly beats what is currently equipped ({@code delta > wieldMargin}, or {@code > 0} into
@@ -1463,42 +1606,16 @@ public final class BcPlay {
         if (g.actions < g.nextWieldAt || !waitsForCommand(sc) || ItemActions.inStore(sc)) return;
         if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return;
 
-        GearCatalog gc = GearCatalog.get();
-        GearItem[] eq = gc.parseEquipment(sc);
-        GearCatalog.CharContext ctx = g.charContext(sc);
+        AutoWieldCandidate cand = selectAutoWieldCandidate(
+                sc, g.charContext(sc), g.actions, g.nextWieldAt,
+                g.lastAutoWieldAction, g.recentlyRemovedKey, wieldMargin,
+                g.autoWieldState, gear::evaluateUpgradesBatch);
+        if (cand == null) return;
 
-        int bestLetter = 0;
-        GearItem bestItem = null;
-        GearEvaluator.UpgradeResult bestUp = null;
-        for (int y = 1; y < Snapshot.ROWS; y++) {
-            String r = sc.panelRow(Snapshot.INVEN, y);
-            char c = r.charAt(0);
-            if (r.charAt(1) != ')' || c >= 128 || !Character.isLetter(c)) continue;
-            GearItem gi = gc.parse(r.substring(3));
-            if (gi == null || gi.unknown || gi.cursed || gi.isDigger()) continue;
-            if (gi.slot == GearProps.SLOT_LIGHT && !allowAutoWieldLight(sc.stat(Snapshot.CLASS), eq[GearProps.EQ_LIGHT], gi)) {
-                continue;
-            }
-            GearEvaluator.UpgradeResult up = gear.evaluateUpgrade(ctx, eq, gi, true);
-            int eqSlot = up.eqSlot();
-            // Prevent A<->B auto-wield oscillation on the same slot
-            if (g.actions - g.lastAutoWieldAction[eqSlot] < 20) continue;
-            String giKey = gi.kindId + ":" + gi.egoId + ":" + gi.artId;
-            if (giKey.equals(g.recentlyRemovedKey[eqSlot]) && g.actions - g.lastAutoWieldAction[eqSlot] < 250) continue;
-            boolean emptyTarget = !eq[eqSlot].present;
-            float threshold = emptyTarget ? 0.0f : wieldMargin;
-            if (up.delta() > threshold
-                    && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)
-                    && (bestUp == null || up.delta() > bestUp.delta())) {
-                bestUp = up;
-                bestItem = gi;
-                bestLetter = c;
-            }
-        }
-        if (bestItem == null) return;
-
-        int eqSlot = bestUp.eqSlot();
-        GearItem prevEq = eq[eqSlot];
+        int eqSlot = cand.eqSlot();
+        int bestLetter = cand.letter();
+        GearItem bestItem = cand.item();
+        GearItem prevEq = cand.prevEq();
         int turnBefore = sc.stat(Snapshot.TURN);
         StringBuilder keys = new StringBuilder().append('w').append((char) bestLetter);
         sc = s.env.step('w', bestLetter);
@@ -1519,7 +1636,7 @@ public final class BcPlay {
             g.recentlyRemovedKey[eqSlot] = prevEq.present
                     ? (prevEq.kindId + ":" + prevEq.egoId + ":" + prevEq.artId) : null;
             String note = String.format("auto-wield %s [slot %d] (%s -> replaced %s, delta %+.2f): %s",
-                    keys, eqSlot, bestItem.raw, prevEq.raw, bestUp.delta(), sc.row(0).strip());
+                    keys, eqSlot, bestItem.raw, prevEq.raw, cand.delta(), sc.row(0).strip());
             g.note(note);
             g.recordAutoWield(sc.stat(Snapshot.DEPTH), note);
         } else {
@@ -1759,6 +1876,7 @@ public final class BcPlay {
         boolean tunnelBlocked;
         final int[] lastAutoWieldAction = new int[GearProps.NUM_EQUIP];
         final String[] recentlyRemovedKey = new String[GearProps.NUM_EQUIP];
+        final AutoWieldState autoWieldState = new AutoWieldState();
         final ArrayDeque<String> autoWieldLog = new ArrayDeque<>();
         int storeVisits, storeBuys, storeSells;
         final float[] lastSidebarStats = new float[5];
@@ -2010,6 +2128,7 @@ public final class BcPlay {
 
         void finish() throws IOException {
             seconds = (System.nanoTime() - startNanos) / 1_000_000_000L;
+            autoWieldState.invalidate();
             if (keyLog != null) {
                 keyLog.close();
                 StringBuilder sb = new StringBuilder();
