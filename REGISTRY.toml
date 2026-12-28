@@ -1,0 +1,116 @@
+# Canonical Registry of Datasets & Model Checkpoints (`angband-traning/`)
+# Read this file first before scanning `data*/` or `runs/`.
+# Stable symlinks for active use live in `runs/champions/`.
+
+updated = "2026-12-28"
+
+# ==============================================================================
+# 1. TRACE & SELF-PLAY DATASETS
+# ==============================================================================
+
+[datasets.offline_borg_v3]
+path = "data/20261119-213357"
+status = "golden-readonly"
+format = "BTRC v3 (.btr.zst, 28868-byte snapshot with 4 panels incl. spells)"
+size_gb = 22.0
+files = 173
+decisions = 244_500_000
+lives = 2069
+oracle_depth_mean = 17.65
+oracle_depth_p90 = 43.0
+notes = "Primary offline Borg training & replay-anchor corpus. Never modify or overwrite."
+
+[datasets.dagger_iter03_raw]
+path = "data-dagger/iter-03-100p"
+status = "golden-readonly"
+rollout_policy = "runs/bc-20261212-111551 + gear-20261219-091824 + store-20261219-091824"
+games = 3488
+labeled_records = 2_000_025
+context_records = 1_647_131
+context_steps = 12
+burst_range = [12, 24]
+temps = [1.0, 0.8, 0.7, 0.6, 0.5]
+notes = "Produced overall DAgger champion `dagger-m03-r1a` and Warrior champion `dagger-m03-r1c`. Unfiltered raw corpus outperformed all 4 `iter-03-100p-{survived,ctx0,denoised,caster2x}` filtered variants."
+
+[datasets.dagger_iter04_raw]
+path = "data-dagger/iter-04-100p"
+status = "golden-readonly"
+rollout_policy = "runs/dagger-m03-r1a + gear-20261219-091824 + store-20261219-091824"
+seed = 2002
+games = 3462
+labeled_records = 2_000_031
+context_records = 1_618_344
+context_steps = 12
+burst_range = [12, 24]
+temps = [1.0, 0.9, 0.8, 0.7, 0.6]
+notes = "On-policy Iteration-2 corpus for `r1a`; produced `dagger-m04-m04d`. Do NOT pool with `iter-03-100p` (off-policy contextSteps mismatch degrades live depth by -0.45 avg_d)."
+
+[datasets.rl_iter01]
+path = "data-rl/iter-01"
+status = "exploratory"
+notes = "Early Phase 4B AWR/ReST self-play trial rolled out from base `bc-20261212-111551` before DAgger."
+
+# ==============================================================================
+# 2. CHAMPION CHECKPOINTS (symlinked under `runs/champions/`)
+# ==============================================================================
+
+[models.anchor_bc_v21]
+symlink = "runs/champions/anchor-bc-v2.1"
+run_dir = "runs/bc-20261212-111551"
+baseline_bundle = "runs/baselines/bc-v2.1-250m-20261212"
+role = "Frozen 250M Offline BC v2.1 Anchor"
+arch = "BcPolicyV2 (35 stats, auto-widens to 38; EMA weights)"
+benchmark = "random n=100 seed=1: t1.0=3.30, t0.8=2.75 | fixed Warrior n=100: t0.8=5.99, t1.0=5.78"
+
+[models.bc_random]
+symlink = "runs/champions/bc-random"
+run_dir = "runs/dagger-m03-r1a"
+role = "Primary All-Class BC/DAgger Champion (Best avg_d & Best t=0.8)"
+recipe = "init=bc-20261212-111551, data=iter-03-100p, dagger_frac=0.20 (~11% eff), lr=1e-5->1e-6, 12M dec"
+benchmark = "random n=100 seed=1: avg_d=3.26, full-t0.8=3.50 (p=0.016, d>=5%=23%, starv=1%), full-t1.0=3.02 | fixed Warrior n=100: t0.8=6.18"
+
+[models.bc_random_t1]
+symlink = "runs/champions/bc-random-t1"
+run_dir = "runs/dagger-m04-m04d"
+role = "All-Class t=1.0 DAgger Champion"
+recipe = "init=dagger-m03-r1a, data=iter-04-100p only, dagger_frac=0.20, lr=7e-6->1e-6, 10M dec, danger_mult=1.25"
+benchmark = "random n=100 seed=1: avg_d=3.24, full-t1.0=3.46 (d>=5%=27%), full-t0.8=3.02"
+
+[models.bc_warrior]
+symlink = "runs/champions/bc-warrior"
+run_dir = "runs/dagger-m03-r1c"
+role = "Fixed Human-Warrior Champion (Low-stuck danger-weighted DAgger)"
+recipe = "init=bc-20261212-111551, data=iter-03-100p, dagger_frac=0.24 (~13% eff), lr=1.5e-5->1.5e-6, 12M dec, danger_mult=1.4"
+benchmark = "fixed Warrior n=100 seed=1: t0.8=6.80 (d>=5%=63%, d_p90=13.0, d_max=26, clvl=8.51), t1.0=6.18 | random t0.8=3.36 (stuck=2%)"
+
+[models.gear_champion]
+symlink = "runs/champions/gear"
+run_dir = "runs/gear-20261219-091824"
+role = "Verified Production GearScorer (Module A)"
+metrics = "val_acc=96.74%, val_wield_swap=86.58% (CombatCalc blows/DPS/encumbrance)"
+
+[models.store_champion]
+symlink = "runs/champions/store"
+run_dir = "runs/store-20261219-091824"
+role = "Verified Production StorePolicy (Module B)"
+metrics = "val_acc=86.93% (buy=84.8%, sell=91.9%, leave=83.8%)"
+
+# ==============================================================================
+# 3. ACTIVE CANDIDATES UNDER EVALUATION (2026-12-28)
+# ==============================================================================
+
+[candidates.gear_20261228]
+symlink = "runs/champions/candidate-gear"
+run_dir = "runs/gear-20261228-081029"
+eval_sweep = "runs/sweep-20261228-212708"
+
+[candidates.store_20261228]
+symlink = "runs/champions/candidate-store"
+run_dir = "runs/store-20261228-083724"
+eval_sweep = "runs/sweep-20261228-212708"
+
+[candidates.inven_20261227]
+symlink = "runs/champions/candidate-inven"
+run_dir = "runs/inven-20261227-232349"
+role = "New Module C (InvenScorer / --auto-inven pack composition scorer)"
+eval_sweep = "runs/sweep-20261228-212708"

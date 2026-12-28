@@ -20,8 +20,9 @@ uses the built binary.
 scripts/build-angband.sh   build ../angband with Borg + curses + headless (Makefile.std, no autotools needed)
 scripts/collect.sh         run N headless Borgs that write traces, restarting them as needed
 scripts/status.sh          progress, rate, ETA and disk use of a collection run
-scripts/train-bc.sh        train the behavior-cloning model (see HANDOVER.md section 4a)
+scripts/train-bc.sh        train the behavior-cloning model (see docs/experiments-log.md & docs/bc-policy-v2-plan.md)
 scripts/train-gear.sh      extract gear pairs and train GearScorer (Module A)
+scripts/train-inven.sh     extract pack composition pairs and train InvenScorer (Module C)
 scripts/train-store.sh     extract store decisions and train StorePolicy (Module B)
 scripts/play-bc.sh         play games with a trained model; reports depth, level, causes of death
 scripts/eval-sweep.sh      run a grid of BcPlay configs (temps, switches, ablations) into comparison.{txt,csv}
@@ -133,7 +134,7 @@ user/save directories and can dismiss `-more-` prompts automatically.
   out stretches where `turn` does not change before training.
 - Multi-key Borg commands (e.g. `q` + item letter, `+` + direction) are
   stored as full key sequences. The training code turns item letters into
-  item kinds (`angband.training.items`, see HANDOVER.md section 4b).
+  item kinds (`angband.training.items`, see `docs/archive/HANDOVER-2026-12-11.md` section 4b).
 - The Borg reads game memory as well as the screen. The inventory,
   equipment, monster list and spells panels close most of that gap (the
   item text is what the Borg itself parses); other internal state is still
@@ -144,10 +145,9 @@ user/save directories and can dismiss `-more-` prompts automatically.
 - Ctrl-E swaps the inventory and equipment windows' contents. The Borg
   doesn't press it; an agent shouldn't either.
 
-## Next steps
+## Current status, models & experiments
 
-1. ~~Run a full collection~~, ~~decide on the action space~~ (key sequences),
-   ~~train a behavior-cloning model~~ (`scripts/train-bc.sh`) and
-   ~~play with it~~ (`scripts/play-bc.sh`).
-2. Compare the model's depth and survival with the Borg's, and train longer.
-3. Reinforcement-learning fine-tuning (see HANDOVER.md section 6).
+- [`STATE.md`](STATE.md) — active phase, live runs, and immediate next milestone.
+- [`REGISTRY.toml`](REGISTRY.toml) & `runs/champions/` — canonical dataset catalog and symlinks to champion checkpoints.
+- [`docs/experiments-log.md`](docs/experiments-log.md) — consolidated experiment ledger, paired sweep results, and *"Do Not Repeat"* rules.
+- [`docs/phase-4b-rl-guide.md`](docs/phase-4b-rl-guide.md) — Phase 4B outcome-weighted self-play (`--rl-mode rest`) guide.
