@@ -6,6 +6,7 @@ import angband.training.gear.GearCatalog.CharContext;
 import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearEvaluator;
 import angband.training.gear.GearProps;
+import angband.training.inven.InvenEvaluator;
 import angband.training.store.StoreExampleExtractor.StoreExample;
 import angband.training.store.StoreScreen.InvEntry;
 import angband.training.store.StoreScreen.Ware;
@@ -56,9 +57,11 @@ public final class StoreTrain {
     private static void usage() {
         System.err.println("""
                 usage: StoreTrain [options]
-                  --data DIR         directory containing train.sdec.gz and val.sdec.gz (default runs/store-data)
+                  --data DIR         directory containing train.sdec.gz and val.sdec.gz (default runs/store-data-v2)
                   --out DIR          output directory (default runs/store-<timestamp>)
                   --gear-model PATH  optional GearScorer dir/params for the qualitative sanity probe
+                  --inven-model PATH optional InvenScorer dir/params for the qualitative sanity probe
+                  --probe-only PATH  skip training and run qualitative probe on existing store checkpoint
                   --device mps|cpu   (default mps)
                   --epochs N         training epochs (default 20)
                   --batch B          minibatch size (default 256)
@@ -82,8 +85,8 @@ public final class StoreTrain {
     }
 
     public static void main(String[] args) throws Exception {
-        Path dataDir = Path.of("runs/store-data");
-        Path out = null, gearModel = null;
+        Path dataDir = Path.of("runs/store-data-v2");
+        Path out = null, gearModel = null, invenModel = null, probeOnly = null;
         String device = "mps";
         int epochs = 20, batch = 256, bufferSize = 100_000;
         float lr = 1e-3f;
@@ -93,6 +96,8 @@ public final class StoreTrain {
                 case "--data" -> dataDir = Path.of(args[++i]);
                 case "--out" -> out = Path.of(args[++i]);
                 case "--gear-model" -> gearModel = Path.of(args[++i]);
+                case "--inven-model" -> invenModel = Path.of(args[++i]);
+                case "--probe-only" -> probeOnly = Path.of(args[++i]);
                 case "--device" -> device = args[++i];
                 case "--epochs" -> epochs = Integer.parseInt(args[++i]);
                 case "--batch" -> batch = Integer.parseInt(args[++i]);
@@ -102,6 +107,16 @@ public final class StoreTrain {
                 case "-h", "--help" -> usage();
                 default -> usage();
             }
+        }
+        Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
+        if (probeOnly != null) {
+            System.out.println("=== Qualitative Store Probe (" + probeOnly + ") ===");
+            try (StoreController ctrl = StoreController.load(probeOnly, dev);
+                 GearEvaluator ge = gearModel != null ? GearEvaluator.load(gearModel, dev) : null;
+                 InvenEvaluator ie = invenModel != null ? InvenEvaluator.load(invenModel, dev) : null) {
+                runSanityProbe(ctrl, ge, ie);
+            }
+            return;
         }
         if (bufferSize < batch) bufferSize = batch;
         if (out == null) {
@@ -117,7 +132,6 @@ public final class StoreTrain {
                 train.count(), train.streaming() ? "streaming, buffer=" + bufferSize : "in-memory",
                 val.count(), val.streaming() ? "streaming" : "in-memory");
 
-        Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         long totalSteps = (long) epochs * ((train.count() + batch - 1) / batch);
         Tracker lrTracker = Tracker.cosine()
                 .setBaseValue(lr)
@@ -198,8 +212,9 @@ public final class StoreTrain {
 
             System.out.println("\n=== Qualitative Store Probe (best checkpoint) ===");
             try (StoreController ctrl = StoreController.load(out, dev);
-                 GearEvaluator ge = gearModel != null ? GearEvaluator.load(gearModel, dev) : null) {
-                runSanityProbe(ctrl, ge);
+                 GearEvaluator ge = gearModel != null ? GearEvaluator.load(gearModel, dev) : null;
+                 InvenEvaluator ie = invenModel != null ? InvenEvaluator.load(invenModel, dev) : null) {
+                runSanityProbe(ctrl, ge, ie);
             }
         }
     }
@@ -340,12 +355,16 @@ public final class StoreTrain {
             cls[i] = StoreFeatureEncoder.clampClass(c.cls());
 
             for (int w = 0; w < sc.wares.size(); w++) {
-                StoreFeatureEncoder.encodeWare(sc.wares.get(w), sc, pe.eq, c, st, ex.wareGearScores()[w],
+                float wInv = ex.wareInvenScores() != null && w < ex.wareInvenScores().length
+                        ? ex.wareInvenScores()[w] : Float.NaN;
+                StoreFeatureEncoder.encodeWare(sc.wares.get(w), sc, pe.eq, c, st, ex.wareGearScores()[w], wInv,
                         wareF, (i * W + w) * WD, wareIds, (i * W + w) * 4);
                 wareMask[i * W + w] = pe.legalBuy[w] ? 1f : 0f;
             }
             for (int s = 0; s < sc.inven.size(); s++) {
-                StoreFeatureEncoder.encodeSell(sc.inven.get(s), sc, pe.eq, c, st, ex.sellGearScores()[s],
+                float sInv = ex.sellInvenScores() != null && s < ex.sellInvenScores().length
+                        ? ex.sellInvenScores()[s] : Float.NaN;
+                StoreFeatureEncoder.encodeSell(sc.inven.get(s), sc, pe.eq, c, st, ex.sellGearScores()[s], sInv,
                         sellF, (i * M + s) * SD, sellIds, (i * M + s) * 4);
                 sellMask[i * M + s] = pe.legalSell[s] ? 1f : 0f;
             }
@@ -461,13 +480,15 @@ public final class StoreTrain {
         }
     }
 
-    private static void runSanityProbe(StoreController ctrl, GearEvaluator ge) {
+    public static int[] runSanityProbe(StoreController ctrl, GearEvaluator ge, InvenEvaluator ie) {
         angband.training.items.ItemCatalog ic = angband.training.items.ItemCatalog.get();
         GearCatalog gc = GearCatalog.get();
         GearItem[] eq = new GearItem[GearProps.NUM_EQUIP];
         for (int i = 0; i < GearProps.NUM_EQUIP; i++) eq[i] = GearItem.empty(GearProps.EQUIP_TO_SLOT[i]);
         eq[GearProps.EQ_WEAPON] = gc.parse("a Dagger (1d4) (+0,+0)   1.2 lb");
         eq[GearProps.EQ_LIGHT] = gc.parse("a Wooden Torch (4500 turns)   2.2 lb");
+
+        int[] tally = {0, 0}; // passed, total
 
         // Scenario 1: Alchemy Shop, L1 Warrior with 340 AU and 0 Phase Door / 0 CLW
         List<Ware> alchWares = List.of(
@@ -477,31 +498,97 @@ public final class StoreTrain {
                 ware('u', "40 Scrolls of Word of Recall", 40, 0.5f, 125, ic, gc));
         CharContext w1 = new CharContext(0, 0, 1, 0, 0, 20, 0, 340, false, 18, 10, 10, 16, 16, true, 10f);
         StoreScreen alchEmpty = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, List.of(), 0, 0, 0);
-        System.out.println("Alchemy (L1, 340 AU, empty pack): " + ctrl.choose(alchEmpty, eq, w1, ge));
+        StoreController.Decision d1 = ctrl.choose(alchEmpty, eq, w1, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("1. Alchemy (L1, 340 AU, empty pack): " + d1);
+        check(tally, "Alchemy empty pack -> BUY (not LEAVE)", d1.action() == StoreController.Action.BUY);
 
-        // Scenario 2: Same Alchemy Shop after buying 12 Phase Door & 10 CLW, now 80 AU
+        // Scenario 2: Same Alchemy Shop after stocking 5 CLW & 8 Phase Door, now 80 AU -> LEAVE (do not sell essential CLW!)
         List<InvEntry> stocked = List.of(
-                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
-                inv('b', "10 Potions of Cure Light Wounds", 10, 4.0f, ic, gc),
-                inv('c', "12 Scrolls of Phase Door", 12, 6.0f, ic, gc));
+                inv('a', "7 Rations of Food", 7, 5.6f, ic, gc),
+                inv('b', "5 Potions of Cure Light Wounds", 5, 2.0f, ic, gc),
+                inv('c', "8 Scrolls of Phase Door", 8, 4.0f, ic, gc));
         CharContext w1Stocked = new CharContext(0, 0, 1, 0, 0, 20, 0, 80, false, 18, 10, 10, 16, 16, true, 20f);
         StoreScreen alchDone = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, stocked, 0, 0, 0);
-        System.out.println("Alchemy (L1, 80 AU, stocked 10 CLW + 12 Phase Door): " + ctrl.choose(alchDone, eq, w1Stocked, ge));
+        StoreController.Decision d2 = ctrl.choose(alchDone, eq, w1Stocked, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("2. Alchemy (L1, 80 AU, stocked 5 CLW + 8 Phase Door): " + d2);
+        check(tally, "Alchemy L1 stocked -> does NOT sell CLW/Phase Door", d2.action() != StoreController.Action.SELL);
 
-        // Scenario 3: General Store with 0 food vs 6 Rations
+        // Scenario 3: Alchemy L2 (MHP 45) holding only 1 Neutralize Poison + 3 CLW -> must NOT sell either!
+        List<InvEntry> earlyEssentials = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "3 Potions of Cure Light Wounds", 3, 1.2f, ic, gc),
+                inv('c', "a Potion of Neutralize Poison", 1, 0.4f, ic, gc),
+                inv('d', "5 Scrolls of Phase Door", 5, 2.5f, ic, gc));
+        CharContext w2 = new CharContext(0, 0, 2, 0, 2, 45, 0, 80, false, 18, 10, 10, 16, 16, true, 18f);
+        StoreScreen alchEarly = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, earlyEssentials, 0, 0, 0);
+        StoreController.Decision d3 = ctrl.choose(alchEarly, eq, w2, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("3. Alchemy (L2, 80 AU, 3 CLW + 1 Neutralize Poison): " + d3);
+        check(tally, "Alchemy L2 -> protects Neutralize Poison & CLW (no SELL)", d3.action() != StoreController.Action.SELL);
+
+        // Scenario 4: Alchemy L25 (MHP 320) holding 6 CCW + 2 !Healing + obsolete CLW + Potion of Poison -> SELL junk
+        List<InvEntry> midJunk = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "3 Potions of Cure Light Wounds", 3, 1.2f, ic, gc),
+                inv('c', "2 Potions of Poison", 2, 0.8f, ic, gc),
+                inv('d', "6 Potions of Cure Critical Wounds", 6, 2.4f, ic, gc),
+                inv('e', "2 Potions of Healing", 2, 0.8f, ic, gc),
+                inv('f', "6 Scrolls of Phase Door", 6, 3.0f, ic, gc),
+                inv('g', "3 Scrolls of Word of Recall", 3, 1.5f, ic, gc));
+        CharContext w25 = new CharContext(0, 0, 25, 0, 25, 320, 0, 5000, false, 20, 12, 12, 18, 19, true, 60f);
+        StoreScreen alchMid = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, midJunk, 0, 0, 0);
+        StoreController.Decision d4 = ctrl.choose(alchMid, eq, w25, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("4. Alchemy (L25, MHP 320, 6 CCW + 2 !Healing + 3 CLW + 2 Poison): " + d4);
+        check(tally, "Alchemy L25 -> sells obsolete CLW or Poison (never CCW/!Healing)",
+                d4.action() == StoreController.Action.SELL && (d4.letter() == 'b' || d4.letter() == 'c'));
+
+        // Scenario 5: General Store with 0 food, no cloak -> BUY
         List<Ware> genWares = List.of(
                 ware('h', "40 Rations of Food", 40, 0.8f, 3, ic, gc),
                 ware('n', "40 Wooden Torches (5000 turns)", 40, 2.2f, 6, ic, gc),
                 ware('o', "40 Cloaks [1,+0]", 40, 1.0f, 6, ic, gc),
                 ware('v', "40 Arrows (1d4) (+0,+0)", 40, 0.2f, 1, ic, gc));
         StoreScreen genEmpty = new StoreScreen(StoreScreen.STORE_GENERAL, genWares, List.of(), 0, 0, 0);
-        System.out.println("General Store (L1, 340 AU, 0 food, no cloak): " + ctrl.choose(genEmpty, eq, w1, ge));
+        StoreController.Decision d5 = ctrl.choose(genEmpty, eq, w1, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("5. General Store (L1, 340 AU, 0 food, no cloak): " + d5);
+        check(tally, "General Store empty -> BUY", d5.action() == StoreController.Action.BUY);
+
+        // Scenario 6: General Store stocked at equilibrium (6 food + 5 torches + cloak) -> LEAVE (zero torch/ration spam!)
         eq[GearProps.EQ_BACK] = gc.parse("a Cloak [1,+0]   1.0 lb");
         List<InvEntry> genStocked = List.of(
                 inv('a', "6 Rations of Food", 6, 4.8f, ic, gc),
                 inv('b', "5 Wooden Torches (5000 turns)", 5, 11.0f, ic, gc));
         StoreScreen genDone = new StoreScreen(StoreScreen.STORE_GENERAL, genWares, genStocked, 0, 0, 0);
-        System.out.println("General Store (L1, 80 AU, 6 food + 5 torches + cloak): " + ctrl.choose(genDone, eq, w1Stocked, ge));
+        StoreController.Decision d6 = ctrl.choose(genDone, eq, w1Stocked, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("6. General Store (L1, 80 AU, 6 food + 5 torches + cloak): " + d6);
+        check(tally, "General Store stocked (6 food + 5 torches + cloak) -> LEAVE",
+                d6.action() == StoreController.Action.LEAVE);
+
+        // Scenario 7: General Store with Phial of Galadriel (NO_FUEL) + 6 food -> LEAVE (never buy torches!)
+        GearItem[] phialEq = eq.clone();
+        phialEq[GearProps.EQ_LIGHT] = gc.parse("the Phial of Galadriel   1.0 lb");
+        List<InvEntry> phialInv = List.of(inv('a', "6 Rations of Food", 6, 4.8f, ic, gc));
+        StoreScreen genPhial = new StoreScreen(StoreScreen.STORE_GENERAL, genWares, phialInv, 0, 0, 0);
+        StoreController.Decision d7 = ctrl.choose(genPhial, phialEq, w1Stocked, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("7. General Store (Phial of Galadriel, 6 food, 0 torches): " + d7);
+        check(tally, "General Store Phial -> LEAVE (no torches)", d7.action() == StoreController.Action.LEAVE);
+
+        // Scenario 8: Armoury with 20 AU and 0 food -> TownMemory reserves gold for food -> LEAVE!
+        List<Ware> armWares = List.of(ware('a', "Hard Leather Armour (-1) [6,+0]", 1, 10.0f, 18, ic, gc));
+        CharContext wPoor = new CharContext(0, 0, 1, 0, 0, 20, 0, 20, false, 18, 10, 10, 16, 16, true, 10f);
+        StoreScreen armPoor = new StoreScreen(StoreScreen.STORE_ARMOR, armWares, List.of(), 0, 0, 0);
+        StoreController.Decision d8 = ctrl.choose(armPoor, eq, wPoor, ge, ie, new TownMemory(), 0L, 0, 0f);
+        System.out.println("8. Armoury (L1, 20 AU, 0 food, 18 AU armor): " + d8);
+        check(tally, "Armoury with 20 AU & 0 food -> reserves food gold (LEAVE)",
+                d8.action() == StoreController.Action.LEAVE);
+
+        System.out.printf("Sanity probes: %d/%d PASS%n", tally[0], tally[1]);
+        return tally;
+    }
+
+    private static void check(int[] tally, String label, boolean ok) {
+        tally[1]++;
+        if (ok) tally[0]++;
+        System.out.printf("  [%s] %s%n", ok ? "PASS" : "FAIL", label);
     }
 
     private static Ware ware(char l, String d, int cnt, float wt, int p,

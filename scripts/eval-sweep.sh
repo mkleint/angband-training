@@ -4,15 +4,16 @@
 #
 # usage: scripts/eval-sweep.sh [options]
 #
-# Model selection (auto-discovers newest runs/{bc,gear,store}-[0-9]* checkpoint by default):
+# Model selection (auto-discovers newest runs/{bc,gear,inven,store}-[0-9]* checkpoint by default):
 #   --model PATH          BC run dir or bc-NNNN.params
 #   --gear-model PATH     GearScorer run dir, gear-NNNN.params, or 'none'
+#   --inven-model PATH    InvenScorer run dir, inven-NNNN.params, or 'none'
 #   --store-model PATH    StorePolicy run dir, store-NNNN.params, or 'none'
 #
 # Sweep definition:
 #   --preset NAME         built-in grid: default | quick | temps | switches (default: default)
 #   --spec "LABEL:ARGS"   custom config (repeatable; overrides --preset when given).
-#                         In ARGS, @GEAR@ and @STORE@ expand to --gear-model / --store-model paths.
+#                         In ARGS, @GEAR@, @INVEN@, and @STORE@ expand to model paths.
 #
 # Shared BcPlay options (applied before each spec's extra args; spec args override):
 #   --games N             games per config (default 50)
@@ -84,6 +85,7 @@ latest_model_dir() {
 
 model=""
 gear_model="auto"
+inven_model="auto"
 store_model="auto"
 preset="default"
 custom_specs=()
@@ -108,6 +110,7 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --model) model=$2; shift 2 ;;
         --gear-model) gear_model=$2; shift 2 ;;
+        --inven-model) inven_model=$2; shift 2 ;;
         --store-model) store_model=$2; shift 2 ;;
         --preset) preset=$2; shift 2 ;;
         --spec) custom_specs+=("$2"); shift 2 ;;
@@ -371,9 +374,18 @@ if [[ "$gear_model" == "auto" ]]; then
     gear_model=$(latest_model_dir gear)
     [[ -z "$gear_model" ]] && gear_model="none"
 fi
+if [[ "$inven_model" == "auto" ]]; then
+    inven_model=$(latest_model_dir inven)
+    [[ -z "$inven_model" ]] && inven_model="none"
+fi
 if [[ "$store_model" == "auto" ]]; then
     store_model=$(latest_model_dir store)
     [[ -z "$store_model" ]] && store_model="none"
+fi
+
+inven_full_flags=""
+if [[ "$inven_model" != "none" ]]; then
+    inven_full_flags=" --inven-model @INVEN@ --auto-inven"
 fi
 
 # Build spec list: each entry is "label:extra args"
@@ -386,8 +398,8 @@ else
             specs=(
                 "bc-only:--temperature 1.0"
                 "gear-autowield:--gear-model @GEAR@ --auto-wield --temperature 1.0"
-                "full-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 1.0"
-                "full-t0.7:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 0.7"
+                "full-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 1.0"
+                "full-t0.7:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.7"
             )
             ;;
         default)
@@ -396,16 +408,17 @@ else
                 "gear-passive:--gear-model @GEAR@ --temperature 1.0"
                 "gear-autowield:--gear-model @GEAR@ --auto-wield --temperature 1.0"
                 "store-only:--store-model @STORE@ --temperature 1.0"
-                "full-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 1.0"
-                "full-t0.8:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 0.8"
-                "full-t0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 0.5"
-                "full-t0.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 0.0"
-                "full-leave+0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --leave-bias 0.5 --temperature 1.0"
+                "full-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 1.0"
+                "full-t0.8:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.8"
+                "full-t0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.5"
+                "full-t0.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.0"
+                "full-leave+0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias 0.5 --temperature 1.0"
             )
             ;;
         temps)
             base_stack=""
             [[ "$gear_model" != "none" ]] && base_stack+=" --gear-model @GEAR@ --auto-wield"
+            [[ "$inven_model" != "none" ]] && base_stack+=" --inven-model @INVEN@ --auto-inven"
             [[ "$store_model" != "none" ]] && base_stack+=" --store-model @STORE@"
             for t in 0.0 0.3 0.6 0.8 1.0 1.2; do
                 specs+=("t${t}:${base_stack} --temperature ${t}")
@@ -420,10 +433,10 @@ else
                 "gear-margin0.75:--gear-model @GEAR@ --auto-wield --wield-margin 0.75 --temperature 1.0"
                 "gear-margin1.25:--gear-model @GEAR@ --auto-wield --wield-margin 1.25 --temperature 1.0"
                 "store-only:--store-model @STORE@ --temperature 1.0"
-                "full-default:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 1.0"
-                "full-leave-0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --leave-bias -0.5 --temperature 1.0"
-                "full-leave+0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --leave-bias 0.5 --temperature 1.0"
-                "full-leave+1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --leave-bias 1.0 --temperature 1.0"
+                "full-default:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 1.0"
+                "full-leave-0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias -0.5 --temperature 1.0"
+                "full-leave+0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias 0.5 --temperature 1.0"
+                "full-leave+1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias 1.0 --temperature 1.0"
             )
             ;;
         *)
@@ -468,11 +481,16 @@ for entry in "${specs[@]}"; do
         echo "skipping $label (requires --gear-model, none available)"
         continue
     fi
+    if [[ "$raw_extra" == *"@INVEN@"* && "$inven_model" == "none" ]]; then
+        echo "skipping $label (requires --inven-model, none available)"
+        continue
+    fi
     if [[ "$raw_extra" == *"@STORE@"* && "$store_model" == "none" ]]; then
         echo "skipping $label (requires --store-model, none available)"
         continue
     fi
     expanded=${raw_extra//@GEAR@/$gear_model}
+    expanded=${expanded//@INVEN@/$inven_model}
     expanded=${expanded//@STORE@/$store_model}
     active_labels+=("$label")
     active_cmds+=("$expanded")
@@ -486,6 +504,7 @@ fi
 echo "sweep output : $out"
 echo "bc model     : $model"
 echo "gear model   : $gear_model"
+echo "inven model  : $inven_model"
 echo "store model  : $store_model"
 echo "configs (${#active_labels[@]}) : ${active_labels[*]}"
 
@@ -504,6 +523,7 @@ mkdir -p "$out"
     echo "sweep started: $(date)"
     echo "bc_model=$model"
     echo "gear_model=$gear_model"
+    echo "inven_model=$inven_model"
     echo "store_model=$store_model"
     echo "preset=$preset"
     echo "configs=${active_labels[*]}"

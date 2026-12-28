@@ -5,3 +5,4 @@ target/
 scratch/
 runs/
 /nbactions.xml
+/hs_err_pid50758.log

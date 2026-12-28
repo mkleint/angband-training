@@ -22,6 +22,7 @@ import java.nio.file.Path;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -85,6 +86,7 @@ class GearAndStoreCpuLoadTest {
 
         try (GearEvaluator eval = GearEvaluator.load(tmp, Device.cpu())) {
             assertEquals(Device.cpu(), eval.device());
+            assertFalse(eval.scorer().wasWidenedFromLegacy121());
             GearEvaluator.UpgradeResult[] batch = eval.evaluateUpgradesBatch(ctx, eq, candidates, true);
             assertEquals(candidates.size(), batch.length);
             for (int i = 0; i < candidates.size(); i++) {
@@ -96,6 +98,67 @@ class GearAndStoreCpuLoadTest {
                 assertEquals(single.oldScore(), batch[i].oldScore(), 1e-4f);
                 assertEquals(single.delta(), batch[i].delta(), 1e-4f);
             }
+
+            // Exercise 2-slot joint swap evaluator in a single batched CPU pass
+            GearEvaluator.TwoSlotUpgrade two = eval.evaluateBestTwoSlotUpgrade(
+                    ctx, eq, candidates, batch, true, Float.NEGATIVE_INFINITY, null);
+            assertNotNull(two);
+            assertTrue(two.eqSlotA() != two.eqSlotB());
+            assertTrue(two.candIndexA() != two.candIndexB());
+            assertTrue(Float.isFinite(two.jointDelta()));
+            assertEquals(two.step1Delta() + two.step2Delta(), two.jointDelta(), 1e-4f);
+        }
+    }
+
+    @Test
+    void gearEvaluatorLoadsLegacy121CheckpointBackwardCompatiblyOnCpu() throws Exception {
+        Path legacyDir = Path.of("runs/gear-20261219-091824");
+        if (!java.nio.file.Files.isDirectory(legacyDir)) return;
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = baseEquipment();
+        CharContext ctx = new CharContext(0, 0, 15, 15, 15, 220, 0, 2000, false, 18.5f, 10f, 10f, 17f, 17f, true, 60f);
+        GearItem ringil = gc.parse("the Long Sword 'Ringil' (4d5) (+22,+25) <+10, +1>   13.0 lb");
+        GearItem dagger = gc.parse("a Dagger (1d4) (+0,+0)   1.2 lb");
+        assertNotNull(ringil);
+        assertNotNull(dagger);
+
+        try (GearEvaluator eval = GearEvaluator.load(legacyDir, Device.cpu())) {
+            assertEquals(Device.cpu(), eval.device());
+            assertTrue(eval.scorer().wasWidenedFromLegacy121(), "Legacy 121-dim checkpoint should be widened cleanly");
+            float[] scores = eval.scoreSlot(ctx, eq, GearProps.EQ_WEAPON, List.of(ringil, dagger));
+            assertEquals(2, scores.length);
+            assertTrue(Float.isFinite(scores[0]) && Float.isFinite(scores[1]));
+            assertTrue(scores[0] > scores[1] + 10.0f, "Ringil should strongly beat Dagger on widened legacy checkpoint");
+        }
+    }
+
+    @Test
+    void gearEvaluatorLoadsV22CheckpointOnCpuAndFindsTwoSlotGlovesRingUpgrade() throws Exception {
+        Path v22Dir = Path.of("runs/gear-20261228-081029");
+        if (!java.nio.file.Files.isDirectory(v22Dir)) return;
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = baseEquipment();
+        eq[GearProps.EQ_HANDS] = gc.parse("a Set of Leather Gloves [1,+4]   1.0 lb");
+        eq[GearProps.EQ_RIGHT] = gc.parse("a Ring of Free Action   0.2 lb");
+        eq[GearProps.EQ_LEFT] = gc.parse("a Ring of Protection [+8]   0.2 lb");
+        CharContext ctx = new CharContext(CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                20, 20, 20, 300, 0, 10000, false, 20f, 10f, 10f, 18f, 18f, true, 50f);
+
+        GearItem glovesFA = gc.parse("a Set of Leather Gloves of Free Action [1,+2]   1.0 lb");
+        GearItem ringSpeed = gc.parse("a Ring of Speed <+5>   0.2 lb");
+        assertNotNull(glovesFA);
+        assertNotNull(ringSpeed);
+
+        try (GearEvaluator eval = GearEvaluator.load(v22Dir, Device.cpu())) {
+            assertEquals(Device.cpu(), eval.device());
+            assertFalse(eval.scorer().wasWidenedFromLegacy121());
+            List<GearItem> cands = List.of(glovesFA, ringSpeed);
+            GearEvaluator.UpgradeResult[] single = eval.evaluateUpgradesBatch(ctx, eq, cands, true);
+            GearEvaluator.TwoSlotUpgrade two = eval.evaluateBestTwoSlotUpgrade(
+                    ctx, eq, cands, single, true, 1.50f, null);
+            assertNotNull(two, "2-slot joint swap (Gloves of FA + Ring of Speed) should clear joint margin");
+            assertTrue(two.jointDelta() > 1.50f);
+            assertTrue(two.eqSlotA() != two.eqSlotB());
         }
     }
 

@@ -2,13 +2,14 @@
 # Extract store decision examples from Borg traces and train StorePolicy (Module B).
 #
 # usage: scripts/train-store.sh [options] [trace dirs...]
-#   --data DIR         extracted dataset dir (default runs/store-data); skips extraction if train.sdec.gz exists
+#   --data DIR         extracted dataset dir (default runs/store-data-v2); skips extraction if train.sdec.gz exists
 #   --reextract        force re-extraction
 #   --gear-model PATH  optional Module A GearScorer dir/params to precompute gear upgrade scores
+#   --inven-model PATH optional Module C InvenScorer dir/params to precompute inven marginal scores
 #   --out DIR          output model dir (default runs/store-<timestamp>)
 #   --files N          limit trace files scanned during extraction (default all)
 #   --threads T        extraction threads (default 8)
-#   --buy-cap N        max repeated buys of same item per shop visit (default 6)
+#   --buy-cap N        max repeated buys of same item per shop visit (default 4)
 #   --epochs N         training epochs (default 20)
 #   --batch B          minibatch size (default 256)
 #   --buffer N         in-memory / streaming shuffle buffer size (default 100000)
@@ -20,9 +21,11 @@ cd "$(dirname "$0")/.."
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx4g}
 
-data_dir="runs/store-data"
+data_dir="runs/store-data-v2"
 out_dir=""
 gear_model=""
+inven_model=""
+extract_device="cpu"
 reextract=0
 extract_args=()
 train_args=()
@@ -33,10 +36,13 @@ while [[ $# -gt 0 ]]; do
         --data) data_dir=$2; shift 2 ;;
         --out) out_dir=$2; shift 2 ;;
         --gear-model) gear_model=$2; shift 2 ;;
+        --inven-model) inven_model=$2; shift 2 ;;
+        --extract-device) extract_device=$2; shift 2 ;;
         --reextract) reextract=1; shift ;;
         --files|--threads|--val-percent|--buy-cap) extract_args+=("$1" "$2"); shift 2 ;;
-        --epochs|--batch|--buffer|--lr|--device|--seed) train_args+=("$1" "$2"); shift 2 ;;
-        -h|--help) head -16 "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --device) train_args+=("$1" "$2"); shift 2 ;;
+        --epochs|--batch|--buffer|--lr|--seed) train_args+=("$1" "$2"); shift 2 ;;
+        -h|--help) head -17 "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) roots+=("$1"); shift ;;
     esac
 done
@@ -45,6 +51,10 @@ if [[ -z "$out_dir" ]]; then out_dir="runs/store-$(date +%Y%m%d-%H%M%S)"; fi
 if [[ -n "$gear_model" ]]; then
     extract_args+=(--gear-model "$gear_model")
     train_args+=(--gear-model "$gear_model")
+fi
+if [[ -n "$inven_model" ]]; then
+    extract_args+=(--inven-model "$inven_model")
+    train_args+=(--inven-model "$inven_model")
 fi
 
 echo "building..."
@@ -55,10 +65,11 @@ keepawake=()
 if command -v caffeinate >/dev/null; then keepawake=(caffeinate -i); fi
 
 if [[ "$reextract" -eq 1 || ! -f "$data_dir/train.sdec.gz" || ! -f "$data_dir/val.sdec.gz" ]]; then
-    echo "extracting store examples into $data_dir..."
-    "${keepawake[@]}" java $JAVA_OPTS -Dorg.slf4j.simpleLogger.defaultLogLevel=warn \
+    echo "extracting store examples into $data_dir (device=$extract_device)..."
+    OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "${keepawake[@]}" java $JAVA_OPTS \
+        -Dorg.slf4j.simpleLogger.defaultLogLevel=warn -Dai.djl.pytorch.num_interop_threads=1 -Dai.djl.pytorch.num_threads=1 \
         -cp "$cp" angband.training.store.StoreExampleExtractor \
-        --out "$data_dir" "${extract_args[@]}" "${roots[@]}" 2>&1 \
+        --out "$data_dir" --device "$extract_device" "${extract_args[@]}" "${roots[@]}" 2>&1 \
         | grep --line-buffered -v "LegacyTypeDispatch"
 fi
 

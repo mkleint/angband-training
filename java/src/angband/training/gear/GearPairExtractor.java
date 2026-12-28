@@ -55,10 +55,34 @@ public final class GearPairExtractor {
     public static final int SRC_DROP_GEAR = 3;
     public static final int SRC_SELL_GEAR = 4;
     public static final int SRC_LIGHT_SWAP = 5;
-    public static final int NUM_SOURCES = 6;
+    public static final int SRC_TAKEOFF = 6;
+    public static final int NUM_SOURCES = 7;
     public static final String[] SOURCE_NAMES = {
-            "wield_swap", "wield_empty", "buy_gear", "drop_gear", "sell_gear", "light_swap"
+            "wield_swap", "wield_empty", "buy_gear", "drop_gear", "sell_gear", "light_swap", "takeoff"
     };
+
+    /** Cancel transient A->B / B->A wield_swap round-trips within this many game turns. */
+    static final int ROUND_TRIP_MAX_TURNS = 50;
+    /** Look ahead at most this many records in the same life to resolve 2-finger store ring buys. */
+    static final int RING_BUY_LOOKAHEAD_RECS = 30;
+    /** Require at least this many records without re-equipping into the slot (or entering Home/Store) to confirm a takeoff. */
+    static final int TAKEOFF_CONFIRM_RECS = 30;
+
+    private static final long HARMFUL_FLAGS =
+            (1L << GearProps.flagIndex("AGGRAVATE"))
+            | (1L << GearProps.flagIndex("DRAIN_EXP"))
+            | (1L << GearProps.flagIndex("IMPAIR_HP"))
+            | (1L << GearProps.flagIndex("IMPAIR_MANA"))
+            | (1L << GearProps.flagIndex("NO_TELEPORT"))
+            | (1L << GearProps.flagIndex("AFRAID"));
+    private static final long NO_FUEL_MASK = 1L << GearProps.flagIndex("NO_FUEL");
+    private static final long DUP_SURVIVAL_FLAGS =
+            (1L << GearProps.flagIndex("FREE_ACT"))
+            | (1L << GearProps.flagIndex("SEE_INVIS"))
+            | (1L << GearProps.flagIndex("PROT_CONF"))
+            | (1L << GearProps.flagIndex("PROT_BLIND"))
+            | (1L << GearProps.flagIndex("HOLD_LIFE"));
+    private static final int ELEM_POIS = GearProps.elemIndex("POIS");
 
     private static final Pattern STORE_LINE = Pattern.compile("^\\s*([a-z])\\)\\s+(.+?)\\s+(\\d+\\.\\d)\\s+lb\\s+(\\d+)\\s*$");
 
@@ -126,13 +150,35 @@ public final class GearPairExtractor {
         void writeBatch(List<GearPair> batch) throws IOException;
     }
 
+    private static final class ExtractStats {
+        long decisions;
+        long cancelledRoundTripSwaps;
+        long recoveredRingBuys;
+        long takeoffsCancelled;
+        long highSignalDropsKept;
+
+        void add(ExtractStats o) {
+            decisions += o.decisions;
+            cancelledRoundTripSwaps += o.cancelledRoundTripSwaps;
+            recoveredRingBuys += o.recoveredRingBuys;
+            takeoffsCancelled += o.takeoffsCancelled;
+            highSignalDropsKept += o.highSignalDropsKept;
+        }
+    }
+
+    private record PendingSwap(int turn, int eqSlot, GearItem winner, GearItem loser, GearPair pair) {}
+
+    private record PendingRingBuy(long recIdx, GearItem bought, GearItem[] eqAtBuy, CharContext ctxAtBuy) {}
+
+    private record PendingTakeoff(long recIdx, int eqSlot, GearPair pair) {}
+
     private static void extractSplit(List<Path> files, Path dest, int threads, int dropKeepPct, String label)
             throws Exception {
         Path tmp = dest.resolveSibling(dest.getFileName() + ".tmp");
         ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Math.min(threads, Math.max(1, files.size()))));
         AtomicInteger doneFiles = new AtomicInteger();
         long[] counts = new long[NUM_SOURCES];
-        long decisions = 0;
+        ExtractStats totalStats = new ExtractStats();
         boolean ok = false;
         try {
             try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(
@@ -146,19 +192,19 @@ public final class GearPairExtractor {
                         }
                     }
                 };
-                List<Future<Long>> futures = new ArrayList<>(files.size());
+                List<Future<ExtractStats>> futures = new ArrayList<>(files.size());
                 for (Path f : files) {
                     futures.add(pool.submit(() -> {
-                        long dec = extractFile(f, dropKeepPct, sink);
+                        ExtractStats st = extractFile(f, dropKeepPct, sink);
                         int n = doneFiles.incrementAndGet();
                         if (n % 10 == 0 || n == files.size()) {
                             System.err.printf("  [%s] %d/%d files...%n", label, n, files.size());
                         }
-                        return dec;
+                        return st;
                     }));
                 }
-                for (Future<Long> fut : futures) {
-                    decisions += fut.get();
+                for (Future<ExtractStats> fut : futures) {
+                    totalStats.add(fut.get());
                 }
             }
             Files.move(tmp, dest, StandardCopyOption.REPLACE_EXISTING);
@@ -175,25 +221,33 @@ public final class GearPairExtractor {
             sb.append(SOURCE_NAMES[i]).append('=').append(String.format("%,d", counts[i]));
         }
         System.out.printf("%s: %,d pairs from %,d decisions -> %s (%s)%n",
-                label, total, decisions, dest, sb);
+                label, total, totalStats.decisions, dest, sb);
+        System.out.printf("  [%s P5] cancelled_round_trips=%,d, recovered_2finger_ring_buys=%,d, "
+                        + "takeoffs_cancelled=%,d, high_signal_drops_kept=%,d%n",
+                label, totalStats.cancelledRoundTripSwaps, totalStats.recoveredRingBuys,
+                totalStats.takeoffsCancelled, totalStats.highSignalDropsKept);
     }
 
-    private static long extractFile(Path file, int dropKeepPct, PairSink sink) throws IOException {
+    private static ExtractStats extractFile(Path file, int dropKeepPct, PairSink sink) throws IOException {
         GearCatalog gc = GearCatalog.get();
         List<GearPair> pairs = new ArrayList<>(WRITE_BATCH);
-        long decisions = 0;
+        ExtractStats stats = new ExtractStats();
         long lastLife = -1;
+        long lifeRecIdx = 0;
         float[] lastStats = new float[5];
         boolean hasLastStats = false;
         Set<String> seenInLife = new HashSet<>();
         int dropCounter = 0;
+        List<PendingSwap> pendingSwaps = new ArrayList<>();
+        List<PendingRingBuy> pendingRingBuys = new ArrayList<>();
+        List<PendingTakeoff> pendingTakeoffs = new ArrayList<>();
 
         TraceReader tr;
         try {
             tr = new TraceReader(file);
         } catch (IOException e) {
             System.err.println("warning: error reading " + file + ": " + e.getMessage());
-            return 0;
+            return stats;
         }
         try (tr) {
             while (true) {
@@ -205,14 +259,42 @@ public final class GearPairExtractor {
                     break;
                 }
                 if (rec == null) break;
-                decisions++;
+                stats.decisions++;
                 if (rec.life() != lastLife) {
+                    flushPendingSwaps(pendingSwaps, Integer.MAX_VALUE, pairs, seenInLife, sink);
+                    pendingRingBuys.clear();
+                    pendingTakeoffs.clear();
                     lastLife = rec.life();
+                    lifeRecIdx = 0;
                     hasLastStats = false;
                     seenInLife.clear();
                 }
+                lifeRecIdx++;
                 Snapshot s = rec.snapshot();
+                int turn = s.stat(Snapshot.TURN);
                 int[] k = rec.keys();
+
+                // Flush matured pending swaps & takeoffs and expire old pending 2-finger ring buys
+                if (!pendingSwaps.isEmpty()) {
+                    flushPendingSwaps(pendingSwaps, turn - ROUND_TRIP_MAX_TURNS, pairs, seenInLife, sink);
+                }
+                if (!pendingRingBuys.isEmpty()) {
+                    long curRec = lifeRecIdx;
+                    pendingRingBuys.removeIf(prb -> curRec - prb.recIdx > RING_BUY_LOOKAHEAD_RECS);
+                }
+                if (!pendingTakeoffs.isEmpty()) {
+                    long curRec = lifeRecIdx;
+                    for (int idx = 0; idx < pendingTakeoffs.size(); ) {
+                        PendingTakeoff pt = pendingTakeoffs.get(idx);
+                        if (curRec - pt.recIdx >= TAKEOFF_CONFIRM_RECS) {
+                            emitPair(pairs, seenInLife, pt.pair, sink);
+                            pendingTakeoffs.remove(idx);
+                        } else {
+                            idx++;
+                        }
+                    }
+                }
+
                 if (k.length == 0) continue;
 
                 // Keep sidebar STR..CON cached across store screens where the sidebar is hidden
@@ -230,7 +312,13 @@ public final class GearPairExtractor {
                 String header = storeHeader(s);
                 boolean inStore = header != null && header.contains("Store Inventory");
                 boolean inHome = header != null && header.contains("Home Inventory");
-                if (inHome) continue;
+                if (inHome) {
+                    if (!pendingTakeoffs.isEmpty()) {
+                        stats.takeoffsCancelled += pendingTakeoffs.size();
+                        pendingTakeoffs.clear();
+                    }
+                    continue;
+                }
 
                 // Fast pre-check before parsing equipment/context
                 int i = 0;
@@ -239,6 +327,10 @@ public final class GearPairExtractor {
                 int c = k[i];
 
                 if (inStore) {
+                    if (!pendingTakeoffs.isEmpty()) {
+                        stats.takeoffsCancelled += pendingTakeoffs.size();
+                        pendingTakeoffs.clear();
+                    }
                     // Store buy: <wareLetter>p...
                     if (c >= 'a' && c <= 'z' && i + 1 < k.length && k[i + 1] == 'p') {
                         String wareDesc = findStoreWare(s, (char) c);
@@ -248,11 +340,19 @@ public final class GearPairExtractor {
                             continue;
                         }
                         GearItem[] eq = gc.parseEquipment(s);
+                        CharContext ctx = charCtx(s, lastStats, hasLastStats);
                         int eqSlot = buyEquipSlot(bought.slot, eq);
-                        if (eqSlot < 0) continue;
+                        if (eqSlot < 0) {
+                            // Both ring fingers occupied: buffer and resolve when Borg wields the bought ring
+                            if (bought.slot == GearProps.SLOT_RING) {
+                                if (pendingRingBuys.size() >= 6) pendingRingBuys.remove(0);
+                                pendingRingBuys.add(new PendingRingBuy(lifeRecIdx, bought, eq, ctx));
+                            }
+                            continue;
+                        }
                         GearItem old = eq[eqSlot];
                         if (old.unknown || sameItem(bought, old)) continue;
-                        emit(pairs, seenInLife, SRC_BUY_GEAR, eqSlot, bought, old, eq, charCtx(s, lastStats, hasLastStats), sink);
+                        emit(pairs, seenInLife, SRC_BUY_GEAR, eqSlot, bought, old, eq, ctx, sink);
                     } else if (c == 's' && i + 1 < k.length && k[i + 1] != 'p') {
                         // Store sell: s<invLetter>
                         String invDesc = invDesc(s, k[i + 1]);
@@ -261,37 +361,106 @@ public final class GearPairExtractor {
                         if (sold == null || sold.unknown || sold.isDigger() || sold.slot == GearProps.SLOT_LIGHT) {
                             continue;
                         }
-                        if ((dropCounter++ % 100) >= dropKeepPct) continue;
                         GearItem[] eq = gc.parseEquipment(s);
                         int eqSlot = dropEquipSlot(sold.slot, eq, dropCounter);
                         if (eqSlot < 0) continue;
                         GearItem worn = eq[eqSlot];
                         if (!worn.present || worn.unknown || sameItem(worn, sold)) continue;
-                        emit(pairs, seenInLife, SRC_SELL_GEAR, eqSlot, worn, sold, eq, charCtx(s, lastStats, hasLastStats), sink);
+                        CharContext ctx = charCtx(s, lastStats, hasLastStats);
+                        boolean highSignal = isHighSignalContrast(eqSlot, worn, sold, eq, ctx);
+                        if (!highSignal && (dropCounter++ % 100) >= dropKeepPct) continue;
+                        if (highSignal) stats.highSignalDropsKept++;
+                        emit(pairs, seenInLife, SRC_SELL_GEAR, eqSlot, worn, sold, eq, ctx, sink);
                     }
                     continue;
                 }
 
-                // Outside store: wield ('w') or drop ('d', including after '{...borg ignore<Enter>d...')
+                // Outside store: wield ('w'), takeoff ('t'), or drop ('d', including after '{...borg ignore<Enter>d...')
                 if (c == 'w' && i + 1 < k.length) {
                     String invDesc = invDesc(s, k[i + 1]);
                     if (invDesc == null) continue;
                     GearItem cand = gc.parse(invDesc);
-                    if (cand == null || cand.unknown || cand.isDigger()) continue;
+                    if (cand == null) continue;
                     GearItem[] eq = gc.parseEquipment(s);
                     int eqSlot = wieldEquipSlot(cand.slot, eq, k, i + 2);
-                    if (eqSlot < 0) continue;
+                    // Cancel any pending takeoff on this slot (taking off then wielding is a swap/reshuffle)
+                    if (!pendingTakeoffs.isEmpty() && eqSlot >= 0) {
+                        int targetSlot = eqSlot;
+                        int beforeSz = pendingTakeoffs.size();
+                        pendingTakeoffs.removeIf(pt -> pt.eqSlot == targetSlot
+                                || (cand.slot == GearProps.SLOT_RING
+                                && (pt.eqSlot == GearProps.EQ_RIGHT || pt.eqSlot == GearProps.EQ_LEFT)));
+                        stats.takeoffsCancelled += beforeSz - pendingTakeoffs.size();
+                    }
+                    if (cand.unknown || cand.isDigger() || eqSlot < 0) continue;
+
+                    // Resolve buffered 2-finger store ring purchase once Borg wields the bought ring
+                    if (cand.slot == GearProps.SLOT_RING && !pendingRingBuys.isEmpty()
+                            && (eqSlot == GearProps.EQ_RIGHT || eqSlot == GearProps.EQ_LEFT)) {
+                        for (int idx = 0; idx < pendingRingBuys.size(); idx++) {
+                            PendingRingBuy prb = pendingRingBuys.get(idx);
+                            if (sameItem(cand, prb.bought)) {
+                                GearItem replacedAtBuy = prb.eqAtBuy[eqSlot];
+                                if (replacedAtBuy != null && !replacedAtBuy.unknown && !sameItem(prb.bought, replacedAtBuy)) {
+                                    emit(pairs, seenInLife, SRC_BUY_GEAR, eqSlot, prb.bought, replacedAtBuy,
+                                            prb.eqAtBuy, prb.ctxAtBuy, sink);
+                                    stats.recoveredRingBuys++;
+                                }
+                                pendingRingBuys.remove(idx);
+                                break;
+                            }
+                        }
+                    }
+
                     GearItem old = eq[eqSlot];
                     if (old.unknown) continue;
+                    CharContext ctx = charCtx(s, lastStats, hasLastStats);
                     if (!old.present) {
-                        emit(pairs, seenInLife, SRC_WIELD_EMPTY, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats), sink);
+                        emit(pairs, seenInLife, SRC_WIELD_EMPTY, eqSlot, cand, old, eq, ctx, sink);
                     } else if (cand.slot == GearProps.SLOT_LIGHT) {
                         boolean diffKind = cand.kindId != old.kindId || cand.egoId != old.egoId || cand.artId != old.artId;
                         if (diffKind || cand.fuelTurns > old.fuelTurns + 500) {
-                            emit(pairs, seenInLife, SRC_LIGHT_SWAP, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats), sink);
+                            emit(pairs, seenInLife, SRC_LIGHT_SWAP, eqSlot, cand, old, eq, ctx, sink);
                         }
                     } else if (!sameItem(cand, old)) {
-                        emit(pairs, seenInLife, SRC_WIELD_SWAP, eqSlot, cand, old, eq, charCtx(s, lastStats, hasLastStats), sink);
+                        // Buffer wield_swap and cancel transient A->B / B->A round-trips within 50 turns
+                        int matchIdx = -1;
+                        for (int idx = pendingSwaps.size() - 1; idx >= 0; idx--) {
+                            PendingSwap prev = pendingSwaps.get(idx);
+                            if (prev.eqSlot == eqSlot) {
+                                if (turn - prev.turn <= ROUND_TRIP_MAX_TURNS
+                                        && sameItem(cand, prev.loser) && sameItem(old, prev.winner)) {
+                                    matchIdx = idx;
+                                }
+                                break; // only cancel against the immediately preceding swap on this slot
+                            }
+                        }
+                        if (matchIdx >= 0) {
+                            pendingSwaps.remove(matchIdx);
+                            stats.cancelledRoundTripSwaps += 2;
+                        } else {
+                            GearPair gp = buildPair(SRC_WIELD_SWAP, eqSlot, cand, old, eq, ctx);
+                            pendingSwaps.add(new PendingSwap(turn, eqSlot, cand, old, gp));
+                        }
+                    }
+                } else if (c == 't' && i + 1 < k.length) {
+                    int eqSlot = equipSlotForLetter(k[i + 1]);
+                    if (eqSlot >= 0) {
+                        GearItem[] eq = gc.parseEquipment(s);
+                        GearItem removed = eq[eqSlot];
+                        if (removed.present && !removed.unknown && !removed.cursed && !removed.isDigger()) {
+                            CharContext ctx = charCtx(s, lastStats, hasLastStats);
+                            // Only treat 't' as (EMPTY > removed) when the item actually imposes a
+                            // penalty/encumbrance/negative bonus (filters out ring-finger reshuffles
+                            // and pre-Home/pre-swap takeoffs from borg-item-wear.c:285,1020,1196).
+                            if (isHarmfulOrEncumbering(eqSlot, removed, eq, ctx)) {
+                                GearItem empty = GearItem.empty(GearProps.EQUIP_TO_SLOT[eqSlot]);
+                                GearPair gp = buildPair(SRC_TAKEOFF, eqSlot, empty, removed, eq, ctx);
+                                pendingTakeoffs.add(new PendingTakeoff(lifeRecIdx, eqSlot, gp));
+                            } else {
+                                stats.takeoffsCancelled++;
+                            }
+                        }
                     }
                 } else if (c == 'd' || c == '{') {
                     // Use ItemActions.selections to catch both plain 'd' and '{<x>borg ignore<Enter>d<x>'
@@ -304,36 +473,167 @@ public final class GearPairExtractor {
                         if (dropped == null || dropped.unknown || dropped.isDigger() || dropped.slot == GearProps.SLOT_LIGHT) {
                             continue;
                         }
-                        if ((dropCounter++ % 100) >= dropKeepPct) continue;
                         GearItem[] eq = gc.parseEquipment(s);
                         int eqSlot = dropEquipSlot(dropped.slot, eq, dropCounter);
                         if (eqSlot < 0) continue;
                         GearItem worn = eq[eqSlot];
                         if (!worn.present || worn.unknown || sameItem(worn, dropped)) continue;
-                        emit(pairs, seenInLife, SRC_DROP_GEAR, eqSlot, worn, dropped, eq, charCtx(s, lastStats, hasLastStats), sink);
+                        CharContext ctx = charCtx(s, lastStats, hasLastStats);
+                        boolean highSignal = isHighSignalContrast(eqSlot, worn, dropped, eq, ctx);
+                        if (!highSignal && (dropCounter++ % 100) >= dropKeepPct) continue;
+                        if (highSignal) stats.highSignalDropsKept++;
+                        emit(pairs, seenInLife, SRC_DROP_GEAR, eqSlot, worn, dropped, eq, ctx, sink);
                     }
                 }
             }
         }
+        flushPendingSwaps(pendingSwaps, Integer.MAX_VALUE, pairs, seenInLife, sink);
         if (!pairs.isEmpty()) {
             sink.writeBatch(pairs);
             pairs.clear();
         }
-        return decisions;
+        return stats;
     }
 
-    private static void emit(List<GearPair> pairs, Set<String> seenInLife, int src, int eqSlot,
-            GearItem winner, GearItem loser, GearItem[] eq, CharContext ctx, PairSink sink) throws IOException {
+    /**
+     * True if {@code item} worn in {@code eqSlot} has a negative enchantment/modifier, harmful flag,
+     * elemental vulnerability, heavy-wield/shoot penalty, caster {@code cumber_armor} mana loss,
+     * Priest/Paladin unblessed edged penalty, or Necromancer/burnt-out light penalty.
+     */
+    static boolean isHarmfulOrEncumbering(int eqSlot, GearItem item, GearItem[] eq, CharContext ctx) {
+        if (item == null || !item.present) return false;
+        if (item.toHit < 0 || item.toDam < 0 || item.toAc < 0 || item.pvalMin < 0f) return true;
+        if ((item.flags & HARMFUL_FLAGS) != 0L) return true;
+        for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) {
+            if (item.resists[e] < 0) return true;
+        }
+        int cls = ctx.cls();
+        if (eqSlot == GearProps.EQ_LIGHT) {
+            if (cls == CombatCalc.CLASS_NECROMANCER) return true;
+            if ((item.flags & NO_FUEL_MASK) == 0L && item.artId == 0 && item.fuelTurns == 0) return true;
+        }
+        if (ctx.hasSidebarStats()) {
+            int strInd = CombatCalc.statIndex(CombatCalc.baseStat(ctx, CombatCalc.STAT_STR));
+            if (eqSlot == GearProps.EQ_WEAPON && CombatCalc.isHeavyWield(strInd, item.weightLb)) return true;
+            if (eqSlot == GearProps.EQ_BOW && CombatCalc.isHeavyShoot(strInd, item.weightLb)) return true;
+        }
+        if (eqSlot == GearProps.EQ_WEAPON && CombatCalc.isUnblessedEdged(cls, item, 0L)) return true;
+        int slot = GearProps.EQUIP_TO_SLOT[eqSlot];
+        if (CombatCalc.isCaster(cls) && CombatCalc.isArmorSlot(slot)) {
+            int curArmor = CombatCalc.totalArmorWeightTenths(eq);
+            int withoutArmor = Math.max(0, curArmor - Math.max(0, Math.round(item.weightLb * 10f)));
+            if (CombatCalc.calcArmorManaLoss(cls, curArmor) > CombatCalc.calcArmorManaLoss(cls, withoutArmor)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns true for rare, high-signal drop/sell pairs (heavy-wield/shoot, bow ammo mismatch,
+     * caster armor encumbrance, or duplicate survival ring/amulet rejections) that should bypass
+     * random subsampling.
+     */
+    static boolean isHighSignalContrast(int eqSlot, GearItem worn, GearItem other, GearItem[] eq, CharContext ctx) {
+        if (eqSlot == GearProps.EQ_WEAPON && ctx.hasSidebarStats()) {
+            CharContext base = GearFeatureEncoder.stripWornFromContext(ctx, worn, other.weightLb);
+            int baseStr = CombatCalc.statIndex(CombatCalc.baseStat(base, CombatCalc.STAT_STR));
+            int wornStr = CombatCalc.statIndex(CombatCalc.baseStat(base, CombatCalc.STAT_STR) + worn.mods[CombatCalc.STAT_STR]);
+            int otherStr = CombatCalc.statIndex(CombatCalc.baseStat(base, CombatCalc.STAT_STR) + other.mods[CombatCalc.STAT_STR]);
+            if (CombatCalc.isHeavyWield(wornStr, worn.weightLb) != CombatCalc.isHeavyWield(otherStr, other.weightLb)) {
+                return true;
+            }
+            // Also keep early-game STR <= 17 light-vs-heavy-weight contrasts
+            return baseStr <= 14 && Math.abs(worn.weightLb - other.weightLb) >= 15.0f;
+        }
+        if (eqSlot == GearProps.EQ_BOW) {
+            if (ctx.hasSidebarStats()) {
+                CharContext base = GearFeatureEncoder.stripWornFromContext(ctx, worn, other.weightLb);
+                int wornStr = CombatCalc.statIndex(CombatCalc.baseStat(base, CombatCalc.STAT_STR) + worn.mods[CombatCalc.STAT_STR]);
+                int otherStr = CombatCalc.statIndex(CombatCalc.baseStat(base, CombatCalc.STAT_STR) + other.mods[CombatCalc.STAT_STR]);
+                if (CombatCalc.isHeavyShoot(wornStr, worn.weightLb) != CombatCalc.isHeavyShoot(otherStr, other.weightLb)) {
+                    return true;
+                }
+            }
+            if ((ctx.ammoMask() & CombatCalc.AMMO_KNOWN) != 0) {
+                int wb = CombatCalc.bowAmmoBit(worn);
+                int ob = CombatCalc.bowAmmoBit(other);
+                if (wb != 0 && ob != 0 && wb != ob) {
+                    boolean wm = (ctx.ammoMask() & wb) != 0;
+                    boolean om = (ctx.ammoMask() & ob) != 0;
+                    if (wm != om) return true;
+                }
+            }
+            return false;
+        }
+        int slot = GearProps.EQUIP_TO_SLOT[eqSlot];
+        if (CombatCalc.isCaster(ctx.cls()) && CombatCalc.isArmorSlot(slot)) {
+            int curArmor = CombatCalc.totalArmorWeightTenths(eq);
+            int otherArmor = curArmor - Math.max(0, Math.round(worn.weightLb * 10f))
+                    + Math.max(0, Math.round(other.weightLb * 10f));
+            return CombatCalc.isCumberArmor(ctx.cls(), curArmor) != CombatCalc.isCumberArmor(ctx.cls(), otherArmor);
+        }
+        if (slot == GearProps.SLOT_RING || slot == GearProps.SLOT_AMULET) {
+            // Keep redundant survival ring/amulet rejections (e.g. dropping duplicate Ring of Resist Poison / FA)
+            boolean otherHasKey = other.resists[ELEM_POIS] >= 1 || (other.flags & DUP_SURVIVAL_FLAGS) != 0L;
+            if (otherHasKey) {
+                long otherKitRes = CombatCalc.intrinsicResMask(ctx.race(), ctx.cls());
+                long otherKitFlags = CombatCalc.intrinsicFlagMask(ctx.race(), ctx.cls(), ctx.clvl());
+                for (int i = 0; i < GearProps.NUM_EQUIP; i++) {
+                    if (i == eqSlot || eq[i] == null || !eq[i].present) continue;
+                    otherKitFlags |= eq[i].flags;
+                    if (eq[i].resists[ELEM_POIS] >= 1) otherKitRes |= 1L << ELEM_POIS;
+                }
+                boolean dupPois = other.resists[ELEM_POIS] >= 1 && ((otherKitRes >>> ELEM_POIS) & 1L) != 0L;
+                boolean dupFlag = (other.flags & DUP_SURVIVAL_FLAGS & otherKitFlags) != 0L;
+                if (dupPois || dupFlag) return true;
+            }
+        }
+        return false;
+    }
+
+    private static int equipSlotForLetter(int key) {
+        for (int i = 0; i < GearProps.EQUIP_LETTERS.length; i++) {
+            if (GearProps.EQUIP_LETTERS[i] == key) return i;
+        }
+        return -1;
+    }
+
+    private static void flushPendingSwaps(List<PendingSwap> pendingSwaps, int maxTurnInclusive,
+            List<GearPair> pairs, Set<String> seenInLife, PairSink sink) throws IOException {
+        for (int idx = 0; idx < pendingSwaps.size(); ) {
+            PendingSwap ps = pendingSwaps.get(idx);
+            if (ps.turn <= maxTurnInclusive) {
+                emitPair(pairs, seenInLife, ps.pair, sink);
+                pendingSwaps.remove(idx);
+            } else {
+                idx++;
+            }
+        }
+    }
+
+    private static GearPair buildPair(int src, int eqSlot, GearItem winner, GearItem loser,
+            GearItem[] eq, CharContext ctx) {
         String wStr = winner.present ? winner.raw : "";
         String lStr = loser.present ? loser.raw : "";
-        String dedupKey = src + "|" + eqSlot + "|" + wStr + "|" + lStr;
-        if (!seenInLife.add(dedupKey)) return;
         String[] other = new String[GearFeatureEncoder.NUM_OTHER];
         int j = 0;
         for (int i = 0; i < GearProps.NUM_EQUIP; i++) {
             if (i != eqSlot) other[j++] = eq[i].present ? eq[i].raw : "";
         }
-        pairs.add(new GearPair(src, eqSlot, wStr, lStr, other, ctx));
+        return new GearPair(src, eqSlot, wStr, lStr, other, ctx);
+    }
+
+    private static void emit(List<GearPair> pairs, Set<String> seenInLife, int src, int eqSlot,
+            GearItem winner, GearItem loser, GearItem[] eq, CharContext ctx, PairSink sink) throws IOException {
+        emitPair(pairs, seenInLife, buildPair(src, eqSlot, winner, loser, eq, ctx), sink);
+    }
+
+    private static void emitPair(List<GearPair> pairs, Set<String> seenInLife, GearPair gp, PairSink sink)
+            throws IOException {
+        String dedupKey = gp.source + "|" + gp.eqSlot + "|" + gp.winner + "|" + gp.loser;
+        if (!seenInLife.add(dedupKey)) return;
+        pairs.add(gp);
         if (pairs.size() >= WRITE_BATCH) {
             sink.writeBatch(pairs);
             pairs.clear();

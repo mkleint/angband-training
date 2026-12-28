@@ -44,6 +44,7 @@ latest_model_dir() {
 
 model=""
 gear_model=""
+inven_model="auto"
 store_model=""
 parallel=100
 decisions=1500000
@@ -51,18 +52,21 @@ out=""
 angband="../angband"
 dry_run=0
 has_auto_wield=0
+has_auto_inven=0
 extra_args=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model) model=$2; shift 2 ;;
         --gear-model) gear_model=$2; shift 2 ;;
+        --inven-model) inven_model=$2; shift 2 ;;
         --store-model) store_model=$2; shift 2 ;;
         --parallel) parallel=$2; shift 2 ;;
         --decisions) decisions=$2; shift 2 ;;
         --out) out=$2; shift 2 ;;
         --angband) angband=$2; shift 2 ;;
         --auto-wield|--no-auto-wield) has_auto_wield=1; extra_args+=("$1"); shift ;;
+        --auto-inven|--no-auto-inven) has_auto_inven=1; extra_args+=("$1"); shift ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help) usage 0 ;;
         *) extra_args+=("$1"); shift ;;
@@ -102,6 +106,11 @@ if [[ -z "$store_model" ]]; then
     fi
 fi
 
+if [[ "$inven_model" == "auto" ]]; then
+    inven_model=$(latest_model_dir inven)
+    [[ -z "$inven_model" ]] && inven_model="none"
+fi
+
 if [[ -z "$out" ]]; then
     out="data-dagger/iter-$(date +%Y%m%d-%H%M%S)"
 fi
@@ -115,6 +124,12 @@ cmd_args=(
     --angband "$angband"
     --out "$out"
 )
+if [[ "$inven_model" != "none" ]]; then
+    cmd_args+=(--inven-model "$inven_model")
+    if [[ "$has_auto_inven" -eq 0 ]]; then
+        cmd_args+=(--auto-inven)
+    fi
+fi
 if [[ "$has_auto_wield" -eq 0 ]]; then
     cmd_args+=(--auto-wield)
 fi
@@ -125,6 +140,7 @@ fi
 echo "output       : $out"
 echo "bc model     : $model"
 echo "gear model   : $gear_model"
+echo "inven model  : $inven_model"
 echo "store model  : $store_model"
 echo "parallel     : $parallel"
 echo "decisions    : $decisions"

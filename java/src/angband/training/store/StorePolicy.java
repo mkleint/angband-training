@@ -4,6 +4,8 @@ import angband.training.bc.IdEmbedding;
 import angband.training.gear.GearCatalog;
 import angband.training.gear.GearFeatureEncoder;
 
+import ai.djl.Device;
+import ai.djl.MalformedModelException;
 import ai.djl.ndarray.NDArray;
 import ai.djl.ndarray.NDArrays;
 import ai.djl.ndarray.NDList;
@@ -13,11 +15,18 @@ import ai.djl.ndarray.types.Shape;
 import ai.djl.nn.AbstractBlock;
 import ai.djl.nn.Activation;
 import ai.djl.nn.Block;
+import ai.djl.nn.Parameter;
 import ai.djl.nn.SequentialBlock;
 import ai.djl.nn.core.Linear;
 import ai.djl.nn.norm.Dropout;
 import ai.djl.training.ParameterStore;
 import ai.djl.util.PairList;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 
 /**
  * Listwise Store Controller network (Module B): scores every legal store ware to {@code BUY},
@@ -46,6 +55,7 @@ public final class StorePolicy extends AbstractBlock {
 
     private final IdEmbedding itemEmb, kindEmb, egoEmb, artEmb, storeEmb, raceEmb, classEmb;
     private final Block ctxNet, buyEnc, buyOut, sellEnc, sellOut, leaveNet;
+    private boolean widenedFromLegacyV1;
 
     public StorePolicy() {
         GearCatalog gc = GearCatalog.get();
@@ -141,6 +151,82 @@ public final class StorePolicy extends AbstractBlock {
     @Override
     public Shape[] getOutputShapes(Shape[] inputs) {
         return new Shape[] {new Shape(inputs[0].get(0), StoreFeatureEncoder.NUM_ACTIONS)};
+    }
+
+    /** True if {@link #loadParameters} widened a legacy v1 checkpoint (CTX=40, WARE=47, SELL=39). */
+    public boolean wasWidenedFromLegacyV1() {
+        return widenedFromLegacyV1;
+    }
+
+    /**
+     * Loads parameters, transparently widening legacy v1 checkpoints (e.g.
+     * {@code runs/store-20261219-091824}, with {@code CTX_DIM=40}, {@code WARE_DIM=47},
+     * {@code SELL_DIM=39}) by zero-padding the newly appended feature columns before the
+     * concatenated embeddings/context (preserving bit-identical logits).
+     */
+    @Override
+    public void loadParameters(NDManager manager, DataInputStream is)
+            throws IOException, MalformedModelException {
+        super.loadParameters(manager, is);
+        int idDim = ITEM_DIM + KIND_DIM + EGO_DIM + ART_DIM;
+        boolean wCtx = widenFirstLinearIfNeeded(manager, ctxNet,
+                StoreFeatureEncoder.LEGACY_CTX_DIM_40 + 3 * CAT_DIM,
+                StoreFeatureEncoder.CTX_DIM + 3 * CAT_DIM,
+                StoreFeatureEncoder.LEGACY_CTX_DIM_40);
+        boolean wBuy = widenFirstLinearIfNeeded(manager, buyEnc,
+                StoreFeatureEncoder.LEGACY_WARE_DIM_47 + idDim + CTX_OUT,
+                StoreFeatureEncoder.WARE_DIM + idDim + CTX_OUT,
+                StoreFeatureEncoder.LEGACY_WARE_DIM_47);
+        boolean wSell = widenFirstLinearIfNeeded(manager, sellEnc,
+                StoreFeatureEncoder.LEGACY_SELL_DIM_39 + idDim + CTX_OUT,
+                StoreFeatureEncoder.SELL_DIM + idDim + CTX_OUT,
+                StoreFeatureEncoder.LEGACY_SELL_DIM_39);
+        widenedFromLegacyV1 = wCtx || wBuy || wSell;
+    }
+
+    private static boolean widenFirstLinearIfNeeded(NDManager manager, Block seqBlock,
+            int legacyCols, int expectedCols, int insertAt) throws IOException, MalformedModelException {
+        Block firstLinear = seqBlock.getChildren().valueAt(0);
+        Parameter weightParam = firstLinear.getDirectParameters().get("weight");
+        if (weightParam == null || !weightParam.isInitialized()) return false;
+        NDArray oldArr = weightParam.getArray();
+        Shape shape = oldArr.getShape();
+        if (shape.dimension() != 2 || shape.get(1) != legacyCols || expectedCols == legacyCols) {
+            return false;
+        }
+        int rows = Math.toIntExact(shape.get(0));
+        int insertLen = expectedCols - legacyCols;
+        float[] oldW;
+        try (NDManager sub = oldArr.getManager().newSubManager()) {
+            oldArr.tempAttach(sub);
+            oldW = oldArr.toFloatArray();
+        }
+        float[] newW = new float[rows * expectedCols];
+        for (int r = 0; r < rows; r++) {
+            int src = r * legacyCols;
+            int dst = r * expectedCols;
+            System.arraycopy(oldW, src, newW, dst, insertAt);
+            // Newly added feature columns [insertAt .. insertAt + insertLen) remain 0.0f.
+            System.arraycopy(oldW, src + insertAt, newW, dst + insertAt + insertLen, legacyCols - insertAt);
+        }
+        byte[] encoded;
+        try (NDManager cpu = NDManager.newBaseManager(Device.cpu())) {
+            NDArray arr = cpu.create(newW, new Shape(rows, expectedCols));
+            arr.setName(weightParam.getName());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(newW.length * 4 + 128);
+            try (DataOutputStream dos = new DataOutputStream(baos)) {
+                dos.writeChar('P');
+                dos.writeByte(1);
+                dos.writeUTF(weightParam.getName());
+                dos.write(arr.encode());
+            }
+            encoded = baos.toByteArray();
+        }
+        DataType dt = oldArr.getDataType();
+        oldArr.close();
+        weightParam.load(manager, new DataInputStream(new ByteArrayInputStream(encoded)));
+        seqBlock.initialize(manager, dt, new Shape(1, expectedCols));
+        return true;
     }
 
     @Override

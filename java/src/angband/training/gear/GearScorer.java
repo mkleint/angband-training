@@ -2,6 +2,8 @@ package angband.training.gear;
 
 import angband.training.bc.IdEmbedding;
 
+import ai.djl.Device;
+import ai.djl.MalformedModelException;
 import ai.djl.ndarray.NDArray;
 import ai.djl.ndarray.NDArrays;
 import ai.djl.ndarray.NDList;
@@ -11,11 +13,18 @@ import ai.djl.ndarray.types.Shape;
 import ai.djl.nn.AbstractBlock;
 import ai.djl.nn.Activation;
 import ai.djl.nn.Block;
+import ai.djl.nn.Parameter;
 import ai.djl.nn.SequentialBlock;
 import ai.djl.nn.core.Linear;
 import ai.djl.nn.norm.Dropout;
 import ai.djl.training.ParameterStore;
 import ai.djl.util.PairList;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 
 /**
  * Context-aware gear value network {@code V(item, ctx) -> scalar} trained with pairwise
@@ -48,6 +57,7 @@ public final class GearScorer extends AbstractBlock {
     private final int numKinds, numEgos, numArts;
     private final IdEmbedding kindEmb, egoEmb, artEmb, raceEmb, classEmb;
     private final Block kitItemNet, ctxNet, scoreNet;
+    private boolean widenedFromLegacy121;
 
     public GearScorer() {
         this(GearCatalog.get().numKinds(), GearCatalog.get().numEgos(), GearCatalog.get().numArts());
@@ -131,6 +141,72 @@ public final class GearScorer extends AbstractBlock {
     @Override
     public Shape[] getOutputShapes(Shape[] inputs) {
         return new Shape[] {new Shape(inputs[0].get(0))};
+    }
+
+    /** True if {@link #loadParameters} widened a legacy 121-dim interact checkpoint to {@link GearFeatureEncoder#INTERACT_DIM}. */
+    public boolean wasWidenedFromLegacy121() {
+        return widenedFromLegacy121;
+    }
+
+    /**
+     * Loads parameters, transparently widening legacy {@code INTERACT_DIM=121} checkpoints (e.g.
+     * {@code runs/gear-20261219-091824}) to {@link GearFeatureEncoder#INTERACT_DIM} by zero-padding
+     * the new interaction columns before {@code ctxEmb} (preserving bit-identical logits).
+     */
+    @Override
+    public void loadParameters(NDManager manager, DataInputStream is)
+            throws IOException, MalformedModelException {
+        super.loadParameters(manager, is);
+        widenedFromLegacy121 = widenLegacyScoreNetIfNeeded(manager);
+    }
+
+    private boolean widenLegacyScoreNetIfNeeded(NDManager manager)
+            throws IOException, MalformedModelException {
+        Block firstLinear = scoreNet.getChildren().valueAt(0);
+        Parameter weightParam = firstLinear.getDirectParameters().get("weight");
+        if (weightParam == null || !weightParam.isInitialized()) return false;
+        NDArray oldArr = weightParam.getArray();
+        Shape shape = oldArr.getShape();
+        int itemIn = GearFeatureEncoder.ITEM_DIM + KIND_DIM + EGO_DIM + ART_DIM;
+        int legacyCols = itemIn + GearFeatureEncoder.LEGACY_INTERACT_DIM_121 + CTX_OUT;
+        int expectedCols = itemIn + GearFeatureEncoder.INTERACT_DIM + CTX_OUT;
+        if (shape.dimension() != 2 || shape.get(1) != legacyCols || expectedCols == legacyCols) {
+            return false;
+        }
+        int rows = Math.toIntExact(shape.get(0));
+        int insertAt = itemIn + GearFeatureEncoder.LEGACY_INTERACT_DIM_121;
+        int insertLen = expectedCols - legacyCols;
+        float[] oldW;
+        try (NDManager sub = oldArr.getManager().newSubManager()) {
+            oldArr.tempAttach(sub);
+            oldW = oldArr.toFloatArray();
+        }
+        float[] newW = new float[rows * expectedCols];
+        for (int r = 0; r < rows; r++) {
+            int src = r * legacyCols;
+            int dst = r * expectedCols;
+            System.arraycopy(oldW, src, newW, dst, insertAt);
+            // New interaction columns [insertAt .. insertAt + insertLen) remain 0.0f.
+            System.arraycopy(oldW, src + insertAt, newW, dst + insertAt + insertLen, legacyCols - insertAt);
+        }
+        byte[] encoded;
+        try (NDManager cpu = NDManager.newBaseManager(Device.cpu())) {
+            NDArray arr = cpu.create(newW, new Shape(rows, expectedCols));
+            arr.setName(weightParam.getName());
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(newW.length * 4 + 128);
+            try (DataOutputStream dos = new DataOutputStream(baos)) {
+                dos.writeChar('P');
+                dos.writeByte(1);
+                dos.writeUTF(weightParam.getName());
+                dos.write(arr.encode());
+            }
+            encoded = baos.toByteArray();
+        }
+        DataType dt = oldArr.getDataType();
+        oldArr.close();
+        weightParam.load(manager, new DataInputStream(new ByteArrayInputStream(encoded)));
+        scoreNet.initialize(manager, dt, new Shape(1, expectedCols));
+        return true;
     }
 
     @Override

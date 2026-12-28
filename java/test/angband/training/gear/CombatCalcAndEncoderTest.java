@@ -353,6 +353,66 @@ class CombatCalcAndEncoderTest {
     }
 
     @Test
+    void heavyWieldToHitPenaltyAndDpsCollapseAndRangedDps() {
+        int str17 = CombatCalc.statIndex(17f); // hold = 28 lb
+        int dex13 = CombatCalc.statIndex(13f);
+        GearItem dagger = GC.parse("a Dagger (1d4) (+0,+0)   1.2 lb");
+        GearItem lance = GC.parse("a Lance (2d8) (+4,+5)   30.0 lb");
+        GearItem shortSword = GC.parse("a Short Sword (1d7) (+2,+2)   8.0 lb");
+        assertNotNull(dagger);
+        assertNotNull(lance);
+        assertNotNull(shortSword);
+
+        // Exact Angband 4.2 heavy_wield to_h penalty: 2 * (hold - weight_lb)
+        assertEquals(0, CombatCalc.heavyWieldToHitPenalty(str17, 1.2f));
+        assertEquals(0, CombatCalc.heavyWieldToHitPenalty(str17, 28.0f));
+        assertEquals(-4, CombatCalc.heavyWieldToHitPenalty(str17, 30.0f));
+
+        // Heavy-wield DPS collapses below light Dagger at STR 17
+        float dpsSword = CombatCalc.calcMeleeDps(CombatCalc.CLASS_WARRIOR, shortSword, str17, dex13, 0, 0, 0L);
+        float dpsDagger = CombatCalc.calcMeleeDps(CombatCalc.CLASS_WARRIOR, dagger, str17, dex13, 0, 0, 0L);
+        float dpsLance = CombatCalc.calcMeleeDps(CombatCalc.CLASS_WARRIOR, lance, str17, dex13, 0, 0, 0L);
+        assertTrue(dpsSword > dpsDagger, "Short Sword should beat Dagger at STR 17");
+        assertTrue(dpsDagger > dpsLance, "Light Dagger should beat heavy 30lb Lance at STR 17");
+
+        // Ranged DPS + Ranger PF_FAST_SHOT + 0 usable DPS when missing matching ammo
+        GearItem shortBow = GC.parse("a Short Bow (x2) (+4,+4)   3.0 lb");
+        GearItem xbow = GC.parse("a Light Crossbow (x3) (+5,+5)   11.0 lb");
+        assertNotNull(shortBow);
+        assertNotNull(xbow);
+        int arrowOnly = CombatCalc.AMMO_KNOWN | CombatCalc.AMMO_ARROW;
+        int str16 = CombatCalc.statIndex(16f);
+        float bowRanger = CombatCalc.calcRangedDps(CombatCalc.CLASS_RANGER, 12, shortBow, str16, 0, 0, true, arrowOnly);
+        float bowWarrior = CombatCalc.calcRangedDps(CombatCalc.CLASS_WARRIOR, 12, shortBow, str16, 0, 0, true, arrowOnly);
+        float xbowNoBolts = CombatCalc.calcRangedDps(CombatCalc.CLASS_RANGER, 12, xbow, str16, 0, 0, true, arrowOnly);
+        assertTrue(bowRanger > bowWarrior, "Ranger PF_FAST_SHOT should exceed Warrior shots at L12");
+        assertEquals(0f, xbowNoBolts, 1e-5f, "Missing matching bolts should yield 0 usable ranged DPS");
+
+        // Verify v2.2 interaction features (121..124)
+        CharContext ranger12 = new CharContext(CombatCalc.RACE_ELF, CombatCalc.CLASS_RANGER,
+                12, 12, 12, 140, 30, 1500, true, 16f, 14f, 15f, 18f, 14f, true, 40f, arrowOnly);
+        GearItem[] empty = emptyEquip();
+        float[] kitA = new float[GearFeatureEncoder.KIT_AGG_DIM];
+        KitState ksBow = new KitState();
+        GearFeatureEncoder.encodeKitAgg(GearFeatureEncoder.otherEquip(empty, GearProps.EQ_BOW),
+                GearProps.EQ_BOW, ranger12, kitA, 0, ksBow);
+        float[] intBow = new float[GearFeatureEncoder.INTERACT_DIM];
+        float[] intXbow = new float[GearFeatureEncoder.INTERACT_DIM];
+        GearFeatureEncoder.encodeInteract(shortBow, ksBow, intBow, 0);
+        GearFeatureEncoder.encodeInteract(xbow, ksBow, intXbow, 0);
+        assertTrue(intBow[GearFeatureEncoder.INT_USABLE_RANGED_DPS] > 0f);
+        assertEquals(0f, intXbow[GearFeatureEncoder.INT_USABLE_RANGED_DPS], 1e-5f);
+        assertEquals(1f, intBow[GearFeatureEncoder.INT_RANGER_BOW_MATCH], 1e-5f);
+        assertEquals(0f, intXbow[GearFeatureEncoder.INT_RANGER_BOW_MATCH], 1e-5f);
+
+        // Angband 4.2 cumber_armor includes gloves weight (no legacy PF_CUMBER_GLOVE when under spell_weight)
+        assertFalse(CombatCalc.isCumberArmor(CombatCalc.CLASS_MAGE, 10));  // 1.0 lb Leather Gloves alone
+        assertFalse(CombatCalc.isCumberArmor(CombatCalc.CLASS_MAGE, 300)); // 30.0 lb exact cap
+        assertTrue(CombatCalc.isCumberArmor(CombatCalc.CLASS_MAGE, 335));  // 29.5 lb + 4.0 lb Caestus -> encumbered!
+        assertFalse(CombatCalc.isCumberArmor(CombatCalc.CLASS_WARRIOR, 500));
+    }
+
+    @Test
     void gearScorerForwardPassMatchesUpdatedDimensions() {
         try (Model model = Model.newInstance("gear-test", Device.cpu())) {
             GearScorer scorer = new GearScorer();

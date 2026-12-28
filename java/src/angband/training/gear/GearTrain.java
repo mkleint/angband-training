@@ -41,38 +41,55 @@ import java.util.Random;
  */
 public final class GearTrain {
 
-    /** Per-source sample weights: direct swaps and gear buys weighted highest. */
+    /** Per-source sample weights: direct swaps, buys, and verified negative takeoffs weighted highest. */
     private static final float[] SOURCE_WEIGHTS = {
             3.0f, // wield_swap
             1.0f, // wield_empty
             2.5f, // buy_gear
             0.3f, // drop_gear
             0.4f, // sell_gear
-            1.0f  // light_swap
+            1.0f, // light_swap
+            1.0f  // takeoff (EMPTY > harmful/encumbering removed_item)
     };
+
+    private static final long CRITICAL_SURVIVAL_FLAGS =
+            (1L << GearProps.flagIndex("FREE_ACT"))
+            | (1L << GearProps.flagIndex("SEE_INVIS"))
+            | (1L << GearProps.flagIndex("PROT_CONF"))
+            | (1L << GearProps.flagIndex("PROT_BLIND"))
+            | (1L << GearProps.flagIndex("HOLD_LIFE"))
+            | (1L << GearProps.flagIndex("TELEPATHY"));
+    private static final long RES_POIS_MASK = 1L << GearProps.elemIndex("POIS");
+    private static final long BASE4_RES_MASK =
+            (1L << GearProps.elemIndex("ACID"))
+            | (1L << GearProps.elemIndex("ELEC"))
+            | (1L << GearProps.elemIndex("FIRE"))
+            | (1L << GearProps.elemIndex("COLD"));
 
     private static void usage() {
         System.err.println("""
                 usage: GearTrain [options]
-                  --data DIR         directory containing train.gpair.gz and val.gpair.gz (default runs/gear-data)
+                  --data DIR         directory containing train.gpair.gz and val.gpair.gz (default runs/gear-data-v2)
                   --out DIR          output directory (default runs/gear-<timestamp>)
                   --device mps|cpu   (default mps)
-                  --epochs N         training epochs (default 20)
+                  --epochs N         training epochs (default 25)
                   --batch B          minibatch size (default 512)
                   --lr X             initial Adam learning rate (default 1e-3)
                   --seed S           (default 1)
+                  --probe-only PATH  skip training and run qualitative probe on existing checkpoint
                 """);
         System.exit(2);
     }
 
-    private record ParsedPair(int source, int eqSlot, float weight, boolean sameKind,
+    private record ParsedPair(int source, int eqSlot, float weight, boolean sameKind, boolean survivalUpgrade,
             GearItem winner, GearItem loser, GearItem[] other, CharContext ctx) {}
 
     public static void main(String[] args) throws Exception {
-        Path dataDir = Path.of("runs/gear-data");
+        Path dataDir = Path.of("runs/gear-data-v2");
         Path out = null;
+        Path probeOnly = null;
         String device = "mps";
-        int epochs = 20, batch = 512;
+        int epochs = 25, batch = 512;
         float lr = 1e-3f;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
@@ -84,9 +101,17 @@ public final class GearTrain {
                 case "--batch" -> batch = Integer.parseInt(args[++i]);
                 case "--lr" -> lr = Float.parseFloat(args[++i]);
                 case "--seed" -> seed = Long.parseLong(args[++i]);
+                case "--probe-only" -> probeOnly = Path.of(args[++i]);
                 case "-h", "--help" -> usage();
                 default -> usage();
             }
+        }
+        Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
+        if (probeOnly != null) {
+            try (GearEvaluator eval = GearEvaluator.load(probeOnly, dev)) {
+                runSanityProbe(eval);
+            }
+            return;
         }
         if (out == null) {
             out = Path.of("runs", "gear-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
@@ -99,7 +124,6 @@ public final class GearTrain {
         List<ParsedPair> val = parseAll(GearPairExtractor.readPairs(dataDir.resolve("val.gpair.gz")));
         System.out.printf("loaded %,d train pairs, %,d val pairs%n", train.size(), val.size());
 
-        Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         long totalSteps = (long) epochs * ((train.size() + batch - 1) / batch);
         Tracker lrTracker = Tracker.cosine()
                 .setBaseValue(lr)
@@ -112,7 +136,8 @@ public final class GearTrain {
             model.setBlock(scorer);
             DefaultTrainingConfig cfg = new DefaultTrainingConfig(Loss.l2Loss())
                     .optDevices(new Device[] {dev})
-                    .optOptimizer(Optimizer.adam().optLearningRateTracker(lrTracker).optClipGrad(1.0f).build());
+                    .optOptimizer(Optimizer.adam().optLearningRateTracker(lrTracker)
+                            .optWeightDecays(1e-4f).optClipGrad(1.0f).build());
 
             try (Trainer trainer = model.newTrainer(cfg);
                  PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("metrics.csv")))) {
@@ -138,7 +163,7 @@ public final class GearTrain {
                 int[] perm = new int[train.size()];
                 for (int i = 0; i < perm.length; i++) perm[i] = i;
 
-                double bestSwapAcc = -1.0;
+                double bestScore = -1.0;
                 long t0 = System.nanoTime();
                 for (int ep = 1; ep <= epochs; ep++) {
                     shuffle(perm, rng);
@@ -159,7 +184,7 @@ public final class GearTrain {
                             NDArray neg = diff.neg();
                             NDArray sp = neg.maximum(0f).add(diff.abs().neg().exp().add(1f).log());
                             NDArray pairLoss = sp.mul(bd.weights).sum().div(bd.weights.sum());
-                            NDArray reg = sw.square().add(sl.square()).mean().mul(1e-4f);
+                            NDArray reg = sw.square().add(sl.square()).mean().mul(2e-4f);
                             NDArray loss = pairLoss.add(reg);
                             gc.backward(loss);
                             trainer.step();
@@ -183,8 +208,10 @@ public final class GearTrain {
                             ep, trLoss, trAcc, ev.loss, ev.acc(), swapAcc, buyAcc, sameKindAcc, sec);
                     csv.flush();
 
-                    if (swapAcc >= bestSwapAcc) {
-                        bestSwapAcc = swapAcc;
+                    // Balance accuracy on real decisions with calibrated val_loss (prefers converged late epochs)
+                    double composite = 0.60 * swapAcc + 0.25 * buyAcc + 0.15 * ev.acc() - 25.0 * ev.loss;
+                    if (composite >= bestScore) {
+                        bestScore = composite;
                         model.setProperty("Epoch", String.valueOf(ep));
                         model.save(out, "gear");
                     }
@@ -221,10 +248,97 @@ public final class GearTrain {
                 other[j++] = g != null ? g : GearItem.empty(s);
             }
             boolean sameKind = w.present && l.present && w.kindId > 0 && w.kindId == l.kindId;
-            float weight = p.source() >= 0 && p.source() < SOURCE_WEIGHTS.length ? SOURCE_WEIGHTS[p.source()] : 1.0f;
-            out.add(new ParsedPair(p.source(), p.eqSlot(), weight, sameKind, w, l, other, p.ctx()));
+            boolean survivalUp = isSurvivalUpgrade(w, l, other, p.ctx());
+            float weight = computePairWeight(p.source(), p.eqSlot(), w, l, other, p.ctx());
+            out.add(new ParsedPair(p.source(), p.eqSlot(), weight, sameKind, survivalUp, w, l, other, p.ctx()));
         }
         return out;
+    }
+
+    /**
+     * Computes sample weight for a training pair, boosting rare high-signal drop/sell contrasts
+     * (heavy-weapon rejection, caster {@code cumber_armor} rejection, and redundant survival
+     * ring/amulet rejection) while downweighting noisy temporarily-drained-STR heavy-wield wins.
+     */
+    private static float computePairWeight(int source, int eqSlot, GearItem w, GearItem l,
+            GearItem[] other, CharContext ctx) {
+        float weight = source >= 0 && source < SOURCE_WEIGHTS.length ? SOURCE_WEIGHTS[source] : 1.0f;
+        boolean isDropOrSell = source == GearPairExtractor.SRC_DROP_GEAR || source == GearPairExtractor.SRC_SELL_GEAR;
+        int slot = GearProps.EQUIP_TO_SLOT[eqSlot];
+
+        if ((eqSlot == GearProps.EQ_WEAPON || eqSlot == GearProps.EQ_BOW) && ctx.hasSidebarStats()) {
+            GearItem worn = isDropOrSell ? w : l;
+            float extraSub = source == GearPairExtractor.SRC_BUY_GEAR ? 0f
+                    : (isDropOrSell ? (l.present ? l.weightLb : 0f) : (w.present ? w.weightLb : 0f));
+            CharContext base = GearFeatureEncoder.stripWornFromContext(ctx, worn, extraSub);
+            float baseStr = CombatCalc.baseStat(base, CombatCalc.STAT_STR);
+            int wStr = CombatCalc.statIndex(baseStr + (w.present ? w.mods[CombatCalc.STAT_STR] : 0f));
+            int lStr = CombatCalc.statIndex(baseStr + (l.present ? l.mods[CombatCalc.STAT_STR] : 0f));
+            boolean wHeavy = w.present && (eqSlot == GearProps.EQ_WEAPON
+                    ? CombatCalc.isHeavyWield(wStr, w.weightLb)
+                    : CombatCalc.isHeavyShoot(wStr, w.weightLb));
+            boolean lHeavy = l.present && (eqSlot == GearProps.EQ_WEAPON
+                    ? CombatCalc.isHeavyWield(lStr, l.weightLb)
+                    : CombatCalc.isHeavyShoot(lStr, l.weightLb));
+            if (!wHeavy && lHeavy && isDropOrSell) {
+                return Math.max(weight, 5.0f);
+            }
+            if (wHeavy && !lHeavy) {
+                return 0.1f; // noisy temporarily-drained-STR artifact hold
+            }
+        }
+
+        if (isDropOrSell && CombatCalc.isCaster(ctx.cls()) && CombatCalc.isArmorSlot(slot)) {
+            int otherArmor = 0;
+            for (GearItem g : other) {
+                if (g != null && g.present && CombatCalc.isArmorSlot(g.slot)) {
+                    otherArmor += Math.max(0, Math.round(g.weightLb * 10f));
+                }
+            }
+            boolean wCumber = CombatCalc.isCumberArmor(ctx.cls(),
+                    otherArmor + (w.present ? Math.max(0, Math.round(w.weightLb * 10f)) : 0));
+            boolean lCumber = CombatCalc.isCumberArmor(ctx.cls(),
+                    otherArmor + (l.present ? Math.max(0, Math.round(l.weightLb * 10f)) : 0));
+            if (!wCumber && lCumber) {
+                return Math.max(weight, 1.5f);
+            }
+        }
+
+        if (isDropOrSell && (slot == GearProps.SLOT_RING || slot == GearProps.SLOT_AMULET) && l.present) {
+            long kitFlags = CombatCalc.intrinsicFlagMask(ctx.race(), ctx.cls(), ctx.clvl());
+            long kitRes = CombatCalc.intrinsicResMask(ctx.race(), ctx.cls());
+            for (GearItem g : other) {
+                if (g == null || !g.present) continue;
+                kitFlags |= g.flags;
+                for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) if (g.resists[e] >= 1) kitRes |= 1L << e;
+            }
+            boolean dupPois = l.resists[GearProps.elemIndex("POIS")] >= 1 && (kitRes & RES_POIS_MASK) != 0L;
+            boolean dupFlag = (l.flags & CRITICAL_SURVIVAL_FLAGS & kitFlags) != 0L;
+            if (dupPois || dupFlag) {
+                return Math.max(weight, 1.3f);
+            }
+        }
+        return weight;
+    }
+
+    private static boolean isSurvivalUpgrade(GearItem w, GearItem l, GearItem[] other, CharContext ctx) {
+        if (!w.present) return false;
+        long covFlags = CombatCalc.intrinsicFlagMask(ctx.race(), ctx.cls(), ctx.clvl());
+        long covRes = CombatCalc.intrinsicResMask(ctx.race(), ctx.cls());
+        for (GearItem g : other) {
+            if (g == null || !g.present) continue;
+            covFlags |= g.flags;
+            for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) if (g.resists[e] >= 1) covRes |= 1L << e;
+        }
+        if (l.present) {
+            covFlags |= l.flags;
+            for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) if (l.resists[e] >= 1) covRes |= 1L << e;
+        }
+        if ((w.flags & CRITICAL_SURVIVAL_FLAGS & ~covFlags) != 0L) return true;
+        long wRes = 0L;
+        for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) if (w.resists[e] >= 1) wRes |= 1L << e;
+        long wanted = RES_POIS_MASK | (Math.max(ctx.depth(), ctx.maxDepth()) >= 10 ? BASE4_RES_MASK : 0L);
+        return (wRes & wanted & ~covRes) != 0L;
     }
 
     private record BatchData(NDArray winFeats, NDArray winIds, NDArray winInteract,
@@ -292,6 +406,9 @@ public final class GearTrain {
         long[] slotTot = new long[GearProps.NUM_SLOTS];
         long[] slotCor = new long[GearProps.NUM_SLOTS];
         long sameKindTot, sameKindCor;
+        List<Float> swapDiffsAll = new ArrayList<>();
+        List<Float> swapDiffsSurvival = new ArrayList<>();
+        List<Float> swapDiffsNumeric = new ArrayList<>();
 
         double acc() { return 100.0 * correct / Math.max(1, total); }
         double srcAcc(int s) { return 100.0 * srcCor[s] / Math.max(1, srcTot[s]); }
@@ -314,6 +431,24 @@ public final class GearTrain {
                             GearProps.SLOT_NAMES[s], 100.0 * slotCor[s] / slotTot[s], slotCor[s], slotTot[s]);
                 }
             }
+            System.out.println("Score calibration (val wield_swap sw - sl quantiles):");
+            printQuantiles("  all swaps      ", swapDiffsAll);
+            printQuantiles("  survival-lock  ", swapDiffsSurvival);
+            printQuantiles("  numeric/other  ", swapDiffsNumeric);
+        }
+
+        private static void printQuantiles(String label, List<Float> vals) {
+            if (vals.isEmpty()) return;
+            vals.sort(Float::compare);
+            int n = vals.size();
+            float p10 = vals.get(Math.min(n - 1, (int) (0.10 * n)));
+            float p25 = vals.get(Math.min(n - 1, (int) (0.25 * n)));
+            float p50 = vals.get(Math.min(n - 1, (int) (0.50 * n)));
+            float p75 = vals.get(Math.min(n - 1, (int) (0.75 * n)));
+            float p90 = vals.get(Math.min(n - 1, (int) (0.90 * n)));
+            long pos = vals.stream().filter(v -> v > 0f).count();
+            System.out.printf("%s n=%,5d acc=%5.2f%%  p10=%+5.2f  p25=%+5.2f  p50=%+5.2f  p75=%+5.2f  p90=%+5.2f%n",
+                    label, n, 100.0 * pos / n, p10, p25, p50, p75, p90);
         }
     }
 
@@ -348,6 +483,11 @@ public final class GearTrain {
                         ev.sameKindTot++;
                         if (ok) ev.sameKindCor++;
                     }
+                    if (p.source == GearPairExtractor.SRC_WIELD_SWAP) {
+                        ev.swapDiffsAll.add(diffs[i]);
+                        if (p.survivalUpgrade) ev.swapDiffsSurvival.add(diffs[i]);
+                        else ev.swapDiffsNumeric.add(diffs[i]);
+                    }
                 }
             }
         }
@@ -355,7 +495,17 @@ public final class GearTrain {
         return ev;
     }
 
+    private static int probePassed, probeTotal;
+
+    private static void checkProbe(String label, boolean ok) {
+        probeTotal++;
+        if (ok) probePassed++;
+        System.out.printf("  [%s] %s%n", ok ? "PASS" : "FAIL", label);
+    }
+
     private static void runSanityProbe(GearEvaluator eval) {
+        probePassed = 0;
+        probeTotal = 0;
         GearCatalog gc = GearCatalog.get();
         GearItem[] emptyKit = new GearItem[GearProps.NUM_EQUIP];
         for (int i = 0; i < GearProps.NUM_EQUIP; i++) emptyKit[i] = GearItem.empty(GearProps.EQUIP_TO_SLOT[i]);
@@ -370,7 +520,9 @@ public final class GearTrain {
                 "a Long Sword (2d5) (+4,+5)   13.0 lb",
                 "a Long Sword of Westernesse (2d5) (+8,+9) <+2>   13.0 lb",
                 "the Long Sword 'Ringil' (4d5) (+22,+25) <+10, +1>   13.0 lb");
-        probeRank(eval, "Warrior L15 weapons", warrior15, emptyKit, GearProps.EQ_WEAPON, weapons);
+        float[] w15 = probeRank(eval, "Warrior L15 weapons", warrior15, emptyKit, GearProps.EQ_WEAPON, weapons);
+        checkProbe("Ringil > Westernesse > +7,+5 Dagger > +0,+0 Dagger",
+                w15[5] > w15[4] && w15[4] > w15[1] && w15[1] > w15[0]);
 
         List<String> armor = List.of(
                 "(nothing)",
@@ -379,8 +531,35 @@ public final class GearTrain {
                 "Studded Leather Armour (-1) [12,+2]   10.0 lb",
                 "Full Plate Armour (-3) [25,+5]   38.0 lb",
                 "the Soft Leather Armour 'Hithlomir' [10,+20] <+3>   8.0 lb");
-        probeRank(eval, "Warrior L15 body armor", warrior15, emptyKit, GearProps.EQ_BODY, armor);
-        probeRank(eval, "Mage L15 body armor", mage15, emptyKit, GearProps.EQ_BODY, armor);
+        float[] wa15 = probeRank(eval, "Warrior L15 body armor", warrior15, emptyKit, GearProps.EQ_BODY, armor);
+        checkProbe("Warrior L15: Hithlomir > Full Plate > Studded Leather > Robe > (nothing)",
+                wa15[5] > wa15[4] && wa15[4] > wa15[3] && wa15[3] > wa15[1] && wa15[1] > wa15[0]);
+
+        float[] ma15 = probeRank(eval, "Mage L15 body armor (cumber_armor at >30lb)", mage15, emptyKit, GearProps.EQ_BODY, armor);
+        checkProbe("Mage L15: Hithlomir > Studded Leather > Full Plate 38lb",
+                ma15[5] > ma15[3] && ma15[3] > ma15[4]);
+        checkProbe("Mage L15: Robe of Resist Acid > Full Plate 38lb", ma15[2] > ma15[4]);
+
+        // Mage L15 gloves (Angband 4.2.5: no PF_CUMBER_GLOVE; cumber_armor applies when total armor weight > 30 lb)
+        List<String> gloves = List.of(
+                "(nothing)",
+                "a Set of Leather Gloves [1,+3]   1.0 lb",
+                "a Set of Leather Gloves of Free Action [1,+3]   1.0 lb",
+                "a Set of Caestus [5,+3]   4.0 lb");
+        float[] mgFree = probeRank(eval, "Mage L15 gloves (unencumbered, 0 lb other armor)", mage15, emptyKit, GearProps.EQ_HANDS, gloves);
+        checkProbe("Mage L15 unencumbered: Gloves of FA > plain Gloves > (nothing)",
+                mgFree[2] > mgFree[1] && mgFree[1] > mgFree[0]);
+
+        GearItem[] mageNearCap = emptyKit.clone();
+        mageNearCap[GearProps.EQ_BODY] = gc.parse("Chain Mail (-2) [16,+4]   22.0 lb");
+        mageNearCap[GearProps.EQ_HEAD] = gc.parse("an Iron Helm [5,+2]   7.5 lb"); // 29.5 lb total (cap 30.0 lb)
+        float[] mgCap = probeRank(eval, "Mage L15 gloves (29.5 lb armor: 4lb Caestus triggers cumber_armor)", mage15, mageNearCap, GearProps.EQ_HANDS, gloves);
+        checkProbe("Mage L15 at 29.5lb armor: Gloves of FA (1.0lb) > Caestus (4.0lb encumbering)",
+                mgCap[2] > mgCap[3]);
+
+        float[] wg15 = probeRank(eval, "Warrior L15 gloves", warrior15, emptyKit, GearProps.EQ_HANDS, gloves);
+        checkProbe("Warrior L15: Gloves of FA > plain Gloves > (nothing) and Caestus > (nothing)",
+                wg15[2] > wg15[1] && wg15[1] > wg15[0] && wg15[3] > wg15[0]);
 
         // Test kit synergy: comparing Ring of Resist Fire vs Ring of Free Action when wearing Resist Fire armor!
         List<String> rings = List.of(
@@ -389,43 +568,78 @@ public final class GearTrain {
                 "a Ring of Flames [+8]   0.2 lb",
                 "a Ring of Free Action   0.2 lb",
                 "a Ring of Speed <+5>   0.2 lb");
-        probeRank(eval, "Warrior L15 rings (empty kit)", warrior15, emptyKit, GearProps.EQ_RIGHT, rings);
+        float[] rEmpty = probeRank(eval, "Warrior L15 rings (empty kit)", warrior15, emptyKit, GearProps.EQ_RIGHT, rings);
+        checkProbe("Warrior L15 empty kit: Free Action > Protection [+5]", rEmpty[3] > rEmpty[1]);
+
         GearItem[] fireKit = emptyKit.clone();
         fireKit[GearProps.EQ_BODY] = gc.parse("a Red Dragon Scale Mail (-2) [30,+10]   20.0 lb");
         fireKit[GearProps.EQ_LEFT] = gc.parse("a Ring of Free Action   0.2 lb");
-        probeRank(eval, "Warrior L15 rings (already wearing Red DSM + Ring of Free Action)", warrior15, fireKit, GearProps.EQ_RIGHT, rings);
+        float[] rCov = probeRank(eval, "Warrior L15 rings (already wearing Red DSM + Ring of Free Action)", warrior15, fireKit, GearProps.EQ_RIGHT, rings);
+        checkProbe("Warrior L15 with FA+rFire: Speed <+5> > Protection [+5] > duplicate FA",
+                rCov[4] > rCov[1] && rCov[1] > rCov[3]);
 
         // P1: Low-STR L1 Dwarf Warrior heavy-weapon blow collapse probe (Dagger 1.2 lb vs Lance 30.0 lb)
         CharContext dwarfW1 = new CharContext(CombatCalc.RACE_DWARF, CombatCalc.CLASS_WARRIOR,
                 1, 1, 1, 22, 0, 100, false, 17, 7, 12, 13, 17, true, 25f);
-        probeRank(eval, "Dwarf Warrior L1 weapons (STR 17: Dagger vs 30lb Lance)", dwarfW1, emptyKit, GearProps.EQ_WEAPON, List.of(
+        float[] dw1 = probeRank(eval, "Dwarf Warrior L1 weapons (STR 17: Dagger vs 30lb Lance)", dwarfW1, emptyKit, GearProps.EQ_WEAPON, List.of(
                 "a Dagger (1d4) (+0,+0)   1.2 lb",
                 "a Lance (2d8) (+4,+5)   30.0 lb",
                 "a Short Sword (1d7) (+2,+2)   8.0 lb"));
+        checkProbe("Dwarf Warrior L1 STR 17: Short Sword > Dagger > 30lb heavy Lance",
+                dw1[2] > dw1[0] && dw1[0] > dw1[1]);
 
         // P3: Gnome (intrinsic FREE_ACT) rings probe
         CharContext gnome12 = new CharContext(CombatCalc.RACE_GNOME, CombatCalc.CLASS_MAGE,
                 12, 12, 12, 90, 50, 1500, true, 12, 18.5f, 12, 16, 14, true, 25f);
-        probeRank(eval, "Gnome Mage L12 rings (intrinsic FREE_ACT)", gnome12, emptyKit, GearProps.EQ_RIGHT, List.of(
+        float[] gn12 = probeRank(eval, "Gnome Mage L12 rings (intrinsic FREE_ACT)", gnome12, emptyKit, GearProps.EQ_RIGHT, List.of(
                 "a Ring of Protection [+8]   0.2 lb",
                 "a Ring of Free Action   0.2 lb"));
+        checkProbe("Gnome Mage L12 (intrinsic FA): Ring of Protection [+8] > Ring of Free Action",
+                gn12[0] > gn12[1]);
 
         // P1.3: Bow with matching ammo vs no matching ammo
         CharContext archerWithArrows = new CharContext(CombatCalc.RACE_ELF, CombatCalc.CLASS_RANGER,
                 12, 12, 12, 140, 30, 1500, true, 16, 14, 15, 18, 14, true, 40f,
                 CombatCalc.AMMO_KNOWN | CombatCalc.AMMO_ARROW);
-        probeRank(eval, "Elf Ranger L12 bows (has arrows, no bolts/shots)", archerWithArrows, emptyKit, GearProps.EQ_BOW, List.of(
+        float[] bow12 = probeRank(eval, "Elf Ranger L12 bows (has arrows, no bolts/shots)", archerWithArrows, emptyKit, GearProps.EQ_BOW, List.of(
                 "a Short Bow (x2) (+4,+4)   3.0 lb",
                 "a Light Crossbow (x3) (+5,+5)   11.0 lb",
                 "a Sling (x2) (+4,+4)   0.5 lb"));
+        checkProbe("Elf Ranger L12 (arrows only): Short Bow > Light Crossbow", bow12[0] > bow12[1]);
+        checkProbe("Elf Ranger L12 (arrows only): Short Bow > Sling", bow12[0] > bow12[2]);
+
+        // Warrior L38 missing rPois vs covered rPois
+        CharContext warrior38 = new CharContext(CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                38, 38, 38, 700, 0, 50000, false, 30f, 14f, 14f, 26f, 28f, true, 110f);
+        GearItem[] noPoisKit = emptyKit.clone();
+        noPoisKit[GearProps.EQ_BODY] = gc.parse("a Red Dragon Scale Mail (-2) [30,+10]   20.0 lb");
+        noPoisKit[GearProps.EQ_LEFT] = gc.parse("a Ring of Free Action   0.2 lb");
+        List<String> poisRings = List.of(
+                "a Ring of Resist Poison   0.2 lb",
+                "a Ring of Protection [+6]   0.2 lb");
+        float[] pMiss = probeRank(eval, "Warrior L38 rings (missing rPois)", warrior38, noPoisKit, GearProps.EQ_RIGHT, poisRings);
+        checkProbe("Warrior L38 missing rPois: Ring of Resist Poison > Ring of Protection [+6]",
+                pMiss[0] > pMiss[1]);
+
+        GearItem[] hasPoisKit = noPoisKit.clone();
+        hasPoisKit[GearProps.EQ_BODY] = gc.parse("a Green Dragon Scale Mail (-2) [30,+10]   20.0 lb");
+        float[] pCov = probeRank(eval, "Warrior L38 rings (already wearing Green DSM with rPois)", warrior38, hasPoisKit, GearProps.EQ_RIGHT, poisRings);
+        checkProbe("Warrior L38 covered rPois: Ring of Protection [+6] > duplicate Ring of Resist Poison",
+                pCov[1] > pCov[0]);
+
+        System.out.printf("%nQualitative Probe Summary: %d / %d PASSED%n", probePassed, probeTotal);
     }
 
-    private static void probeRank(GearEvaluator eval, String title, CharContext ctx, GearItem[] eq,
+    private static float[] probeRank(GearEvaluator eval, String title, CharContext ctx, GearItem[] eq,
             int eqSlot, List<String> rawItems) {
         GearCatalog gc = GearCatalog.get();
         int slot = GearProps.EQUIP_TO_SLOT[eqSlot];
         List<GearItem> items = new ArrayList<>();
-        for (String r : rawItems) items.add(r.equals("(nothing)") ? GearItem.empty(slot) : gc.parse(r));
+        for (String r : rawItems) {
+            GearItem g = r.equals("(nothing)") ? GearItem.empty(slot) : gc.parse(r);
+            if (g == null) throw new IllegalArgumentException("failed to parse probe item: " + r);
+            items.add(g);
+        }
         float[] scores = eval.scoreSlot(ctx, eq, eqSlot, items);
         List<Integer> order = new ArrayList<>();
         for (int i = 0; i < items.size(); i++) order.add(i);
@@ -434,6 +648,7 @@ public final class GearTrain {
         for (int idx : order) {
             System.out.printf("  %+6.2f  %s%n", scores[idx], rawItems.get(idx));
         }
+        return scores;
     }
 
     private static void shuffle(int[] a, Random rng) {

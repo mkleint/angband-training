@@ -161,6 +161,9 @@ public final class CombatCalc {
     private static final boolean[] CLASS_BLESS_WEAPON = {
             false, false, false, true, false, true, false, false, false
     };
+    private static final boolean[] CLASS_FAST_SHOT = {
+            false, false, false, false, false, false, false, true, false
+    };
 
     // Cached property bit indices
     private static final int TVAL_HAFTED = GearProps.tvalIndex("hafted");
@@ -246,6 +249,11 @@ public final class CombatCalc {
         return cls >= 0 && cls < NUM_CLASSES && CLASS_BLESS_WEAPON[cls];
     }
 
+    /** True for Ranger ({@code PF_FAST_SHOT} in {@code class.txt}). */
+    public static boolean classFastShot(int cls) {
+        return cls >= 0 && cls < NUM_CLASSES && CLASS_FAST_SHOT[cls];
+    }
+
     // --- Racial & class intrinsics (P3) ---
 
     /**
@@ -321,9 +329,27 @@ public final class CombatCalc {
         return weightTenths > 0 && ADJ_STR_HOLD[clampInd(strInd)] < (weightTenths / 10);
     }
 
+    /**
+     * Exact Angband 4.2 {@code heavy_wield} to-hit penalty ({@code player-calcs.c:2298-2301}):
+     * {@code 2 * (hold - weight_lb)} (negative) when heavy, else {@code 0}.
+     */
+    public static int heavyWieldToHitPenalty(int strInd, float weaponWeightLb) {
+        int weightLbFloor = Math.max(0, Math.round(weaponWeightLb * 10f)) / 10;
+        int hold = ADJ_STR_HOLD[clampInd(strInd)];
+        return weightLbFloor > hold ? 2 * (hold - weightLbFloor) : 0;
+    }
+
     /** True if {@code bowWeightLb} triggers {@code state->heavy_shoot} at {@code strInd}. */
     public static boolean isHeavyShoot(int strInd, float bowWeightLb) {
         return isHeavyWield(strInd, bowWeightLb);
+    }
+
+    /**
+     * Exact Angband 4.2 {@code heavy_shoot} to-hit penalty ({@code player-calcs.c:2259-2261}):
+     * {@code 2 * (hold - weight_lb)} (negative) when heavy, else {@code 0}.
+     */
+    public static int heavyShootToHitPenalty(int strInd, float bowWeightLb) {
+        return heavyWieldToHitPenalty(strInd, bowWeightLb);
     }
 
     /**
@@ -401,6 +427,10 @@ public final class CombatCalc {
     /**
      * Effective melee damage per round for {@code weapon} given effective STR/DEX indices,
      * off-weapon {@code +to_dam}, extra blows, and combined kit+weapon flags.
+     *
+     * <p>When {@code state->heavy_wield} triggers ({@code hold < floor(weight)}), Angband 4.2
+     * drops blows to {@code 1.0} and inflicts {@code to_h += 2 * (hold - weight)}, collapsing
+     * effective hit rate and DPS.
      */
     public static float calcMeleeDps(int cls, GearItem weapon, int strInd, int dexInd,
             int offWeaponToDam, int extraBlows, long allFlags) {
@@ -412,7 +442,50 @@ public final class CombatCalc {
         float mult = brandSlayMult(weapon);
         int blessDam = (classBlessWeapon(cls) && !isUnblessedEdged(cls, weapon, allFlags)) ? 2 : 0;
         float perBlow = avgDice * mult + weapon.toDam + offWeaponToDam + ADJ_STR_TD[sInd] + blessDam;
-        return Math.max(0f, blows * Math.max(0f, perBlow));
+        float dps = Math.max(0f, blows * Math.max(0f, perBlow));
+        int heavyPen = heavyWieldToHitPenalty(sInd, weapon.weightLb);
+        if (heavyPen < 0) {
+            dps *= 0.20f / (1.0f + 0.10f * (-heavyPen));
+        }
+        return dps;
+    }
+
+    /**
+     * Effective ranged damage per round for {@code bow} using Angband 4.2's {@code num_shots}
+     * and {@code ammo_mult} rules ({@code player-calcs.c:2255-2288}). When {@code requireMatchingAmmo}
+     * is {@code true} and {@code ammoMask} indicates the player lacks matching ammo, returns {@code 0f}.
+     */
+    public static float calcRangedDps(int cls, int clvl, GearItem bow, int strInd,
+            int extraShotsTenths, int extraMight, boolean requireMatchingAmmo, int ammoMask) {
+        if (bow == null || !bow.present || bow.slot != GearProps.SLOT_BOW) return 0f;
+        int ammoBit = bowAmmoBit(bow);
+        if (requireMatchingAmmo && (ammoMask & AMMO_KNOWN) != 0 && ammoBit != 0 && (ammoMask & ammoBit) == 0) {
+            return 0f;
+        }
+        int sInd = clampInd(strInd);
+        int heavyPen = heavyShootToHitPenalty(sInd, bow.weightLb);
+        int shotsTenths = 10;
+        int mult = Math.max(1, bow.bowMult);
+        if (heavyPen == 0) {
+            shotsTenths += extraShotsTenths;
+            mult = Math.max(1, mult + extraMight);
+            if (classFastShot(cls)) {
+                shotsTenths += Math.max(0, clvl) / 3;
+            }
+        }
+        if (shotsTenths < 10) shotsTenths = 10;
+        float ammoAvgDice = switch (ammoBit) {
+            case AMMO_SHOT -> 2.0f;  // 1d3
+            case AMMO_ARROW -> 2.5f; // 1d4
+            case AMMO_BOLT -> 3.0f;  // 1d5
+            default -> 2.5f;
+        };
+        float perShot = Math.max(0f, (ammoAvgDice + bow.toDam) * mult);
+        float dps = (shotsTenths / 10.0f) * perShot;
+        if (heavyPen < 0) {
+            dps *= 0.20f / (1.0f + 0.10f * (-heavyPen));
+        }
+        return dps;
     }
 
     /** Returns {@link #AMMO_SHOT}, {@link #AMMO_ARROW}, {@link #AMMO_BOLT}, or 0 for non-bows. */
@@ -456,6 +529,19 @@ public final class CombatCalc {
         if (maxWgt <= 0) return 0;
         int excess = (armorWeightTenths - maxWgt) / 10;
         return Math.max(0, excess);
+    }
+
+    /**
+     * True if {@code cls} is a spellcaster whose total equipped armor weight across all 6 armor
+     * slots ({@code BODY, CLOAK, SHIELD, HAT, GLOVES, BOOTS}) exceeds {@code class.magic.spell_weight}
+     * and triggers {@code state->cumber_armor} ({@code player-calcs.c:1503-1532}).
+     *
+     * <p>Note: Angband 4.2 removed legacy 3.x {@code PF_CUMBER_GLOVE}; plain gloves incur zero
+     * mana or spell-fail penalty in Angband 4.2 unless their weight pushes total armor weight
+     * past {@code spell_weight}.
+     */
+    public static boolean isCumberArmor(int cls, int armorWeightTenths) {
+        return calcArmorManaLoss(cls, armorWeightTenths) > 0;
     }
 
     /** Net maximum SP after armor weight penalty ({@code player-calcs.c:1480-1536}). */

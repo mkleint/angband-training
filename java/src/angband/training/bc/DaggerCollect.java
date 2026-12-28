@@ -3,6 +3,7 @@ package angband.training.bc;
 import ai.djl.Device;
 import ai.djl.Model;
 import angband.training.gear.GearEvaluator;
+import angband.training.inven.InvenEvaluator;
 import angband.training.store.StoreController;
 
 import java.nio.file.Files;
@@ -51,6 +52,10 @@ public final class DaggerCollect {
                   --auto-wield           enable auto-wield with --gear-model (default: ON)
                   --no-auto-wield        disable auto-wield
                   --wield-margin X       minimum score gain for auto-wield (default 0.75)
+                  --inven-model PATH     optional InvenScorer run dir or inven-*.params
+                  --auto-inven           enable active pack equilibrium with --inven-model (default: ON when --inven-model given)
+                  --no-auto-inven        disable active pack equilibrium
+                  --pickup-margin X      minimum score for auto-inven pickup (default 0.75)
                   --leave-bias X         logit bias added to LEAVE in --store-model (default 0.0)
                   --allow-no-helpers     explicitly allow omitting --gear-model / --store-model (debug/test only)
                   --record N             save key/screen logs for the first N games (default 2)
@@ -60,16 +65,17 @@ public final class DaggerCollect {
     }
 
     public static void main(String[] args) throws Exception {
-        Path modelPath = null, gearModelPath = null, storeModelPath = null, out = null, angband = Path.of("../angband");
+        Path modelPath = null, gearModelPath = null, storeModelPath = null, invenModelPath = null,
+                out = null, angband = Path.of("../angband");
         long targetDecisions = 1_000_000L;
         int maxGames = 100_000, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20;
         int burstLen = 12, burstMax = 24, contextSteps = 12, burstCooldown = 30, unstickAfter = 12, maxRecordsPerGame = 4000;
         double probeProb = 0.004;
         int record = 2, recordScreens = 300;
         double[] temps = {1.0, 0.8, 0.7, 0.6, 0.5};
-        float wieldMargin = 0.75f, leaveBias = 0.0f;
+        float wieldMargin = 0.75f, leaveBias = 0.0f, pickupMargin = 0.75f;
         String device = "mps";
-        boolean fixed = false, autoStudy = true, autoWield = true, rawWeights = false, recordPrompts = false;
+        boolean fixed = false, autoStudy = true, autoWield = true, autoInven = true, rawWeights = false, recordPrompts = false;
         boolean allowNoHelpers = false;
         long seed = 1001L;
 
@@ -103,6 +109,10 @@ public final class DaggerCollect {
                 case "--no-auto-wield" -> autoWield = false;
                 case "--wield-margin" -> wieldMargin = Float.parseFloat(args[++i]);
                 case "--store-model" -> storeModelPath = Path.of(args[++i]);
+                case "--inven-model" -> invenModelPath = Path.of(args[++i]);
+                case "--auto-inven" -> autoInven = true;
+                case "--no-auto-inven" -> autoInven = false;
+                case "--pickup-margin" -> pickupMargin = Float.parseFloat(args[++i]);
                 case "--leave-bias" -> leaveBias = Float.parseFloat(args[++i]);
                 case "--allow-no-helpers" -> allowNoHelpers = true;
                 case "--record" -> record = Integer.parseInt(args[++i]);
@@ -131,6 +141,10 @@ public final class DaggerCollect {
             System.err.println("error: --store-model path does not exist: " + storeModelPath);
             System.exit(2);
         }
+        if (invenModelPath != null && !Files.exists(invenModelPath)) {
+            System.err.println("error: --inven-model path does not exist: " + invenModelPath);
+            System.exit(2);
+        }
         if (burstLen <= 0) throw new IllegalArgumentException("--burst-len must be > 0");
         if (burstMax < burstLen) burstMax = burstLen;
 
@@ -147,13 +161,17 @@ public final class DaggerCollect {
 
         try (Model model = BcPlay.loadModel(modelPath, dev, rawWeights);
              GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, Device.cpu()) : null;
+             InvenEvaluator inven = invenModelPath != null ? InvenEvaluator.load(invenModelPath, Device.cpu()) : null;
              StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, Device.cpu()) : null) {
             boolean useAutoWield = autoWield && gear != null;
+            boolean useAutoInven = autoInven && inven != null;
             if (gear != null) System.out.printf("gear model %s on %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, gear.device(), useAutoWield, wieldMargin);
+            if (inven != null) System.out.printf("inven model %s on %s (auto-inven=%s, pickup-margin=%.2f)%n", invenModelPath, inven.device(), useAutoInven, pickupMargin);
             if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f)%n", storeModelPath, storeCtrl.device(), leaveBias);
             BcPlay.DaggerConfig cfg = new BcPlay.DaggerConfig(out, targetDecisions, burstLen, burstMax,
                     probeProb, burstCooldown, unstickAfter, maxRecordsPerGame, temps, recordPrompts, contextSteps);
-            BcPlay.runDagger(model, gear, useAutoWield, wieldMargin, storeCtrl, leaveBias, angband, out,
+            BcPlay.runDagger(model, gear, useAutoWield, wieldMargin, inven, useAutoInven, pickupMargin,
+                    storeCtrl, leaveBias, angband, out,
                     maxGames, parallel, maxActions, stuck, escapeAfter, record, recordScreens,
                     fixed, autoStudy, seed, cfg);
         }

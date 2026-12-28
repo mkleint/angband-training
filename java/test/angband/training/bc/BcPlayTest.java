@@ -14,7 +14,9 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -198,6 +200,11 @@ class BcPlayTest {
     /** Builds a synthetic Snapshot waiting for a command (or in a store / prompt) with given panels and stats. */
     private static Snapshot makeSnap(int chp, int mhp, int turn, boolean store, boolean waitingForCmd,
             List<String> invenRows, List<String> equipRows) {
+        return makeSnap(chp, mhp, turn, store, waitingForCmd, invenRows, equipRows, List.of("You can see no monsters."));
+    }
+
+    private static Snapshot makeSnap(int chp, int mhp, int turn, boolean store, boolean waitingForCmd,
+            List<String> invenRows, List<String> equipRows, List<String> monlistRows) {
         int[] stats = new int[Snapshot.NSTATS];
         stats[Snapshot.CHP] = chp;
         stats[Snapshot.MHP] = mhp;
@@ -226,6 +233,9 @@ class BcPlayTest {
         }
         for (int y = 0; y < equipRows.size() && y < Snapshot.ROWS; y++) {
             putRow(pchars, Snapshot.EQUIP * Snapshot.CELLS, y, equipRows.get(y));
+        }
+        for (int y = 0; y < monlistRows.size() && y < Snapshot.ROWS; y++) {
+            putRow(pchars, Snapshot.MONLIST * Snapshot.CELLS, y, monlistRows.get(y));
         }
 
         ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
@@ -466,5 +476,165 @@ class BcPlayTest {
         assertEquals(1, evalCalls.get());
         assertNull(BcPlay.selectAutoWieldCandidate(snap, ctx, 400, 0, lastWield2, removed2, 0.75f, cache3, downgradeEval));
         assertEquals(1, evalCalls.get());
+    }
+
+    @Test
+    void adaptiveSurvivalMarginLowersThresholdOnlyForMissingCriticalFlagsOrResists() {
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = new GearItem[GearProps.NUM_EQUIP];
+        for (int i = 0; i < GearProps.NUM_EQUIP; i++) eq[i] = GearItem.empty(GearProps.EQUIP_TO_SLOT[i]);
+        eq[GearProps.EQ_RIGHT] = gc.parse("a Ring of Protection [+5]   0.2 lb");
+
+        GearItem ringFA = gc.parse("a Ring of Free Action   0.2 lb");
+        GearItem ringPois = gc.parse("a Ring of Resist Poison   0.2 lb");
+        GearItem ringFire = gc.parse("a Ring of Flames [+8]   0.2 lb");
+        GearItem ringProt8 = gc.parse("a Ring of Protection [+8]   0.2 lb");
+        assertNotNull(ringFA);
+        assertNotNull(ringPois);
+        assertNotNull(ringFire);
+        assertNotNull(ringProt8);
+
+        CharContext human5 = new CharContext(CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                10, 5, 5, 120, 0, 1000, false, 18f, 10f, 10f, 16f, 16f, true, 40f);
+        CharContext human15 = new CharContext(CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                15, 15, 15, 220, 0, 2000, false, 18.5f, 10f, 10f, 17f, 17f, true, 50f);
+        CharContext gnome15 = new CharContext(CombatCalc.RACE_GNOME, CombatCalc.CLASS_MAGE,
+                15, 15, 15, 110, 60, 2000, true, 12f, 18.5f, 12f, 16f, 14f, true, 30f);
+
+        // Missing FREE_ACT & rPois -> lowered to 0.30f
+        assertEquals(0.30f, BcPlay.effectiveWieldMargin(human5, eq, GearProps.EQ_RIGHT, ringFA, 0.75f), 1e-4f);
+        assertEquals(0.30f, BcPlay.effectiveWieldMargin(human5, eq, GearProps.EQ_RIGHT, ringPois, 0.75f), 1e-4f);
+        // Pure numeric AC upgrade keeps full 0.75f
+        assertEquals(0.75f, BcPlay.effectiveWieldMargin(human15, eq, GearProps.EQ_RIGHT, ringProt8, 0.75f), 1e-4f);
+        // Base-4 resist (rFire) lowers threshold at maxDepth >= 10, but NOT at maxDepth < 10
+        assertEquals(0.75f, BcPlay.effectiveWieldMargin(human5, eq, GearProps.EQ_RIGHT, ringFire, 0.75f), 1e-4f);
+        assertEquals(0.30f, BcPlay.effectiveWieldMargin(human15, eq, GearProps.EQ_RIGHT, ringFire, 0.75f), 1e-4f);
+        // Gnome already has intrinsic FREE_ACT -> Ring of FA does NOT lower threshold!
+        assertEquals(0.75f, BcPlay.effectiveWieldMargin(gnome15, eq, GearProps.EQ_RIGHT, ringFA, 0.75f), 1e-4f);
+        // Empty slot always returns 0.0f
+        assertEquals(0.0f, BcPlay.effectiveWieldMargin(human15, eq, GearProps.EQ_LEFT, ringProt8, 0.75f), 1e-4f);
+    }
+
+    @Test
+    void twoSlotJointSwapFiresWhenNoSingleSlotPassesAndGlovesUnlockRingSlot() {
+        // Wearing plain Leather Gloves [1,+4] + Ring of Free Action + Ring of Protection [+8]
+        // Pack has Leather Gloves of Free Action [1,+2] (delta -0.10 alone) + Ring of Speed <+5> (delta +0.50 alone,
+        // blocked by 0.75 margin when dropping FA; once Gloves of FA are worn, Ring of Speed delta becomes +4.20!)
+        List<String> inv = List.of(
+                "Burden 40.0 lb",
+                "a) a Set of Leather Gloves of Free Action [1,+2]   1.0 lb",
+                "b) a Ring of Speed <+5>   0.2 lb");
+        List<String> eq = List.of(
+                "a) Wielding      a Long Sword (2d5) (+4,+5)   13.0 lb",
+                "c) On right hand a Ring of Free Action   0.2 lb",
+                "d) On left hand  a Ring of Protection [+8]   0.2 lb",
+                "o) On hands      a Set of Leather Gloves [1,+4]   1.0 lb");
+        Snapshot snap = makeSnap(200, 200, 500, false, true, inv, eq);
+        CharContext ctx = new CharContext(CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                20, 20, 20, 200, 0, 5000, false, 20f, 10f, 10f, 18f, 18f, true, 40f);
+        BcPlay.AutoWieldState cache = new BcPlay.AutoWieldState();
+        int[] lastWield = freshLastWield();
+        String[] removed = new String[GearProps.NUM_EQUIP];
+
+        // 1-slot evaluator: neither candidate clears 0.75 alone
+        BcPlay.UpgradeBatchEvaluator singleEval = (c, e, cands, inPack) -> new GearEvaluator.UpgradeResult[] {
+                new GearEvaluator.UpgradeResult(GearProps.EQ_HANDS, 3.0f, 3.1f, -0.10f),
+                new GearEvaluator.UpgradeResult(GearProps.EQ_RIGHT, 5.5f, 5.0f, 0.50f)
+        };
+        // 2-slot evaluator: Step 1 (Gloves of FA -> HANDS, d1 = -0.10) + Step 2 (Ring of Speed -> RIGHT, d2 = +4.20)
+        BcPlay.TwoSlotSwapEvaluator twoEval = (c, e, cands, singleRes, inPack, minJoint, filter) -> {
+            GearItem glovesFA = cands.get(0);
+            GearItem ringSpd = cands.get(1);
+            GearItem[] eq1 = e.clone();
+            eq1[GearProps.EQ_HANDS] = glovesFA;
+            CharContext ctx1 = GearEvaluator.applySwapToContext(c, e[GearProps.EQ_HANDS], glovesFA, inPack);
+            float d1 = -0.10f, d2 = 4.20f, joint = d1 + d2;
+            if (joint > minJoint
+                    && filter.allow(1, c, e, 0, GearProps.EQ_HANDS, glovesFA, d1)
+                    && filter.allow(2, ctx1, eq1, 1, GearProps.EQ_RIGHT, ringSpd, d2)) {
+                return new GearEvaluator.TwoSlotUpgrade(0, GearProps.EQ_HANDS, 1, GearProps.EQ_RIGHT, d1, d2, joint);
+            }
+            return null;
+        };
+
+        BcPlay.AutoWieldCandidate step1 = BcPlay.selectAutoWieldCandidate(
+                snap, ctx, 500, 0, lastWield, removed, new String[GearProps.NUM_EQUIP], new HashSet<>(),
+                0.75f, cache, singleEval, twoEval);
+        assertNotNull(step1);
+        assertTrue(step1.twoSlot());
+        assertFalse(step1.probe());
+        assertEquals('a', step1.letter());
+        assertEquals(GearProps.EQ_HANDS, step1.eqSlot());
+        assertEquals(4.10f, step1.delta(), 1e-4f);
+    }
+
+    @Test
+    void safeUnknownProbingRequiresFullHpNoMonstersOncePerItemAndAllowsImmediateSwapBack() {
+        List<String> inv = List.of(
+                "Burden 30.0 lb",
+                "a) a Long Sword (2d5) (+4,+5) {??}   13.0 lb");
+        List<String> eq = List.of(
+                "a) Wielding      a Short Sword (1d7) (+2,+2)   8.0 lb");
+        CharContext ctx = baseWarriorCtx();
+        int[] lastWield = freshLastWield();
+        String[] removed = new String[GearProps.NUM_EQUIP];
+        String[] probeReturn = new String[GearProps.NUM_EQUIP];
+        Set<String> probed = new HashSet<>();
+        BcPlay.AutoWieldState cache = new BcPlay.AutoWieldState();
+        BcPlay.UpgradeBatchEvaluator noEval = (c, e, cands, inPack) -> new GearEvaluator.UpgradeResult[cands.size()];
+
+        // 1. Unsafe: monster visible in MONLIST -> must NOT probe and must NOT cache no-upgrade
+        Snapshot monSnap = makeSnap(60, 60, 100, false, true, inv, eq,
+                List.of("You can see 1 monster:", "o Orc (10 ft)"));
+        assertTrue(BcPlay.hasVisibleMonsters(monSnap));
+        assertNull(BcPlay.selectAutoWieldCandidate(monSnap, ctx, 100, 0, lastWield, removed, probeReturn, probed,
+                0.75f, cache, noEval, null));
+
+        // 2. Unsafe: CHP < MHP -> must NOT probe
+        Snapshot hurtSnap = makeSnap(55, 60, 101, false, true, inv, eq);
+        assertFalse(BcPlay.hasVisibleMonsters(hurtSnap));
+        assertNull(BcPlay.selectAutoWieldCandidate(hurtSnap, ctx, 101, 0, lastWield, removed, probeReturn, probed,
+                0.75f, cache, noEval, null));
+
+        // 3. Safe: CHP == MHP & no visible monsters -> probes item 'a'!
+        Snapshot safeSnap = makeSnap(60, 60, 102, false, true, inv, eq);
+        BcPlay.AutoWieldCandidate probe = BcPlay.selectAutoWieldCandidate(safeSnap, ctx, 102, 0, lastWield, removed,
+                probeReturn, probed, 0.75f, cache, noEval, null);
+        assertNotNull(probe);
+        assertTrue(probe.probe());
+        assertEquals('a', probe.letter());
+        assertEquals(GearProps.EQ_WEAPON, probe.eqSlot());
+
+        // 4. Mark probed -> must NEVER re-probe that same item again
+        probed.add(BcPlay.unknownProbeKey(probe.item()));
+        assertNull(BcPlay.selectAutoWieldCandidate(safeSnap, ctx, 103, 0, lastWield, removed, probeReturn, probed,
+                0.75f, cache, noEval, null));
+
+        // 5. After probe reveals worse item, probeReturnKey allows restoring prevEq even with small delta (+0.25 < 0.75)
+        List<String> invAfterProbe = List.of(
+                "Burden 30.0 lb",
+                "a) a Short Sword (1d7) (+2,+2)   8.0 lb");
+        List<String> eqAfterProbe = List.of(
+                "a) Wielding      a Long Sword (2d5) (+1,+1)   13.0 lb");
+        Snapshot afterSnap = makeSnap(60, 60, 104, false, true, invAfterProbe, eqAfterProbe);
+        GearItem prevSword = GearCatalog.get().parse("a Short Sword (1d7) (+2,+2)   8.0 lb");
+        assertNotNull(prevSword);
+        probeReturn[GearProps.EQ_WEAPON] = BcPlay.itemKey(prevSword);
+        BcPlay.UpgradeBatchEvaluator slightBetter = (c, e, cands, inPack) -> new GearEvaluator.UpgradeResult[] {
+                new GearEvaluator.UpgradeResult(GearProps.EQ_WEAPON, 3.25f, 3.00f, 0.25f)
+        };
+        BcPlay.AutoWieldCandidate restore = BcPlay.selectAutoWieldCandidate(afterSnap, ctx, 104, 0, lastWield,
+                removed, probeReturn, probed, 0.75f, new BcPlay.AutoWieldState(), slightBetter, null);
+        assertNotNull(restore);
+        assertFalse(restore.probe());
+        assertEquals('a', restore.letter());
+        assertEquals(0.25f, restore.delta(), 1e-4f);
+
+        // 6. Never probe over an equipped artifact
+        List<String> artEq = List.of(
+                "a) Wielding      the Long Sword 'Ringil' (4d5) (+22,+25) <+10, +1>   13.0 lb");
+        Snapshot artSnap = makeSnap(60, 60, 105, false, true, inv, artEq);
+        assertNull(BcPlay.selectAutoWieldCandidate(artSnap, ctx, 105, 0, lastWield, removed,
+                new String[GearProps.NUM_EQUIP], new HashSet<>(), 0.75f, new BcPlay.AutoWieldState(), noEval, null));
     }
 }

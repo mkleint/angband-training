@@ -2,7 +2,7 @@
 # Extract pairwise gear-comparison data from Borg traces and train GearScorer (Module A).
 #
 # usage: scripts/train-gear.sh [options] [trace dirs...]
-#   --data DIR       extracted dataset dir (default runs/gear-data); skips extraction if train.gpair.gz exists
+#   --data DIR       extracted dataset dir (default runs/gear-data-v2); skips extraction if train.gpair.gz exists
 #   --reextract      force re-extraction even if --data already has train.gpair.gz
 #   --out DIR        output model dir (default runs/gear-<timestamp>)
 #   --files N        limit trace files scanned during extraction (default all)
@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx4g}
 
-data_dir="runs/gear-data"
+data_dir="runs/gear-data-v2"
 out_dir=""
 reextract=0
 extract_args=()

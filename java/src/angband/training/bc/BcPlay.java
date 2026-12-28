@@ -12,10 +12,17 @@ import angband.training.gear.GearCatalog.GearItem;
 import angband.training.gear.GearEvaluator;
 import angband.training.gear.GearFeatureEncoder;
 import angband.training.gear.GearProps;
+import angband.training.inven.InvenCatalog;
+import angband.training.inven.InvenCatalog.InvenItem;
+import angband.training.inven.InvenCatalog.PackSlot;
+import angband.training.inven.InvenEvaluator;
+import angband.training.inven.InvenFeatureEncoder.PackState;
+import angband.training.inven.InvenProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
 import angband.training.store.StoreController;
 import angband.training.store.StoreScreen;
+import angband.training.store.TownMemory;
 
 import ai.djl.Device;
 import ai.djl.Model;
@@ -37,9 +44,11 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -110,18 +119,23 @@ public final class BcPlay {
                   --store-model PATH optional StoreController run dir or store-NNNN.params to handle
                                      buying, selling and exiting inside stores
                   --leave-bias X     logit bias added to LEAVE in --store-model (default 0.0)
+                  --inven-model PATH optional InvenScorer run dir or inven-NNNN.params for pack
+                                     equilibrium (StoreController + drop guard + --auto-inven)
+                  --auto-inven       with --inven-model, enable active dungeon pack pruning and floor pickup
+                  --pickup-margin X  minimum InvenScorer marginal score for --auto-inven pickup (default 0.75)
                   --seed S           (default 1)
                 """);
         System.exit(2);
     }
 
     public static void main(String[] args) throws Exception {
-        Path modelPath = null, gearModelPath = null, storeModelPath = null, out = null, angband = Path.of("../angband");
+        Path modelPath = null, gearModelPath = null, storeModelPath = null, invenModelPath = null,
+                out = null, angband = Path.of("../angband");
         int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
         double temperature = 1.0;
-        float wieldMargin = 0.75f, leaveBias = 0.0f;
+        float wieldMargin = 0.75f, leaveBias = 0.0f, pickupMargin = 0.75f;
         String device = "mps";
-        boolean fixed = false, autoStudy = true, autoWield = false, rawWeights = false;
+        boolean fixed = false, autoStudy = true, autoWield = false, autoInven = false, rawWeights = false;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -131,6 +145,10 @@ public final class BcPlay {
                 case "--wield-margin" -> wieldMargin = Float.parseFloat(args[++i]);
                 case "--store-model" -> storeModelPath = Path.of(args[++i]);
                 case "--leave-bias" -> leaveBias = Float.parseFloat(args[++i]);
+                case "--inven-model" -> invenModelPath = Path.of(args[++i]);
+                case "--auto-inven" -> autoInven = true;
+                case "--no-auto-inven" -> autoInven = false;
+                case "--pickup-margin" -> pickupMargin = Float.parseFloat(args[++i]);
                 case "--games" -> games = Integer.parseInt(args[++i]);
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
@@ -160,11 +178,16 @@ public final class BcPlay {
         Device dev = "mps".equals(device) ? Device.of("mps", 0) : Device.fromName(device);
         try (Model model = loadModel(modelPath, dev, rawWeights);
              GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, Device.cpu()) : null;
+             InvenEvaluator inven = invenModelPath != null ? InvenEvaluator.load(invenModelPath, Device.cpu()) : null;
              StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, Device.cpu()) : null) {
             if (gear != null) System.out.printf("gear model %s on %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, gear.device(), autoWield, wieldMargin);
-            if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f)%n", storeModelPath, storeCtrl.device(), leaveBias);
-            new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, games, parallel,
-                    maxActions, stuck, escapeAfter, temperature, record, recordScreens, fixed, autoStudy, seed, null).run();
+            if (inven != null) System.out.printf("inven model %s on %s (auto-inven=%s, pickup-margin=%.2f)%n", invenModelPath, inven.device(), autoInven, pickupMargin);
+            if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f%s)%n",
+                    storeModelPath, storeCtrl.device(), leaveBias,
+                    storeCtrl.policy().wasWidenedFromLegacyV1() ? ", widened legacy v1" : "");
+            new BcPlay(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
+                    angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
+                    recordScreens, fixed, autoStudy, seed, null).run();
         }
     }
 
@@ -187,9 +210,20 @@ public final class BcPlay {
             int maxGames, int parallel, int maxActions, int stuck, int escapeAfter,
             int record, int recordScreens, boolean fixed, boolean autoStudy, long seed,
             DaggerConfig dagger) throws Exception {
-        new BcPlay(model, gear, autoWield, wieldMargin, storeCtrl, leaveBias, angband, out, maxGames, parallel,
-                maxActions, stuck, escapeAfter, dagger.temperatures()[0], record, recordScreens,
-                fixed, autoStudy, seed, dagger).run();
+        runDagger(model, gear, autoWield, wieldMargin, null, false, 0.75f, storeCtrl, leaveBias,
+                angband, out, maxGames, parallel, maxActions, stuck, escapeAfter,
+                record, recordScreens, fixed, autoStudy, seed, dagger);
+    }
+
+    static void runDagger(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
+            InvenEvaluator inven, boolean autoInven, float pickupMargin,
+            StoreController storeCtrl, float leaveBias, Path angband, Path out,
+            int maxGames, int parallel, int maxActions, int stuck, int escapeAfter,
+            int record, int recordScreens, boolean fixed, boolean autoStudy, long seed,
+            DaggerConfig dagger) throws Exception {
+        new BcPlay(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
+                angband, out, maxGames, parallel, maxActions, stuck, escapeAfter, dagger.temperatures()[0],
+                record, recordScreens, fixed, autoStudy, seed, dagger).run();
     }
 
     /** Loads a run directory's latest checkpoint (preferring bc-ema-*.params), or a given .params file. */
@@ -228,6 +262,9 @@ public final class BcPlay {
     private final GearEvaluator gear;
     private final boolean autoWield;
     private final float wieldMargin;
+    private final InvenEvaluator inven;
+    private final boolean autoInven;
+    private final float pickupMargin;
     private final StoreController storeCtrl;
     private final float leaveBias;
     private final Path angband, out;
@@ -242,6 +279,7 @@ public final class BcPlay {
     private int started;
 
     private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
+            InvenEvaluator inven, boolean autoInven, float pickupMargin,
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
             int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger) {
@@ -250,6 +288,9 @@ public final class BcPlay {
         this.gear = gear;
         this.autoWield = autoWield && gear != null;
         this.wieldMargin = wieldMargin;
+        this.inven = inven;
+        this.autoInven = autoInven && inven != null;
+        this.pickupMargin = pickupMargin;
         this.storeCtrl = storeCtrl;
         this.leaveBias = leaveBias;
         this.angband = angband;
@@ -549,8 +590,14 @@ public final class BcPlay {
                 if (k == 0 && storeCtrl != null) {
                     blocked = slots[i].game.blockStoreReentry(slots[i].screen, blocked);
                 }
+                if (k == 0 && (storeCtrl != null || inven != null)) {
+                    blocked = slots[i].game.blockTownDive(slots[i].screen, blocked);
+                }
                 if (gear != null) {
                     blocked = slots[i].game.blockTurnlessGearCmds(slots[i].screen, prefix[i], len[i], blocked);
+                }
+                if (inven != null) {
+                    blocked = slots[i].game.blockTurnlessInvenCmds(slots[i].screen, prefix[i], len[i], blocked);
                 }
                 blocked = slots[i].game.blockTurnlessTunnelCmds(slots[i].screen, prefix[i], len[i], blocked);
                 int t = pick(l, i * ActionCodec.VOCAB, k == 0, avail[i].after(prefix[i], len[i]), blocked,
@@ -774,7 +821,9 @@ public final class BcPlay {
                                     handleStore(s);
                                 }
                                 if (autoStudy && !s.screen.isDead()) study(s);
+                                if (autoInven && !s.screen.isDead()) autoPickup(s);
                                 if (autoWield && !s.screen.isDead()) autoWield(s);
+                                if (autoInven && !s.screen.isDead()) autoPrunePack(s);
                             }
                             updateOutcome(s, g);
                             return;
@@ -808,14 +857,29 @@ public final class BcPlay {
         int[] keys = resolved.keys();
         if (Arrays.stream(action).anyMatch(ItemActions::isItem)) g.itemActions++;
         String gearNote = null;
+        boolean blockedByGear = false;
         if (gear != null && resolved.ok()) {
             GearAdjust adj = adjustGearAction(s.screen, action, keys, g);
             if (adj != null) {
                 keys = adj.keys;
                 gearNote = adj.note;
                 if (adj.blocked) {
+                    blockedByGear = true;
                     g.gearBlocked++;
                     g.recordGearBlock(s.screen.stat(Snapshot.TURN), adj.blockedCmd);
+                } else if (adj.repicked) {
+                    g.gearRepicked++;
+                }
+            }
+        }
+        if (inven != null && resolved.ok() && !blockedByGear) {
+            GearAdjust adj = adjustInvenAction(s.screen, action, keys, g);
+            if (adj != null) {
+                keys = adj.keys;
+                gearNote = adj.note;
+                if (adj.blocked) {
+                    g.invenBlocked++;
+                    g.recordInvenBlock(s.screen.stat(Snapshot.TURN));
                 } else if (adj.repicked) {
                     g.gearRepicked++;
                 }
@@ -848,7 +912,9 @@ public final class BcPlay {
             }
             if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
             if (autoStudy && !s.screen.isDead()) study(s);
+            if (autoInven && !s.screen.isDead()) autoPickup(s);
             if (autoWield && !s.screen.isDead()) autoWield(s);
+            if (autoInven && !s.screen.isDead()) autoPrunePack(s);
         } catch (IOException e) {
             g.outcome = "crashed";
             g.cause = e.getMessage();
@@ -1188,7 +1254,7 @@ public final class BcPlay {
     private static final Pattern STUDY = Pattern.compile("Study \\((\\d+)\\)");
     private static final Pattern MENU_LETTER = Pattern.compile("(?<=^|\\s)([a-zA-Z])\\) ");
 
-    private record GearAdjust(int[] keys, boolean blocked, boolean repicked, int blockedCmd, String note) {}
+    record GearAdjust(int[] keys, boolean blocked, boolean repicked, int blockedCmd, String note) {}
 
     /**
      * Uses {@link GearEvaluator} to improve item-letter resolution for wearable items:
@@ -1382,6 +1448,81 @@ public final class BcPlay {
     /** Score delta required to override P2 auto-wield safety guards (MSP drop, burden speed loss, heavy wield). */
     static final float EMERGENCY_WIELD_MARGIN = 8.0f;
 
+    /** Lower auto-wield threshold (P6.2) when a candidate adds a missing critical survival flag or resist. */
+    static final float SURVIVAL_WIELD_MARGIN = 0.30f;
+
+    /** Cap on per-game probed {@code {??}} item keys to bound memory. */
+    static final int MAX_PROBED_UNKNOWN = 512;
+
+    private static final long CRITICAL_SURVIVAL_FLAGS =
+            (1L << GearProps.flagIndex("FREE_ACT"))
+            | (1L << GearProps.flagIndex("SEE_INVIS"))
+            | (1L << GearProps.flagIndex("PROT_CONF"))
+            | (1L << GearProps.flagIndex("PROT_BLIND"))
+            | (1L << GearProps.flagIndex("HOLD_LIFE"))
+            | (1L << GearProps.flagIndex("TELEPATHY"));
+    private static final long RES_POIS_MASK = 1L << GearProps.elemIndex("POIS");
+    private static final long BASE4_RES_MASK =
+            (1L << GearProps.elemIndex("ACID"))
+            | (1L << GearProps.elemIndex("ELEC"))
+            | (1L << GearProps.elemIndex("FIRE"))
+            | (1L << GearProps.elemIndex("COLD"));
+
+    /**
+     * Computes the effective auto-wield delta threshold (P6.2): {@code 0.0f} for an empty target
+     * slot, {@code min(wieldMargin, 0.30f)} when {@code cand} adds a critical survival flag
+     * ({@code FREE_ACT}, {@code SEE_INVIS}, {@code PROT_CONF}, {@code PROT_BLIND},
+     * {@code HOLD_LIFE}, {@code TELEPATHY}) or resist ({@code rPois}, or base-4
+     * {@code rAcid/rElec/rFire/rCold} at {@code max(depth, maxDepth) >= 10}) not currently covered
+     * by {@code eq} + racial/class intrinsics, and {@code wieldMargin} otherwise.
+     */
+    static float effectiveWieldMargin(CharContext ctx, GearItem[] eq, int eqSlot,
+            GearItem cand, float wieldMargin) {
+        if (eq[eqSlot] == null || !eq[eqSlot].present) return 0.0f;
+        if (cand == null || !cand.present) return wieldMargin;
+
+        long curFlags = CombatCalc.intrinsicFlagMask(ctx.race(), ctx.cls(), ctx.clvl());
+        long curRes = CombatCalc.intrinsicResMask(ctx.race(), ctx.cls());
+        for (int i = 0; i < GearProps.NUM_EQUIP; i++) {
+            GearItem g = eq[i];
+            if (g == null || !g.present) continue;
+            curFlags |= g.flags;
+            for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) {
+                if (g.resists[e] >= 1) curRes |= 1L << e;
+            }
+        }
+
+        if ((cand.flags & CRITICAL_SURVIVAL_FLAGS & ~curFlags) != 0L) {
+            return Math.min(wieldMargin, SURVIVAL_WIELD_MARGIN);
+        }
+        long candRes = 0L;
+        for (int e = 0; e < GearProps.NUM_ELEMENTS; e++) {
+            if (cand.resists[e] >= 1) candRes |= 1L << e;
+        }
+        long wantedRes = RES_POIS_MASK | (Math.max(ctx.depth(), ctx.maxDepth()) >= 10 ? BASE4_RES_MASK : 0L);
+        if ((candRes & wantedRes & ~curRes) != 0L) {
+            return Math.min(wieldMargin, SURVIVAL_WIELD_MARGIN);
+        }
+        return wieldMargin;
+    }
+
+    /** True if {@link Snapshot#MONLIST} reports any visible monster (or hallucination). */
+    static boolean hasVisibleMonsters(Snapshot s) {
+        String row0 = s.panelRow(Snapshot.MONLIST, 0).strip();
+        return !row0.isEmpty() && !row0.startsWith("You can see no monsters");
+    }
+
+    static String itemKey(GearItem gi) {
+        return gi.kindId + ":" + gi.egoId + ":" + gi.artId;
+    }
+
+    static String unknownProbeKey(GearItem gi) {
+        String cleanRaw = gi.raw != null ? gi.raw.replace("{??}", "").replaceAll("\\s+", " ").trim() : "";
+        return gi.slot + ":" + gi.kindId + ":" + gi.egoId + ":" + gi.artId
+                + ":" + gi.toHit + ":" + gi.toDam + ":" + gi.baseAc + ":" + gi.toAc
+                + ":" + Math.round(gi.weightLb * 10f) + ":" + cleanRaw;
+    }
+
     /**
      * Hard safety guard for proactive {@link #autoWield} swaps (P2): blocks auto-wielding an item
      * that drops a caster's maximum SP (via armor weight exceeding {@code spell_weight} or losing
@@ -1454,8 +1595,13 @@ public final class BcPlay {
         return true;
     }
 
-    /** Outcome of scanning a snapshot for an auto-wield upgrade candidate. */
-    record AutoWieldCandidate(int letter, int eqSlot, GearItem item, GearItem prevEq, float delta) {}
+    /** Outcome of scanning a snapshot for an auto-wield upgrade or safe {@code {??}} probe candidate. */
+    record AutoWieldCandidate(int letter, int eqSlot, GearItem item, GearItem prevEq, float delta,
+            boolean probe, boolean twoSlot) {
+        AutoWieldCandidate(int letter, int eqSlot, GearItem item, GearItem prevEq, float delta) {
+            this(letter, eqSlot, item, prevEq, delta, false, false);
+        }
+    }
 
     /**
      * Batch gear-upgrade evaluator hook (implemented by {@link GearEvaluator#evaluateUpgradesBatch})
@@ -1464,6 +1610,17 @@ public final class BcPlay {
     @FunctionalInterface
     interface UpgradeBatchEvaluator {
         GearEvaluator.UpgradeResult[] evaluate(CharContext ctx, GearItem[] eq, List<GearItem> candidates, boolean inPack);
+    }
+
+    /**
+     * 2-slot joint swap evaluator hook (implemented by {@link GearEvaluator#evaluateBestTwoSlotUpgrade})
+     * for unit testing without loading a neural net.
+     */
+    @FunctionalInterface
+    interface TwoSlotSwapEvaluator {
+        GearEvaluator.TwoSlotUpgrade evaluate(CharContext ctx, GearItem[] eq, List<GearItem> candidates,
+                GearEvaluator.UpgradeResult[] singleResults, boolean inPack, float minJointDelta,
+                GearEvaluator.TwoSlotStepFilter filter);
     }
 
     /**
@@ -1501,10 +1658,7 @@ public final class BcPlay {
     }
 
     /**
-     * Checks early-return guards, consults {@code cache}, batch-evaluates eligible pack wearable
-     * candidates via {@code evaluator}, enforces slot/recently-removed cooldowns and safety guards,
-     * and updates {@code cache} on a completed no-upgrade check (or invalidates it when returning a
-     * candidate to wield).
+     * Convenience overload without 2-slot lookahead or {@code {??}} probing (used by existing unit tests).
      */
     static AutoWieldCandidate selectAutoWieldCandidate(
             Snapshot sc,
@@ -1516,6 +1670,29 @@ public final class BcPlay {
             float wieldMargin,
             AutoWieldState cache,
             UpgradeBatchEvaluator evaluator) {
+        return selectAutoWieldCandidate(sc, ctx, actions, nextWieldAt, lastAutoWieldAction,
+                recentlyRemovedKey, null, null, wieldMargin, cache, evaluator, null);
+    }
+
+    /**
+     * Checks early-return guards, consults {@code cache}, batch-evaluates eligible pack wearable
+     * candidates via {@code evaluator} with adaptive survival-lock margins (P6.2), falls back to
+     * 2-slot joint swap lookahead via {@code twoSlotEvaluator}, and finally considers a safe
+     * once-per-item {@code {??}} rune probe (P4.1) when full HP and no visible monsters.
+     */
+    static AutoWieldCandidate selectAutoWieldCandidate(
+            Snapshot sc,
+            CharContext ctx,
+            int actions,
+            int nextWieldAt,
+            int[] lastAutoWieldAction,
+            String[] recentlyRemovedKey,
+            String[] probeReturnKey,
+            Set<String> probedUnknownGear,
+            float wieldMargin,
+            AutoWieldState cache,
+            UpgradeBatchEvaluator evaluator,
+            TwoSlotSwapEvaluator twoSlotEvaluator) {
         if (actions < nextWieldAt || !waitsForCommand(sc) || ItemActions.inStore(sc)) return null;
         if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return null;
         if (cache.canSkip(sc, ctx, actions)) return null;
@@ -1526,79 +1703,167 @@ public final class BcPlay {
 
         List<GearItem> candidates = new ArrayList<>();
         int[] candLetters = new int[Snapshot.ROWS];
+        List<GearItem> unknownCandidates = new ArrayList<>();
+        int[] unknownLetters = new int[Snapshot.ROWS];
+
         for (int y = 1; y < Snapshot.ROWS; y++) {
             String r = sc.panelRow(Snapshot.INVEN, y);
             char c = r.charAt(0);
             if (r.charAt(1) != ')' || c >= 128 || !Character.isLetter(c)) continue;
             GearItem gi = gc.parse(r.substring(3));
-            if (gi == null || gi.unknown || gi.cursed || gi.isDigger()) continue;
+            if (gi == null || gi.cursed || gi.isDigger()) continue;
             if (gi.slot == GearProps.SLOT_LIGHT && !allowAutoWieldLight(cls, eq[GearProps.EQ_LIGHT], gi)) {
+                continue;
+            }
+            if (gi.unknown) {
+                if (probedUnknownGear != null && probedUnknownGear.size() < MAX_PROBED_UNKNOWN
+                        && !probedUnknownGear.contains(unknownProbeKey(gi))) {
+                    unknownLetters[unknownCandidates.size()] = c;
+                    unknownCandidates.add(gi);
+                }
                 continue;
             }
             candLetters[candidates.size()] = c;
             candidates.add(gi);
         }
 
-        if (candidates.isEmpty()) {
-            cache.recordNoUpgrade(sc, ctx, Integer.MAX_VALUE);
-            return null;
-        }
-
-        GearEvaluator.UpgradeResult[] results = evaluator.evaluate(ctx, eq, candidates, true);
-
-        int bestLetter = 0;
-        GearItem bestItem = null;
-        GearEvaluator.UpgradeResult bestUp = null;
         int earliestCooldownExpiry = Integer.MAX_VALUE;
+        GearEvaluator.UpgradeResult[] results = null;
 
-        for (int i = 0; i < candidates.size(); i++) {
-            GearEvaluator.UpgradeResult up = results[i];
-            if (up == null) continue;
-            GearItem gi = candidates.get(i);
-            int eqSlot = up.eqSlot();
-            boolean emptyTarget = !eq[eqSlot].present;
-            float threshold = emptyTarget ? 0.0f : wieldMargin;
+        // Pass 1: 1-slot known upgrades (with adaptive survival-lock margin & probe swap-back)
+        if (!candidates.isEmpty()) {
+            results = evaluator.evaluate(ctx, eq, candidates, true);
 
-            // Prevent A<->B auto-wield oscillation on the same slot
-            String giKey = gi.kindId + ":" + gi.egoId + ":" + gi.artId;
-            boolean slotCooldown = actions - lastAutoWieldAction[eqSlot] < 20;
-            boolean removedCooldown = giKey.equals(recentlyRemovedKey[eqSlot])
-                    && actions - lastAutoWieldAction[eqSlot] < 250;
-            if (slotCooldown || removedCooldown) {
-                if (up.delta() > threshold
-                        && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)) {
-                    int readyAt = removedCooldown
-                            ? lastAutoWieldAction[eqSlot] + 250
-                            : lastAutoWieldAction[eqSlot] + 20;
-                    if (readyAt < earliestCooldownExpiry) {
-                        earliestCooldownExpiry = readyAt;
+            int bestLetter = 0;
+            GearItem bestItem = null;
+            GearEvaluator.UpgradeResult bestUp = null;
+
+            for (int i = 0; i < candidates.size(); i++) {
+                GearEvaluator.UpgradeResult up = results[i];
+                if (up == null) continue;
+                GearItem gi = candidates.get(i);
+                int eqSlot = up.eqSlot();
+                String giKey = itemKey(gi);
+                boolean isProbeReturn = probeReturnKey != null && giKey.equals(probeReturnKey[eqSlot]);
+                float threshold = isProbeReturn
+                        ? 0.0f
+                        : effectiveWieldMargin(ctx, eq, eqSlot, gi, wieldMargin);
+
+                // Prevent A<->B auto-wield oscillation on the same slot (skip cooldown for immediate probe return)
+                boolean slotCooldown = !isProbeReturn && actions - lastAutoWieldAction[eqSlot] < 20;
+                boolean removedCooldown = !isProbeReturn && giKey.equals(recentlyRemovedKey[eqSlot])
+                        && actions - lastAutoWieldAction[eqSlot] < 250;
+                if (slotCooldown || removedCooldown) {
+                    if (up.delta() > threshold
+                            && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)) {
+                        int readyAt = removedCooldown
+                                ? lastAutoWieldAction[eqSlot] + 250
+                                : lastAutoWieldAction[eqSlot] + 20;
+                        if (readyAt < earliestCooldownExpiry) {
+                            earliestCooldownExpiry = readyAt;
+                        }
                     }
+                    continue;
                 }
-                continue;
+
+                if (up.delta() > threshold
+                        && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)
+                        && (bestUp == null || up.delta() > bestUp.delta())) {
+                    bestUp = up;
+                    bestItem = gi;
+                    bestLetter = candLetters[i];
+                }
             }
 
-            if (up.delta() > threshold
-                    && allowAutoWieldEquipment(ctx, eq, eqSlot, gi, up.delta(), wieldMargin)
-                    && (bestUp == null || up.delta() > bestUp.delta())) {
-                bestUp = up;
-                bestItem = gi;
-                bestLetter = candLetters[i];
+            if (bestItem != null) {
+                cache.invalidate();
+                int eqSlot = bestUp.eqSlot();
+                return new AutoWieldCandidate(bestLetter, eqSlot, bestItem, eq[eqSlot], bestUp.delta());
+            }
+
+            // Pass 2: 2-slot joint swap lookahead (only when no 1-slot upgrade fired and >= 2 candidates)
+            if (twoSlotEvaluator != null && candidates.size() >= 2) {
+                float minJointDelta = 2.0f * wieldMargin;
+                GearEvaluator.TwoSlotStepFilter stepFilter = (step, stepCtx, stepEq, candIdx, eqSlot, gi, delta) -> {
+                    String giKey = itemKey(gi);
+                    if (actions - lastAutoWieldAction[eqSlot] < 20) return false;
+                    if (giKey.equals(recentlyRemovedKey[eqSlot])
+                            && actions - lastAutoWieldAction[eqSlot] < 250) {
+                        return false;
+                    }
+                    if (step == 1) {
+                        // Intermediate state must genuinely pass safety guards (no emergency override)
+                        return allowAutoWieldEquipment(stepCtx, stepEq, eqSlot, gi, Math.min(delta, 0f), wieldMargin);
+                    }
+                    // Step 2 must fire cleanly as a 1-slot upgrade on the next turn
+                    float step2Threshold = effectiveWieldMargin(stepCtx, stepEq, eqSlot, gi, wieldMargin);
+                    return delta > step2Threshold
+                            && allowAutoWieldEquipment(stepCtx, stepEq, eqSlot, gi, delta, wieldMargin);
+                };
+                GearEvaluator.TwoSlotUpgrade two = twoSlotEvaluator.evaluate(
+                        ctx, eq, candidates, results, true, minJointDelta, stepFilter);
+                if (two != null) {
+                    cache.invalidate();
+                    GearItem step1Item = candidates.get(two.candIndexA());
+                    int eqSlotA = two.eqSlotA();
+                    return new AutoWieldCandidate(candLetters[two.candIndexA()], eqSlotA,
+                            step1Item, eq[eqSlotA], two.jointDelta(), false, true);
+                }
             }
         }
 
-        if (bestItem == null) {
+        // Pass 3: Safe once-per-item {??} wearable rune probing (P4.1)
+        boolean hasDeferredProbe = false;
+        if (!unknownCandidates.isEmpty()) {
+            boolean safeToProbe = sc.stat(Snapshot.MHP) > 0
+                    && sc.stat(Snapshot.CHP) >= sc.stat(Snapshot.MHP)
+                    && !hasVisibleMonsters(sc);
+            if (!safeToProbe) {
+                hasDeferredProbe = true;
+            } else {
+                for (int i = 0; i < unknownCandidates.size(); i++) {
+                    GearItem gi = unknownCandidates.get(i);
+                    int eqSlot = probeTargetSlot(gi, eq);
+                    if (eqSlot < 0) continue;
+                    if (actions - lastAutoWieldAction[eqSlot] < 20) {
+                        int readyAt = lastAutoWieldAction[eqSlot] + 20;
+                        if (readyAt < earliestCooldownExpiry) earliestCooldownExpiry = readyAt;
+                        continue;
+                    }
+                    if (!allowAutoWieldEquipment(ctx, eq, eqSlot, gi, 0.0f, wieldMargin)) continue;
+                    cache.invalidate();
+                    return new AutoWieldCandidate(unknownLetters[i], eqSlot, gi, eq[eqSlot], 0.0f, true, false);
+                }
+            }
+        }
+
+        if (!hasDeferredProbe) {
             cache.recordNoUpgrade(sc, ctx, earliestCooldownExpiry);
-            return null;
         }
-        cache.invalidate();
-        int eqSlot = bestUp.eqSlot();
-        return new AutoWieldCandidate(bestLetter, eqSlot, bestItem, eq[eqSlot], bestUp.delta());
+        return null;
+    }
+
+    /** Picks a safe non-artifact, non-cursed equipment slot for probing a {@code {??}} item, or -1 if none. */
+    private static int probeTargetSlot(GearItem gi, GearItem[] eq) {
+        if (gi.slot == GearProps.SLOT_RING) {
+            if (!eq[GearProps.EQ_RIGHT].present) return GearProps.EQ_RIGHT;
+            if (!eq[GearProps.EQ_LEFT].present) return GearProps.EQ_LEFT;
+            if (eq[GearProps.EQ_RIGHT].artId == 0 && !eq[GearProps.EQ_RIGHT].cursed) return GearProps.EQ_RIGHT;
+            if (eq[GearProps.EQ_LEFT].artId == 0 && !eq[GearProps.EQ_LEFT].cursed) return GearProps.EQ_LEFT;
+            return -1;
+        }
+        int eqSlot = GearProps.primaryEquipSlot(gi.slot);
+        if (eqSlot < 0) return -1;
+        GearItem worn = eq[eqSlot];
+        if (worn.present && (worn.artId > 0 || worn.cursed)) return -1;
+        return eqSlot;
     }
 
     /**
      * Proactively wields a known, non-cursed, non-digger wearable item from the pack when it
-     * clearly beats what is currently equipped ({@code delta > wieldMargin}, or {@code > 0} into
-     * an empty slot). Mirrors {@link #study(Slot)}.
+     * clearly beats what is currently equipped ({@code delta > effectiveWieldMargin}), executes
+     * Step 1 of a qualifying 2-slot joint swap, or safely probes an unprobed {@code {??}} item
+     * once when at full HP with no visible monsters. Mirrors {@link #study(Slot)}.
      */
     private void autoWield(Slot s) throws IOException {
         Game g = s.game;
@@ -1608,14 +1873,22 @@ public final class BcPlay {
 
         AutoWieldCandidate cand = selectAutoWieldCandidate(
                 sc, g.charContext(sc), g.actions, g.nextWieldAt,
-                g.lastAutoWieldAction, g.recentlyRemovedKey, wieldMargin,
-                g.autoWieldState, gear::evaluateUpgradesBatch);
-        if (cand == null) return;
+                g.lastAutoWieldAction, g.recentlyRemovedKey, g.probeReturnKey, g.probedUnknownGear,
+                wieldMargin, g.autoWieldState,
+                gear::evaluateUpgradesBatch, gear::evaluateBestTwoSlotUpgrade);
+        if (cand == null) {
+            Arrays.fill(g.probeReturnKey, null);
+            return;
+        }
 
         int eqSlot = cand.eqSlot();
         int bestLetter = cand.letter();
         GearItem bestItem = cand.item();
         GearItem prevEq = cand.prevEq();
+        if (cand.probe() && g.probedUnknownGear.size() < MAX_PROBED_UNKNOWN) {
+            g.probedUnknownGear.add(unknownProbeKey(bestItem));
+        }
+
         int turnBefore = sc.stat(Snapshot.TURN);
         StringBuilder keys = new StringBuilder().append('w').append((char) bestLetter);
         sc = s.env.step('w', bestLetter);
@@ -1632,14 +1905,27 @@ public final class BcPlay {
         g.observe(sc);
         if (sc.stat(Snapshot.TURN) != turnBefore) {
             g.autoWielded++;
-            g.lastAutoWieldAction[eqSlot] = g.actions;
-            g.recentlyRemovedKey[eqSlot] = prevEq.present
-                    ? (prevEq.kindId + ":" + prevEq.egoId + ":" + prevEq.artId) : null;
-            String note = String.format("auto-wield %s [slot %d] (%s -> replaced %s, delta %+.2f): %s",
-                    keys, eqSlot, bestItem.raw, prevEq.raw, cand.delta(), sc.row(0).strip());
-            g.note(note);
-            g.recordAutoWield(sc.stat(Snapshot.DEPTH), note);
+            if (cand.probe()) {
+                // Do NOT lock out prevEq with recentlyRemovedKey or slot cooldown so autoWield
+                // can immediately restore prevEq on the next turn if the probed item turns out worse.
+                g.recentlyRemovedKey[eqSlot] = null;
+                g.probeReturnKey[eqSlot] = prevEq.present ? itemKey(prevEq) : null;
+                String note = String.format("auto-probe {??} %s [slot %d] (%s over %s): %s",
+                        keys, eqSlot, bestItem.raw, prevEq.raw, sc.row(0).strip());
+                g.note(note);
+                g.recordAutoWield(sc.stat(Snapshot.DEPTH), note);
+            } else {
+                g.probeReturnKey[eqSlot] = null;
+                g.lastAutoWieldAction[eqSlot] = g.actions;
+                g.recentlyRemovedKey[eqSlot] = prevEq.present ? itemKey(prevEq) : null;
+                String tag = cand.twoSlot() ? "auto-wield 2-slot-step1" : "auto-wield";
+                String note = String.format("%s %s [slot %d] (%s -> replaced %s, delta %+.2f): %s",
+                        tag, keys, eqSlot, bestItem.raw, prevEq.raw, cand.delta(), sc.row(0).strip());
+                g.note(note);
+                g.recordAutoWield(sc.stat(Snapshot.DEPTH), note);
+            }
         } else {
+            g.probeReturnKey[eqSlot] = null;
             g.nextWieldAt = g.actions + WIELD_RETRY_AFTER;
             g.note(String.format("auto-wield %s did not equip (%s): %s", keys, bestItem.raw, sc.row(0).strip()));
         }
@@ -1648,21 +1934,29 @@ public final class BcPlay {
     private static final int MAX_STORE_TX = 25;
 
     /**
-     * Handles an entire visit to a real store using {@link StoreController} (Module B):
-     * repeatedly chooses {@code BUY}, {@code SELL}, or {@code LEAVE}, executes exact Angband 4.2
-     * store prompts, and exits cleanly to town when done.
+     * Handles an entire visit to a real store using {@link StoreController} (Module B) + optional
+     * {@link InvenEvaluator} (Module C) + {@link TownMemory}: repeatedly chooses {@code BUY},
+     * {@code SELL}, or {@code LEAVE}, executes exact Angband 4.2 store prompts, and exits cleanly.
      */
     private void handleStore(Slot s) throws IOException {
         Game g = s.game;
         Snapshot sc = s.screen;
         GearCatalog gc = GearCatalog.get();
         g.storeVisits++;
+        int firstStoreType = StoreScreen.parseStoreType(sc);
+        if (firstStoreType == StoreScreen.STORE_GENERAL) {
+            g.generalStoreVisitsThisTown++;
+        }
         for (int tx = 0; tx < MAX_STORE_TX && !sc.isDead(); tx++) {
             StoreScreen store = StoreScreen.parse(sc);
             if (store == null) break;
+            g.townMemory.recordStoreObservation(store, sc.stat(Snapshot.TURN));
             GearItem[] eq = gc.parseEquipment(sc);
             CharContext ctx = g.charContext(sc);
-            StoreController.Decision dec = storeCtrl.choose(store, eq, ctx, gear, leaveBias);
+            long spellMask = InvenCatalog.parseSpellCapMask(sc);
+            int statusMask = InvenCatalog.parseStatusMask(sc);
+            StoreController.Decision dec = storeCtrl.choose(
+                    store, eq, ctx, gear, inven, g.townMemory, spellMask, statusMask, leaveBias);
             if (dec.action() == StoreController.Action.LEAVE) {
                 g.note(String.format("store-ctrl [%s]: %s", StoreScreen.STORE_NAMES[store.storeType], dec));
                 break;
@@ -1670,6 +1964,10 @@ public final class BcPlay {
             int goldBefore = sc.stat(Snapshot.AU);
             String invBefore = sc.panelText(Snapshot.INVEN);
             if (dec.action() == StoreController.Action.BUY) {
+                StoreScreen.Ware boughtWare = dec.index() >= 0 && dec.index() < store.wares.size()
+                        ? store.wares.get(dec.index()) : null;
+                int boughtId = boughtWare != null ? boughtWare.itemId() : -1;
+                GearItem boughtGear = boughtWare != null ? boughtWare.gear() : null;
                 sc = s.env.step(dec.letter(), 'p');
                 for (int p = 0; p < 3 && StoreScreen.isRealStore(sc); p++) {
                     String r0 = sc.row(0);
@@ -1689,7 +1987,10 @@ public final class BcPlay {
                 g.observe(sc);
                 if (!changed) break;
                 g.storeBuys++;
+                g.townMemory.recordBuy(boughtId, boughtGear);
             } else {
+                int soldId = dec.index() >= 0 && dec.index() < store.inven.size()
+                        ? store.inven.get(dec.index()).itemId() : -1;
                 sc = s.env.step('s', dec.letter());
                 for (int p = 0; p < 3 && StoreScreen.isRealStore(sc); p++) {
                     String r0 = sc.row(0);
@@ -1710,7 +2011,12 @@ public final class BcPlay {
                 g.observe(sc);
                 if (!changed) break;
                 g.storeSells++;
+                g.townMemory.recordSell(soldId);
             }
+        }
+        StoreScreen finalStore = StoreScreen.parse(sc);
+        if (finalStore != null) {
+            g.townMemory.recordStoreObservation(finalStore, sc.stat(Snapshot.TURN));
         }
         for (int e = 0; e < 4 && StoreScreen.isRealStore(sc) && !sc.isDead(); e++) {
             sc = s.env.step(Keys.ESCAPE);
@@ -1718,6 +2024,862 @@ public final class BcPlay {
         s.screen = sc;
         g.observe(sc);
         g.markStoreExited(sc);
+    }
+
+    // --- Module C (InvenEvaluator): Passive drop guard + Active pack equilibrium (prune & pickup) ---
+
+    static final float BLOCK_ESSENTIAL_DROP_SCORE = 1.0f;
+    static final int INVEN_PRUNE_COOLDOWN = 8;
+    static final int INVEN_PRUNE_RETRY_AFTER = 25;
+    static final int INVEN_PICKUP_COOLDOWN = 4;
+    static final int INVEN_PICKUP_RETRY_AFTER = 20;
+    static final int MAX_PRUNES_PER_TURN = 3;
+    static final int RECENTLY_DROPPED_TTL = 150;
+    static final float PACK_FULL_SWAP_MARGIN = 2.0f;
+
+    @FunctionalInterface
+    interface PackKeepEvaluator {
+        float[] scoreKeep(PackState state);
+    }
+
+    @FunctionalInterface
+    interface MarginalAddEvaluator {
+        float[] scoreAdd(PackState state, List<InvenItem> candidates);
+    }
+
+    /**
+     * Per-game state gate for {@link #autoPrunePack}: skips re-evaluating {@link InvenEvaluator}
+     * when inventory, equipment, spells, status, and character context are unchanged.
+     */
+    static final class AutoInvenState {
+        private Snapshot lastSnap;
+        private CharContext lastCtx;
+        private int lastStatusMask;
+        private boolean valid;
+
+        void invalidate() {
+            valid = false;
+            lastSnap = null;
+            lastCtx = null;
+        }
+
+        boolean canSkip(Snapshot sc, CharContext ctx, int statusMask) {
+            if (!valid) return false;
+            if (statusMask != lastStatusMask) return false;
+            if (!sc.samePanelChars(Snapshot.INVEN, lastSnap)) return false;
+            if (!sc.samePanelChars(Snapshot.EQUIP, lastSnap)) return false;
+            if (!sc.samePanelChars(Snapshot.SPELLS, lastSnap)) return false;
+            return ctx.equals(lastCtx);
+        }
+
+        void recordNoPrune(Snapshot sc, CharContext ctx, int statusMask) {
+            this.lastSnap = sc;
+            this.lastCtx = ctx;
+            this.lastStatusMask = statusMask;
+            this.valid = true;
+        }
+    }
+
+    /** Tracks recently dropped items on a tile so {@link #autoPickup} never re-picks them. */
+    record DroppedEntry(int depth, int x, int y, int itemId, String normDesc, int action) {}
+
+    /** Chosen pack-pruning action (consume 1 unit or drop 1 unit / whole stack). */
+    record PruneCandidate(char letter, int slotIdx, String rawDesc, int itemId,
+            boolean consume, char consumeCmd, boolean dropAll, float score) {}
+
+    /** One floor item parsed from Row 0 ("You see ...") or a multi-item floor overlay. */
+    record FloorItem(char letter, String desc, boolean noRoom, boolean fromOverlay) {}
+
+    /** Chosen floor pickup (with optional whole-stack pack drop when pack is full). */
+    record PickupCandidate(FloorItem floorItem, float score, PruneCandidate swapDrop) {}
+
+    /**
+     * Passive action guardrail using {@link InvenEvaluator} (mirrors {@link #adjustGearAction}):
+     * blocks accidental drops ({@code d}) of essential non-wearable consumables/books/devices
+     * ({@code keepScore > +1.0f} or essential survival floor) and repicks the lowest-utility copy
+     * when multiple slots share the same item kind.
+     */
+    private GearAdjust adjustInvenAction(Snapshot sc, int[] symbolic, int[] resolvedKeys, Game g) {
+        return adjustInvenActionCore(sc, symbolic, resolvedKeys, g.charContext(sc),
+                !(g.consecutiveInvenBlocks >= MAX_CONSECUTIVE_GEAR_BLOCKS
+                        && sc.stat(Snapshot.TURN) == g.invenBlockTurn),
+                inven::scorePackKeep);
+    }
+
+    static GearAdjust adjustInvenActionCore(Snapshot sc, int[] symbolic, int[] resolvedKeys,
+            CharContext ctx, boolean allowBlock, PackKeepEvaluator keepEval) {
+        if (symbolic.length != resolvedKeys.length) return null;
+        if (ItemActions.inStore(sc)) return null;
+        List<ItemActions.Selection> sels = ItemActions.selections(symbolic, false);
+        if (sels.isEmpty()) return null;
+
+        ItemCatalog ic = ItemCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        InvenCatalog invCat = InvenCatalog.get();
+        ItemActions.Pack pack = ItemActions.Pack.of(sc);
+
+        for (ItemActions.Selection x : sels) {
+            int cmd = symbolic[x.command()];
+            if (cmd != 'd' || x.source() != ItemActions.Source.INVENTORY) continue;
+            int targetLetter = resolvedKeys[x.pos()];
+            int id = ItemActions.isItem(symbolic[x.pos()])
+                    ? ItemActions.itemId(symbolic[x.pos()])
+                    : pack.at(ItemActions.Source.INVENTORY, targetLetter);
+            if (id < 0) continue;
+            // Pure wearables (except fuel torches) are handled by adjustGearAction
+            if (ic.isWearable(id) && id != invCat.idTorch) continue;
+
+            List<PackSlot> slots = invCat.parsePackSlots(sc);
+            if (slots.isEmpty()) continue;
+            int slotIdx = -1;
+            for (int i = 0; i < slots.size(); i++) {
+                if (slots.get(i).letter() == targetLetter) {
+                    slotIdx = i;
+                    break;
+                }
+            }
+            if (slotIdx < 0) continue;
+            InvenItem target = slots.get(slotIdx).item();
+            if (!target.isManagedCandidate()) continue;
+
+            GearItem[] eq = gc.parseEquipment(sc);
+            PackState ps = PackState.fromSnapshot(sc, ctx, eq);
+            float[] keepScores = keepEval.scoreKeep(ps);
+            if (slotIdx >= keepScores.length) continue;
+
+            // If multiple pack slots share this itemId, pick the lowest keep-score copy
+            int bestDropIdx = slotIdx;
+            float bestDropScore = keepScores[slotIdx];
+            for (int i = 0; i < slots.size() && i < keepScores.length; i++) {
+                if (slots.get(i).item().itemId == target.itemId && keepScores[i] < bestDropScore) {
+                    bestDropScore = keepScores[i];
+                    bestDropIdx = i;
+                }
+            }
+
+            InvenItem dropItem = slots.get(bestDropIdx).item();
+            if (allowBlock && (bestDropScore > BLOCK_ESSENTIAL_DROP_SCORE
+                    || isProtectedDungeonItem(dropItem, ps))) {
+                return new GearAdjust(new int[] {Keys.ESCAPE}, true, false, 'd',
+                        String.format("inven-scorer blocked d (%c) %s (keep %+.2f)",
+                                slots.get(bestDropIdx).letter(), dropItem.raw, bestDropScore));
+            }
+
+            char repickLetter = slots.get(bestDropIdx).letter();
+            if (repickLetter != targetLetter) {
+                int[] out = resolvedKeys.clone();
+                out[x.pos()] = repickLetter;
+                return new GearAdjust(out, false, true, 0,
+                        String.format("inven-scorer d picked lowest (%c) %s (keep %+.2f)",
+                                repickLetter, dropItem.raw, bestDropScore));
+            }
+        }
+        return null;
+    }
+
+    /** Protects core survival items from accidental dungeon drop or active pruning. */
+    static boolean isProtectedDungeonItem(InvenItem it, PackState ps) {
+        if (it == null || !it.present || it.itemId < 0 || it.def.isHarmful()) return false;
+        InvenCatalog ic = InvenCatalog.get();
+        ItemCatalog itemCat = ItemCatalog.get();
+        int id = it.itemId;
+        // Last copy of own class spellbook
+        if (itemCat.isClassBook(ps.ctx.cls(), id)) {
+            int copies = 0;
+            for (InvenItem p : ps.packItems) if (p.itemId == id) copies += p.stackCount;
+            if (copies <= 1) return true;
+        }
+        // Last 2 food rations when no Remove Hunger spell
+        if (!InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_REMOVE_HUNGER)
+                && it.def.hasCap(InvenProps.CAP_FOOD_HI)) {
+            int food = 0;
+            for (InvenItem p : ps.packItems) {
+                if (p.present && !p.def.isHarmful()
+                        && (p.def.hasCap(InvenProps.CAP_FOOD_HI) || p.def.hasCap(InvenProps.CAP_FOOD_LO))) {
+                    food += p.stackCount;
+                }
+            }
+            if (food <= 2) return true;
+        }
+        // Last Word of Recall at depth >= 4
+        if (ps.ctx.maxDepth() >= 4 && !InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_RECALL)
+                && it.def.hasCap(InvenProps.CAP_RECALL)) {
+            int rec = 0;
+            for (InvenItem p : ps.packItems) {
+                if (p.present && p.def.hasCap(InvenProps.CAP_RECALL)) {
+                    rec += p.itemId == ic.idRodRecall ? p.stackCount * 10 : p.stackCount;
+                }
+            }
+            if (rec <= 1) return true;
+        }
+        // Last 2 Phase Door / Teleport when no escape spell
+        boolean hasEscSpell = InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_PHASE_DOOR)
+                || InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_TELEPORT);
+        if (!hasEscSpell && (it.def.hasCap(InvenProps.CAP_PHASE_DOOR) || it.def.hasCap(InvenProps.CAP_TELEPORT))) {
+            int esc = 0;
+            for (InvenItem p : ps.packItems) {
+                if (p.present && (p.def.hasCap(InvenProps.CAP_PHASE_DOOR) || p.def.hasCap(InvenProps.CAP_TELEPORT))) {
+                    esc += p.stackCount;
+                }
+            }
+            if (esc <= 2) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Evaluates the pack for an active equilibrium prune (consume or drop), returning {@code null}
+     * when the pack is clean, unsafe, or unchanged in {@code cache}.
+     */
+    static PruneCandidate selectAutoPruneCandidate(
+            Snapshot sc,
+            CharContext ctx,
+            int actions,
+            int nextPruneAt,
+            int prunesThisTurn,
+            AutoInvenState cache,
+            PackKeepEvaluator keepEval,
+            MarginalAddEvaluator addEval,
+            UpgradeBatchEvaluator gearEval) {
+        if (actions < nextPruneAt || prunesThisTurn >= MAX_PRUNES_PER_TURN) return null;
+        if (!waitsForCommand(sc) || ItemActions.inStore(sc) || isHome(sc)) return null;
+        if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return null;
+        if (hasVisibleMonsters(sc)) return null;
+
+        int statusMask = InvenCatalog.parseStatusMask(sc);
+        if (cache != null && cache.canSkip(sc, ctx, statusMask)) return null;
+
+        InvenCatalog ic = InvenCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        List<PackSlot> slots = ic.parsePackSlots(sc);
+        int usedSlots = slots.size();
+        int strInd = CombatCalc.statIndex(CombatCalc.baseStat(ctx, CombatCalc.STAT_STR));
+        int speedPen = CombatCalc.burdenSpeedPenalty(Math.max(0, Math.round(ctx.burdenLb() * 10f)), strInd);
+
+        if (usedSlots < 12 && speedPen <= 0) {
+            if (cache != null) cache.recordNoPrune(sc, ctx, statusMask);
+            return null;
+        }
+
+        GearItem[] eq = gc.parseEquipment(sc);
+        PackState ps = PackState.fromSnapshot(sc, ctx, eq);
+        float[] keepScores = keepEval.scoreKeep(ps);
+
+        int bestIdx = -1;
+        float bestScore = Float.POSITIVE_INFINITY;
+        for (int i = 0; i < slots.size() && i < keepScores.length; i++) {
+            InvenItem it = slots.get(i).item();
+            if (!it.isManagedCandidate()) continue;
+            if (isProtectedDungeonItem(it, ps)) continue;
+            float score = keepScores[i];
+            float thresh;
+            if (it.def.isHarmful()) {
+                thresh = -1.5f;
+            } else if (usedSlots >= 23) {
+                thresh = -0.75f;
+            } else if (usedSlots >= 21) {
+                thresh = -1.5f;
+            } else if (usedSlots >= 20) {
+                thresh = -2.5f;
+            } else if (speedPen > 0 && it.stackCount * it.unitWeightLb >= 1.0f) {
+                thresh = -2.0f;
+            } else {
+                continue;
+            }
+            if (score < thresh && score < bestScore) {
+                bestScore = score;
+                bestIdx = i;
+            }
+        }
+
+        if (bestIdx >= 0) {
+            if (cache != null) cache.invalidate();
+            PackSlot psSlot = slots.get(bestIdx);
+            InvenItem it = psSlot.item();
+            // Borg-style consume-or-drop (borg_consume) for safe beneficial obsolete items
+            char consumeCmd = safeConsumeCommand(sc, it, usedSlots, bestScore, statusMask);
+            if (consumeCmd != 0) {
+                return new PruneCandidate(psSlot.letter(), bestIdx, it.raw, it.itemId,
+                        true, consumeCmd, false, bestScore);
+            }
+            boolean dropAll = shouldDropWholeStack(ps, bestIdx, it, bestScore, addEval);
+            return new PruneCandidate(psSlot.letter(), bestIdx, it.raw, it.itemId,
+                    false, (char) 0, dropAll, bestScore);
+        }
+
+        // Near-full dungeon pack fallback: drop clearly inferior known mundane wearables
+        if (usedSlots >= 22 && sc.stat(Snapshot.DEPTH) > 0 && gearEval != null) {
+            List<GearItem> wearCands = new ArrayList<>();
+            List<PackSlot> wearSlots = new ArrayList<>();
+            List<Integer> wearIndices = new ArrayList<>();
+            for (int i = 0; i < slots.size(); i++) {
+                PackSlot sl = slots.get(i);
+                GearItem gi = gc.parse(sl.item().raw);
+                if (gi == null || !gi.present || gi.unknown || gi.cursed || gi.isDigger()) continue;
+                if (gi.artId > 0) continue;
+                if (gi.egoId > 0 && usedSlots < 23) continue;
+                wearCands.add(gi);
+                wearSlots.add(sl);
+                wearIndices.add(i);
+            }
+            if (!wearCands.isEmpty()) {
+                GearEvaluator.UpgradeResult[] gRes = gearEval.evaluate(ctx, eq, wearCands, true);
+                int worstW = -1;
+                float worstDelta = Float.POSITIVE_INFINITY;
+                for (int i = 0; i < wearCands.size(); i++) {
+                    if (gRes[i] == null) continue;
+                    float minDropDelta = wearCands.get(i).egoId > 0 ? -5.0f : -3.0f;
+                    if (gRes[i].delta() < minDropDelta && gRes[i].delta() < worstDelta) {
+                        worstDelta = gRes[i].delta();
+                        worstW = i;
+                    }
+                }
+                if (worstW >= 0) {
+                    if (cache != null) cache.invalidate();
+                    PackSlot sl = wearSlots.get(worstW);
+                    return new PruneCandidate(sl.letter(), wearIndices.get(worstW), sl.item().raw,
+                            sl.item().itemId, false, (char) 0, true, worstDelta);
+                }
+            }
+        }
+
+        if (cache != null) cache.recordNoPrune(sc, ctx, statusMask);
+        return null;
+    }
+
+    /** Returns {@code 'q'} or {@code 'E'} if an obsolete item can be safely consumed instead of dropped. */
+    private static char safeConsumeCommand(Snapshot sc, InvenItem it, int usedSlots, float keepScore, int statusMask) {
+        if (it.unknown || it.cursed || it.def.isHarmful()) return 0;
+        InvenCatalog ic = InvenCatalog.get();
+        if (it.def.category() == InvenProps.CAT_POTION) {
+            if (it.itemId == ic.idClw || it.itemId == ic.idCsw) {
+                boolean needsMinorHeal = sc.stat(Snapshot.CHP) < sc.stat(Snapshot.MHP)
+                        || (statusMask & (InvenProps.ST_CUT | InvenProps.ST_BLIND | InvenProps.ST_CONFUSED)) != 0;
+                if (needsMinorHeal) return 'q';
+            }
+            if (usedSlots >= 21 && keepScore < -1.5f
+                    && (it.def.hasCap(InvenProps.CAP_HERO_BERSERK) || it.def.hasCap(InvenProps.CAP_CURE_FEAR))) {
+                return 'q';
+            }
+        } else if (it.def.category() == InvenProps.CAT_FOOD) {
+            if (it.itemId != ic.idWaybread && !it.def.hasCap(InvenProps.CAP_STAT_GAIN)) {
+                int foodStat = sc.stat(Snapshot.FOOD);
+                boolean isFull = sc.row(Snapshot.ROWS - 1).contains("Full");
+                if (!isFull && foodStat > 0 && foodStat < 7500) {
+                    return 'E';
+                }
+            }
+        }
+        return 0;
+    }
+
+    /** True if dropping this item should drop the entire stack ({@code * <Enter>}) instead of 1 unit. */
+    private static boolean shouldDropWholeStack(PackState ps, int slotIdx, InvenItem it, float keepScore,
+            MarginalAddEvaluator addEval) {
+        if (it.stackCount <= 1) return true;
+        if (it.def.isHarmful() || it.cursed) return true;
+        ItemCatalog itemCat = ItemCatalog.get();
+        if (it.def.category() == InvenProps.CAT_BOOK && !itemCat.isClassBook(ps.ctx.cls(), it.itemId)) {
+            return true;
+        }
+        if (it.def.ammoType() != 0 && it.def.ammoType() != ps.equip.bowAmmoBit()) {
+            return true;
+        }
+        boolean isNecro = ps.ctx.cls() == CombatCalc.CLASS_NECROMANCER;
+        boolean permLight = ps.equip.lightKind() == InvenProps.LIGHT_PERM || isNecro;
+        if (permLight && (it.def.hasCap(InvenProps.CAP_FUEL_TORCH) || it.def.hasCap(InvenProps.CAP_FUEL_OIL))) {
+            return true;
+        }
+        // Check whether even keeping 1 unit (with the entire stack removed) is still negative utility
+        if (addEval != null && keepScore < -1.0f) {
+            PackState withoutStack = ps.withoutPackUnits(slotIdx, it.stackCount);
+            float[] singleScore = addEval.scoreAdd(withoutStack, List.of(it.singleUnit()));
+            if (singleScore.length > 0 && singleScore[0] < -0.5f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Proactively consumes or drops strictly obsolete / harmful pack clutter when safe. */
+    private void autoPrunePack(Slot s) throws IOException {
+        Game g = s.game;
+        Snapshot sc = s.screen;
+        int turn = sc.stat(Snapshot.TURN);
+        int prunesThisTurn = turn == g.invenPruneTurn ? g.invenPrunesThisTurn : 0;
+        PruneCandidate cand = selectAutoPruneCandidate(
+                sc, g.charContext(sc), g.actions, g.nextInvenPruneAt, prunesThisTurn,
+                g.autoInvenState, inven::scorePackKeep, inven::scoreMarginalAdd,
+                gear != null ? gear::evaluateUpgradesBatch : null);
+        if (cand == null) return;
+
+        int turnBefore = sc.stat(Snapshot.TURN);
+        String invBefore = sc.panelText(Snapshot.INVEN);
+        if (cand.consume()) {
+            sc = s.env.step(cand.consumeCmd(), cand.letter());
+            if (!waitsForCommand(sc) && !sc.isDead() && sc.row(0).matches(".*(which|Quantity|Really|ESC).*")) {
+                sc = s.env.step(Keys.ESCAPE);
+            }
+        } else if (cand.dropAll()) {
+            // Use 'k' + letter + 'a' (Ignore this item) so Angband's auto-pickup never re-grabs it;
+            // fall back to regular drop if 'k' did not remove it from the pack.
+            sc = executeIgnore(s, cand.letter(), invBefore);
+        } else {
+            sc = executeDrop(s, cand.letter(), false);
+        }
+        s.screen = sc;
+        g.observe(sc);
+        boolean changed = sc.stat(Snapshot.TURN) != turnBefore || !sc.panelText(Snapshot.INVEN).equals(invBefore);
+        if (changed) {
+            if (turnBefore != g.invenPruneTurn) {
+                g.invenPruneTurn = turnBefore;
+                g.invenPrunesThisTurn = 0;
+            }
+            g.invenPrunesThisTurn++;
+            g.autoPruned++;
+            if (cand.consume()) {
+                g.autoConsumed++;
+            } else {
+                g.recordDroppedItem(sc, cand.itemId(), cand.rawDesc());
+            }
+            g.nextInvenPruneAt = g.actions + INVEN_PRUNE_COOLDOWN;
+            g.note(String.format("auto-prune %s (%c) %s (score %+.2f%s): %s",
+                    cand.consume() ? "consume '" + cand.consumeCmd() + "'" : "drop",
+                    cand.letter(), cand.rawDesc(), cand.score(),
+                    cand.dropAll() ? ", all" : ", 1", sc.row(0).strip()));
+        } else {
+            g.nextInvenPruneAt = g.actions + INVEN_PRUNE_RETRY_AFTER;
+            g.note(String.format("auto-prune no-op (%c) %s: %s", cand.letter(), cand.rawDesc(), sc.row(0).strip()));
+        }
+    }
+
+    /**
+     * Ignores-and-drops a whole unwanted stack via {@code k <letter> a} ("This item only"),
+     * so Angband's {@code do_autopickup} never immediately picks it back up on re-stepping.
+     * Falls back to {@link #executeDrop} if the pack did not change.
+     */
+    private Snapshot executeIgnore(Slot s, char letter, String invBefore) throws IOException {
+        Snapshot sc = s.env.step('k', letter);
+        if (!sc.isDead() && sc.row(0).contains("Ignore:")) {
+            sc = s.env.step('a');
+        }
+        for (int i = 0; i < 2 && !sc.isDead() && !waitsForCommand(sc)
+                && sc.row(0).matches(".*(Ignore|Quantity|Really|Inven:|ESC).*"); i++) {
+            sc = s.env.step(Keys.ESCAPE);
+        }
+        if (!sc.isDead() && sc.panelText(Snapshot.INVEN).equals(invBefore) && waitsForCommand(sc)) {
+            return executeDrop(s, letter, true);
+        }
+        return sc;
+    }
+
+    /** Executes {@code d <letter>} (+ {@code * <Enter>} or {@code <Enter>} at Quantity prompt) and closes any prompt. */
+    private Snapshot executeDrop(Slot s, char letter, boolean dropAll) throws IOException {
+        Snapshot sc = s.env.step('d', letter);
+        if (!sc.isDead() && sc.row(0).contains("Quantity")) {
+            sc = dropAll ? s.env.step('*', Keys.ENTER) : s.env.step(Keys.ENTER);
+        }
+        for (int i = 0; i < 2 && !sc.isDead() && !waitsForCommand(sc)
+                && sc.row(0).matches(".*(Drop which|Quantity|Really|Inven:|ESC).*"); i++) {
+            sc = s.env.step(Keys.ESCAPE);
+        }
+        return sc;
+    }
+
+    private static final Pattern FLOOR_MENU_ROW = Pattern.compile("^\\s*([a-zA-Z])\\)\\s+(.+?)\\s*(?:\\d+\\.\\d\\s+lb)?\\s*$");
+    private static final Pattern FLOOR_SINGLE_MSG = Pattern.compile("You (see|have no room for) ([^.]+)\\.");
+
+    /** True if Row 0 shows Angband's multi-item floor overlay ("You see: " / "You have no room for the following objects: "). */
+    static boolean isFloorListOverlay(Snapshot sc) {
+        String r0 = sc.row(0).strip();
+        return r0.startsWith("You see:") || r0.startsWith("You have no room for the following objects");
+    }
+
+    /**
+     * Parses floor items displayed by Angband 4.2 ({@code ui-display.c:see_floor_items}):
+     * either a single-item Row-0 message ({@code "You see <item>."} / {@code "You have no room for <item>."})
+     * or a multi-item floor overlay ({@code "You see:"} + {@code a) ...} rows).
+     */
+    static List<FloorItem> parseFloorItems(Snapshot sc) {
+        String r0 = sc.row(0).strip();
+        if (r0.isEmpty()) return List.of();
+        GearCatalog gc = GearCatalog.get();
+        InvenCatalog ic = InvenCatalog.get();
+
+        if (isFloorListOverlay(sc)) {
+            boolean noRoom = r0.startsWith("You have no room");
+            List<FloorItem> out = new ArrayList<>();
+            for (int y = 1; y < Snapshot.ROWS - 1; y++) {
+                String row = sc.row(y);
+                // Overlay may start at col 0 or col 13+
+                String trimmed = row.length() > 13 && row.substring(0, 13).isBlank()
+                        ? row.substring(13).strip()
+                        : row.strip();
+                Matcher m = FLOOR_MENU_ROW.matcher(trimmed);
+                if (!m.matches()) continue;
+                char letter = m.group(1).charAt(0);
+                String desc = m.group(2).strip();
+                if (isRecognizedFloorObject(desc, gc, ic)) {
+                    out.add(new FloorItem(letter, desc, noRoom, true));
+                }
+            }
+            return out;
+        }
+
+        Matcher m = FLOOR_SINGLE_MSG.matcher(r0);
+        String verb = null;
+        String desc = null;
+        while (m.find()) {
+            verb = m.group(1);
+            desc = m.group(2).strip();
+        }
+        if (desc == null || desc.isEmpty()) return List.of();
+        if (!isRecognizedFloorObject(desc, gc, ic)) return List.of();
+        return List.of(new FloorItem((char) 0, desc, "have no room for".equals(verb), false));
+    }
+
+    private static boolean isRecognizedFloorObject(String desc, GearCatalog gc, InvenCatalog ic) {
+        if (desc.isEmpty()) return false;
+        String low = desc.toLowerCase(java.util.Locale.ROOT);
+        if (low.startsWith("nothing") || low.startsWith("no store") || low.startsWith("no more ")
+                || low.contains("worth of ") || low.equals("stars")) {
+            return false;
+        }
+        GearItem gi = gc.parse(desc);
+        if (gi != null && gi.present) return true;
+        InvenItem it = ic.parse(desc);
+        return it.present && it.isManagedCandidate();
+    }
+
+    static String normalizeItemDesc(String raw) {
+        if (raw == null) return "";
+        String s = raw.replaceAll("\\s+\\d+\\.\\d\\s+lb\\s*$", "").trim();
+        s = s.replaceFirst("^\\d+\\s+", "");
+        s = s.replaceFirst("^(?:a|an|the)\\s+", "");
+        return s.toLowerCase(java.util.Locale.ROOT);
+    }
+
+    /**
+     * Evaluates floor items under {@code @} using Module A ({@link GearEvaluator}) and Module C
+     * ({@link InvenEvaluator}), returning the best positive-utility pickup (with an optional
+     * whole-stack swap drop if the pack is full) or {@code null}.
+     */
+    static PickupCandidate selectAutoPickupCandidate(
+            Snapshot sc,
+            CharContext ctx,
+            int actions,
+            int nextPickupAt,
+            float pickupMargin,
+            float wieldMargin,
+            List<DroppedEntry> recentlyDropped,
+            PackKeepEvaluator keepEval,
+            MarginalAddEvaluator addEval,
+            UpgradeBatchEvaluator gearEval) {
+        if (actions < nextPickupAt) return null;
+        if (sc.stat(Snapshot.DEPTH) <= 0 || ItemActions.inStore(sc) || isHome(sc)) return null;
+        boolean overlay = isFloorListOverlay(sc);
+        if (!overlay && !waitsForCommand(sc)) return null;
+        if (sc.stat(Snapshot.CHP) * 2 < sc.stat(Snapshot.MHP)) return null;
+        if (hasVisibleMonsters(sc)) return null;
+
+        List<FloorItem> floorItems = parseFloorItems(sc);
+        if (floorItems.isEmpty()) return null;
+
+        int depth = sc.stat(Snapshot.DEPTH);
+        int[] pos = ObservationEncoder.findPlayer(sc);
+        int px = pos != null ? pos[0] : -1;
+        int py = pos != null ? pos[1] : -1;
+
+        GearCatalog gc = GearCatalog.get();
+        InvenCatalog ic = InvenCatalog.get();
+        GearItem[] eq = gc.parseEquipment(sc);
+        PackState ps = PackState.fromSnapshot(sc, ctx, eq);
+        List<PackSlot> packSlots = ic.parsePackSlots(sc);
+        int freeSlots = Math.max(0, InvenProps.MAX_PACK - packSlots.size());
+        int strInd = CombatCalc.statIndex(CombatCalc.baseStat(ctx, CombatCalc.STAT_STR));
+        int baseWgtTenths = Math.max(0, Math.round(ctx.burdenLb() * 10f));
+        int baseSpeedPen = CombatCalc.burdenSpeedPenalty(baseWgtTenths, strInd);
+
+        // Separate managed non-wearable floor items for 1 batched InvenEvaluator call
+        List<InvenItem> managedCands = new ArrayList<>();
+        int[] managedIdx = new int[floorItems.size()];
+        int managedN = 0;
+        GearItem[] floorGear = new GearItem[floorItems.size()];
+        InvenItem[] floorInven = new InvenItem[floorItems.size()];
+        boolean[] skipped = new boolean[floorItems.size()];
+
+        for (int i = 0; i < floorItems.size(); i++) {
+            FloorItem fi = floorItems.get(i);
+            InvenItem it = ic.parse(fi.desc());
+            GearItem gi = gc.parse(fi.desc());
+            if (isRecentlyDroppedMatch(recentlyDropped, depth, px, py, it.itemId, fi.desc(), actions)) {
+                skipped[i] = true;
+                continue;
+            }
+            floorInven[i] = it;
+            // Plain Wooden Torch is managed by InvenEvaluator; other wearables by GearEvaluator
+            boolean pureWearable = gi != null && gi.present && (!it.isManagedCandidate() || gi.egoId > 0 || gi.artId > 0);
+            if (pureWearable) {
+                floorGear[i] = gi;
+            } else if (it.isManagedCandidate()) {
+                managedCands.add(it.singleUnit());
+                managedIdx[managedN++] = i;
+            } else {
+                skipped[i] = true;
+            }
+        }
+
+        float[] managedScores = managedN > 0 && addEval != null ? addEval.scoreAdd(ps, managedCands) : new float[0];
+        float[] floorUtil = new float[floorItems.size()];
+        Arrays.fill(floorUtil, Float.NEGATIVE_INFINITY);
+        boolean[] hasRoom = new boolean[floorItems.size()];
+
+        // Score managed non-wearable items
+        for (int j = 0; j < managedN && j < managedScores.length; j++) {
+            int i = managedIdx[j];
+            InvenItem it = floorInven[i];
+            if (it.def.isHarmful() || it.cursed) continue;
+            float u = managedScores[j];
+            if (it.unknown && freeSlots < 4) continue;
+            if (u <= pickupMargin) continue;
+            int addWgtTenths = Math.max(0, Math.round(it.stackCount * it.unitWeightLb * 10f));
+            int newSpeedPen = CombatCalc.burdenSpeedPenalty(baseWgtTenths + addWgtTenths, strInd);
+            if (newSpeedPen > baseSpeedPen && newSpeedPen > 0) continue;
+
+            boolean isMatchAmmo = it.def.ammoType() != 0 && it.def.ammoType() == ps.equip.bowAmmoBit();
+            boolean stacks = !isMatchAmmo && it.itemId >= 0 && it.def.category() != InvenProps.CAT_OTHER
+                    && packContainsItemId(packSlots, it.itemId);
+            hasRoom[i] = !floorItems.get(i).noRoom() && (freeSlots > 0 || stacks || isMatchAmmo);
+            floorUtil[i] = u;
+        }
+
+        // Score wearable floor items in 1 batch if any
+        List<GearItem> knownGearCands = new ArrayList<>();
+        int[] knownGearIdx = new int[floorItems.size()];
+        int knownGearN = 0;
+        for (int i = 0; i < floorItems.size(); i++) {
+            if (skipped[i] || floorGear[i] == null) continue;
+            GearItem gi = floorGear[i];
+            if (gi.cursed || gi.isDigger()) continue;
+            if (gi.slot == GearProps.SLOT_LIGHT && !allowAutoWieldLight(ctx.cls(), eq[GearProps.EQ_LIGHT], gi)) {
+                continue;
+            }
+            if (gi.unknown) {
+                int minFree = (gi.slot == GearProps.SLOT_RING || gi.slot == GearProps.SLOT_AMULET
+                        || gi.slot == GearProps.SLOT_LIGHT) ? 1 : 2;
+                int probeSlot = probeTargetSlot(gi, eq);
+                if (freeSlots >= minFree && probeSlot >= 0
+                        && allowAutoWieldEquipment(ctx, eq, probeSlot, gi, 0f, wieldMargin)) {
+                    int addWgtTenths = Math.max(0, Math.round(gi.weightLb * 10f));
+                    int newSpeedPen = CombatCalc.burdenSpeedPenalty(baseWgtTenths + addWgtTenths, strInd);
+                    if (newSpeedPen <= baseSpeedPen || newSpeedPen == 0) {
+                        floorUtil[i] = 2.0f;
+                        hasRoom[i] = !floorItems.get(i).noRoom() && freeSlots > 0;
+                    }
+                }
+            } else if (gearEval != null) {
+                knownGearCands.add(gi);
+                knownGearIdx[knownGearN++] = i;
+            }
+        }
+        if (knownGearN > 0) {
+            GearEvaluator.UpgradeResult[] gRes = gearEval.evaluate(ctx, eq, knownGearCands, false);
+            for (int j = 0; j < knownGearN; j++) {
+                GearEvaluator.UpgradeResult up = gRes[j];
+                if (up == null) continue;
+                int i = knownGearIdx[j];
+                GearItem gi = floorGear[i];
+                float thresh = effectiveWieldMargin(ctx, eq, up.eqSlot(), gi, wieldMargin);
+                if (up.delta() > thresh && allowAutoWieldEquipment(ctx, eq, up.eqSlot(), gi, up.delta(), wieldMargin)) {
+                    floorUtil[i] = up.delta() + 1.5f;
+                    hasRoom[i] = !floorItems.get(i).noRoom() && freeSlots > 0;
+                }
+            }
+        }
+
+        // Pick best floor item that either fits directly or cleanly beats worst droppable pack item
+        int bestDirect = -1;
+        float bestDirectUtil = Float.NEGATIVE_INFINITY;
+        int bestSwap = -1;
+        float bestSwapUtil = Float.NEGATIVE_INFINITY;
+        for (int i = 0; i < floorItems.size(); i++) {
+            if (floorUtil[i] == Float.NEGATIVE_INFINITY) continue;
+            if (hasRoom[i]) {
+                if (floorUtil[i] > bestDirectUtil) {
+                    bestDirectUtil = floorUtil[i];
+                    bestDirect = i;
+                }
+            } else {
+                if (floorUtil[i] > bestSwapUtil) {
+                    bestSwapUtil = floorUtil[i];
+                    bestSwap = i;
+                }
+            }
+        }
+        if (bestDirect >= 0) {
+            return new PickupCandidate(floorItems.get(bestDirect), bestDirectUtil, null);
+        }
+        if (bestSwap >= 0 && keepEval != null) {
+            float[] keepScores = keepEval.scoreKeep(ps);
+            int worstIdx = -1;
+            float worstKeep = Float.POSITIVE_INFINITY;
+            for (int i = 0; i < packSlots.size() && i < keepScores.length; i++) {
+                InvenItem pit = packSlots.get(i).item();
+                if (!pit.isManagedCandidate()) continue;
+                if (isProtectedDungeonItem(pit, ps)) continue;
+                if (keepScores[i] >= 0.5f) continue;
+                if (!shouldDropWholeStack(ps, i, pit, keepScores[i], addEval)) continue;
+                if (keepScores[i] < worstKeep) {
+                    worstKeep = keepScores[i];
+                    worstIdx = i;
+                }
+            }
+            if (worstIdx >= 0 && (bestSwapUtil - worstKeep) > PACK_FULL_SWAP_MARGIN) {
+                PackSlot sl = packSlots.get(worstIdx);
+                PruneCandidate drop = new PruneCandidate(sl.letter(), worstIdx, sl.item().raw,
+                        sl.item().itemId, false, (char) 0, true, worstKeep);
+                return new PickupCandidate(floorItems.get(bestSwap), bestSwapUtil, drop);
+            }
+        }
+        return null;
+    }
+
+    private static boolean packContainsItemId(List<PackSlot> slots, int itemId) {
+        for (PackSlot sl : slots) {
+            if (sl.item().itemId == itemId) return true;
+        }
+        return false;
+    }
+
+    private static boolean isRecentlyDroppedMatch(List<DroppedEntry> list, int depth, int px, int py,
+            int itemId, String desc, int actions) {
+        if (list == null || list.isEmpty()) return false;
+        String norm = normalizeItemDesc(desc);
+        for (DroppedEntry e : list) {
+            if (actions - e.action() > RECENTLY_DROPPED_TTL) continue;
+            if (e.depth() != depth) continue;
+            if (px >= 0 && e.x() >= 0 && (e.x() != px || e.y() != py)) continue;
+            if ((itemId >= 0 && e.itemId() == itemId) || norm.equals(e.normDesc())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Proactively picks up a positive-utility floor item under {@code @} (with optional pack-full swap). */
+    private void autoPickup(Slot s) throws IOException {
+        Game g = s.game;
+        Snapshot sc = s.screen;
+        PickupCandidate cand = selectAutoPickupCandidate(
+                sc, g.charContext(sc), g.actions, g.nextInvenPickupAt, pickupMargin, wieldMargin,
+                g.recentlyDroppedItems, inven::scorePackKeep, inven::scoreMarginalAdd,
+                gear != null ? gear::evaluateUpgradesBatch : null);
+        if (cand == null) return;
+
+        int turnBefore = sc.stat(Snapshot.TURN);
+        String invBefore = sc.panelText(Snapshot.INVEN);
+        String eqBefore = sc.panelText(Snapshot.EQUIP);
+
+        // If standing on a multi-item floor overlay ("You see:"), first key dismisses overlay and runs
+        if (cand.swapDrop() != null) {
+            PruneCandidate drop = cand.swapDrop();
+            sc = executeDrop(s, drop.letter(), true);
+            s.screen = sc;
+            g.observe(sc);
+            g.recordDroppedItem(sc, drop.itemId(), drop.rawDesc());
+            g.autoPruned++;
+            g.note(String.format("auto-pickup swap-drop (%c) %s (keep %+.2f) for %s (util %+.2f)",
+                    drop.letter(), drop.rawDesc(), drop.score(), cand.floorItem().desc(), cand.score()));
+        }
+
+        sc = s.env.step('g');
+        if (!sc.isDead() && sc.row(0).contains("Get which item")) {
+            char pickLetter = findFloorMenuLetter(sc, cand.floorItem());
+            if (pickLetter != 0) {
+                sc = s.env.step(pickLetter);
+            }
+            // Angband calls player_pickup_item recursively in menu mode; close any remaining menu
+            for (int i = 0; i < 2 && !sc.isDead()
+                    && (sc.row(0).contains("Get which item") || sc.row(0).contains("Quantity") || sc.row(0).contains("ESC")); i++) {
+                sc = s.env.step(Keys.ESCAPE);
+            }
+        }
+        if (!sc.isDead() && !waitsForCommand(sc)
+                && (sc.row(0).contains("Get which") || sc.row(0).contains("Quantity") || sc.row(0).contains("ESC"))) {
+            sc = s.env.step(Keys.ESCAPE);
+        }
+        s.screen = sc;
+        g.observe(sc);
+
+        boolean changed = sc.stat(Snapshot.TURN) != turnBefore
+                || !sc.panelText(Snapshot.INVEN).equals(invBefore)
+                || !sc.panelText(Snapshot.EQUIP).equals(eqBefore);
+        if (changed) {
+            g.autoPickedUp++;
+            g.autoInvenState.invalidate();
+            g.nextInvenPickupAt = g.actions + INVEN_PICKUP_COOLDOWN;
+            g.note(String.format("auto-pickup %s (util %+.2f): %s",
+                    cand.floorItem().desc(), cand.score(), sc.row(0).strip()));
+        } else {
+            g.nextInvenPickupAt = g.actions + INVEN_PICKUP_RETRY_AFTER;
+            g.note(String.format("auto-pickup no-op %s: %s", cand.floorItem().desc(), sc.row(0).strip()));
+        }
+    }
+
+    /**
+     * True when the player in Town ({@code depth == 0}) has 0 food (and no {@code Remove Hunger}
+     * spell) OR 0 light fuel turns (not Necromancer, no permanent/artifact light, and 0 matching
+     * fuel in pack). Used by {@link Game#blockTownDive}.
+     */
+    static boolean needsTownSuppliesBeforeDive(Snapshot s) {
+        InvenCatalog ic = InvenCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        List<InvenItem> pack = ic.parsePack(s);
+        long spellMask = InvenCatalog.parseSpellCapMask(s);
+        boolean hasFood = InvenProps.hasSpellCap(spellMask, InvenProps.SP_REMOVE_HUNGER);
+        int torches = 0, oil = 0;
+        for (InvenItem it : pack) {
+            if (!it.present || it.def.isHarmful()) continue;
+            if (it.def.hasCap(InvenProps.CAP_FOOD_HI) || it.def.hasCap(InvenProps.CAP_FOOD_LO)) {
+                hasFood = true;
+            }
+            if (it.itemId == ic.idTorch && !it.egoLight) torches += it.stackCount;
+            if (it.itemId == ic.idFlaskOil) oil += it.stackCount;
+        }
+        if (!hasFood) return true;
+
+        int cls = s.stat(Snapshot.CLASS);
+        if (cls == CLASS_NECROMANCER) return false;
+        GearItem[] eq = gc.parseEquipment(s);
+        GearItem light = eq[GearProps.EQ_LIGHT];
+        if (light != null && light.present) {
+            boolean perm = (light.flags & NO_FUEL_MASK) != 0 || light.artId > 0;
+            if (perm) return false;
+            String low = light.raw != null ? light.raw.toLowerCase(java.util.Locale.ROOT) : "";
+            int packFuelTurns = low.contains("lantern") ? oil * 7500 : torches * 5000;
+            return (light.fuelTurns + packFuelTurns) <= 0;
+        }
+        // No light equipped at all: need at least 1 torch in pack
+        return torches <= 0;
+    }
+
+    /** Finds the floor-menu letter matching {@code target} in a {@code "Get which item?"} menu. */
+    static char findFloorMenuLetter(Snapshot sc, FloorItem target) {
+        String targetNorm = normalizeItemDesc(target.desc());
+        for (int y = 1; y < Snapshot.ROWS - 1; y++) {
+            String row = sc.row(y);
+            String trimmed = row.length() > 13 && row.substring(0, 13).isBlank()
+                    ? row.substring(13).strip()
+                    : row.strip();
+            Matcher m = FLOOR_MENU_ROW.matcher(trimmed);
+            if (!m.matches()) continue;
+            char let = m.group(1).charAt(0);
+            String desc = m.group(2).strip();
+            if (normalizeItemDesc(desc).equals(targetNorm)) {
+                return let;
+            }
+        }
+        return target.fromOverlay() ? target.letter() : 0;
     }
 
     private static String invLine(Snapshot s, int letter) {
@@ -1872,10 +3034,20 @@ public final class BcPlay {
         int gearBlocked, gearRepicked, autoWielded, nextWieldAt;
         int gearBlockTurn = Integer.MIN_VALUE, consecutiveGearBlocks;
         boolean gearBlockTakeoff, gearBlockWield;
+        int invenBlocked, autoPruned, autoConsumed, autoPickedUp;
+        int nextInvenPruneAt, nextInvenPickupAt, invenPruneTurn = Integer.MIN_VALUE, invenPrunesThisTurn;
+        int invenBlockTurn = Integer.MIN_VALUE, consecutiveInvenBlocks;
+        boolean invenBlockDrop;
+        final AutoInvenState autoInvenState = new AutoInvenState();
+        final List<DroppedEntry> recentlyDroppedItems = new ArrayList<>();
+        final TownMemory townMemory = new TownMemory();
+        int townActions, generalStoreVisitsThisTown;
         int tunnelFailTurn = Integer.MIN_VALUE, consecutiveTunnelFails;
         boolean tunnelBlocked;
         final int[] lastAutoWieldAction = new int[GearProps.NUM_EQUIP];
         final String[] recentlyRemovedKey = new String[GearProps.NUM_EQUIP];
+        final String[] probeReturnKey = new String[GearProps.NUM_EQUIP];
+        final Set<String> probedUnknownGear = new HashSet<>();
         final AutoWieldState autoWieldState = new AutoWieldState();
         final ArrayDeque<String> autoWieldLog = new ArrayDeque<>();
         int storeVisits, storeBuys, storeSells;
@@ -1940,13 +3112,22 @@ public final class BcPlay {
             } else {
                 frozen = 0;
                 clearGearBlock();
+                clearInvenBlock();
                 clearTunnelBlock();
             }
             char[] chars = s.chars();
             unchanged = turn == lastTurn && Arrays.equals(chars, lastChars) ? unchanged + 1 : 0;
             lastChars = chars;
             lastTurn = turn;
-            maxDepth = Math.max(maxDepth, s.stat(Snapshot.DEPTH));
+            int depth = s.stat(Snapshot.DEPTH);
+            if (depth == 0) {
+                townActions++;
+            } else {
+                townActions = 0;
+                generalStoreVisitsThisTown = 0;
+                townMemory.onDepth(depth);
+            }
+            maxDepth = Math.max(maxDepth, depth);
             maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
             maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
             gold = s.stat(Snapshot.AU);
@@ -1958,10 +3139,17 @@ public final class BcPlay {
             int turn = s.stat(Snapshot.TURN);
             if (turn != lastTurn) {
                 clearGearBlock();
+                clearInvenBlock();
                 clearTunnelBlock();
             }
             lastTurn = turn;
             lastChars = s.chars();
+            int depth = s.stat(Snapshot.DEPTH);
+            if (depth > 0) {
+                townActions = 0;
+                generalStoreVisitsThisTown = 0;
+                townMemory.onDepth(depth);
+            }
             maxLevel = Math.max(maxLevel, s.stat(Snapshot.LEV));
             maxExp = Math.max(maxExp, s.stat(Snapshot.EXP));
             gold = s.stat(Snapshot.AU);
@@ -1984,6 +3172,64 @@ public final class BcPlay {
             consecutiveGearBlocks = 0;
             gearBlockTakeoff = false;
             gearBlockWield = false;
+        }
+
+        void recordInvenBlock(int turn) {
+            if (turn != invenBlockTurn) {
+                invenBlockTurn = turn;
+                consecutiveInvenBlocks = 0;
+                invenBlockDrop = false;
+            }
+            consecutiveInvenBlocks++;
+            invenBlockDrop = true;
+        }
+
+        void clearInvenBlock() {
+            consecutiveInvenBlocks = 0;
+            invenBlockDrop = false;
+        }
+
+        /** Masks {@code d} at command start for the rest of the turn after {@link #adjustInvenAction} blocked it. */
+        boolean[] blockTurnlessInvenCmds(Snapshot s, int[] prefix, int len, boolean[] blocked) {
+            if (!invenBlockDrop) return blocked;
+            if (s.stat(Snapshot.TURN) != invenBlockTurn) {
+                clearInvenBlock();
+                return blocked;
+            }
+            if (ItemActions.inStore(s) || !waitsForCommand(s)) return blocked;
+            int i = 0;
+            while (i < len && (prefix[i] == Keys.ESCAPE || prefix[i] == Keys.ENTER)) i++;
+            if (i != len) return blocked;
+            if (blocked == null) blocked = new boolean[128];
+            blocked['d'] = true;
+            return blocked;
+        }
+
+        void recordDroppedItem(Snapshot s, int itemId, String rawDesc) {
+            recentlyDroppedItems.removeIf(e -> actions - e.action() > RECENTLY_DROPPED_TTL);
+            if (recentlyDroppedItems.size() >= 64) recentlyDroppedItems.remove(0);
+            int[] pos = ObservationEncoder.findPlayer(s);
+            int px = pos != null ? pos[0] : -1;
+            int py = pos != null ? pos[1] : -1;
+            recentlyDroppedItems.add(new DroppedEntry(
+                    s.stat(Snapshot.DEPTH), px, py, itemId, normalizeItemDesc(rawDesc), actions));
+        }
+
+        /**
+         * Town Dive Guard: prevents descending {@code >} from Town ({@code depth 0}) with 0 food
+         * or 0 light fuel turns when the player can afford supplies ({@code AU >= 6}) and has spent
+         * fewer than 80 actions in town (strict cap prevents any stuck loop).
+         */
+        boolean[] blockTownDive(Snapshot s, boolean[] blocked) {
+            if (s.stat(Snapshot.DEPTH) != 0 || townActions >= 80 || s.stat(Snapshot.AU) < 6) return blocked;
+            if (ItemActions.inStore(s) || !waitsForCommand(s)) return blocked;
+            if (!needsTownSuppliesBeforeDive(s)) return blocked;
+            if (blocked == null) blocked = new boolean[128];
+            blocked['>'] = true;
+            if (generalStoreVisitsThisTown < 2 && !recentStoreDoors.isEmpty()) {
+                recentStoreDoors.clear();
+            }
+            return blocked;
         }
 
         /**
@@ -2129,6 +3375,7 @@ public final class BcPlay {
         void finish() throws IOException {
             seconds = (System.nanoTime() - startNanos) / 1_000_000_000L;
             autoWieldState.invalidate();
+            autoInvenState.invalidate();
             if (keyLog != null) {
                 keyLog.close();
                 StringBuilder sb = new StringBuilder();
@@ -2197,6 +3444,11 @@ public final class BcPlay {
             sb.append(String.format("gear-scorer: downgrades blocked %,d, copies repicked %,d, auto-wielded %,d%n",
                     g.stream().mapToLong(x -> x.gearBlocked).sum(), g.stream().mapToLong(x -> x.gearRepicked).sum(),
                     g.stream().mapToLong(x -> x.autoWielded).sum()));
+        }
+        if (inven != null) {
+            sb.append(String.format("inven-scorer: drops blocked %,d, auto-pruned %,d (consumed %,d), auto-picked-up %,d%n",
+                    g.stream().mapToLong(x -> x.invenBlocked).sum(), g.stream().mapToLong(x -> x.autoPruned).sum(),
+                    g.stream().mapToLong(x -> x.autoConsumed).sum(), g.stream().mapToLong(x -> x.autoPickedUp).sum()));
         }
         if (storeCtrl != null) {
             sb.append(String.format("store-ctrl: visits %,d, buys %,d, sells %,d%n",

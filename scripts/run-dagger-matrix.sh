@@ -8,13 +8,18 @@
 #   --round r2           Generate 4 filtered datasets (survived, ctx0, denoised, caster2x) via
 #                        scripts/filter-dagger.sh, train r2a..r2d using the winning Round-1 recipe
 #                        (--winner auto|r1a|r1b|r1c|r1d), run Gate 1 + Gate 2, and update leaderboard.
+#   --round m04          DAgger Iteration-2 4-candidate matrix (m04a..m04d) combining --prev-dagger-dir
+#                        (iter-03-100p) + --dagger-dir (iter-04-100p), testing fresh base-BC init vs
+#                        chained --r1-parent (r1a) init and danger-mult 1.0 vs 1.4 / 1.25.
 #   --round confirm      Gate 3 full confirmation sweep (random-class multi-temp + --fixed Warrior)
 #                        for --only ID1[,ID2] against base-bc.
 #   --round leaderboard  Print / refresh runs/matrix-<tag>/leaderboard.{txt,csv} from existing runs.
 #
 # Options:
-#   --dagger-dir DIR     Raw collected DAgger directory (default: data-dagger/iter-03-100p)
-#   --tag TAG            Experiment tag prefix (default: m03 -> runs/dagger-m03-<id>, runs/matrix-m03/)
+#   --dagger-dir DIR     Raw collected DAgger directory (default: iter-03-100p, or iter-04-100p for m04)
+#   --prev-dagger-dir D  Prior DAgger directory aggregated in --round m04 (default: data-dagger/iter-03-100p)
+#   --r1-parent DIR      Iteration-1 parent checkpoint for chained m04c/m04d (default: runs/dagger-m03-r1a)
+#   --tag TAG            Experiment tag prefix (default: m03, or m04 when --round m04)
 #   --init-from DIR      Base BC checkpoint to fine-tune & benchmark against
 #                        (default: runs/bc-20261212-111551 or runs/baselines/bc-v2.1-250m-20261212/bc)
 #   --gear-model DIR     GearScorer checkpoint for all paired evals (default: newest runs/gear-*)
@@ -60,7 +65,11 @@ latest_model_dir() {
 
 round="r1"
 dagger_dir="data-dagger/iter-03-100p"
+prev_dagger_dir="data-dagger/iter-03-100p"
+r1_parent="runs/dagger-m03-r1a"
 tag="m03"
+dagger_dir_explicit=0
+tag_explicit=0
 init_from=""
 gear_model=""
 store_model=""
@@ -89,8 +98,10 @@ r2_early_override=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --round) round=$2; shift 2 ;;
-        --dagger-dir) dagger_dir=${2%/}; shift 2 ;;
-        --tag) tag=$2; shift 2 ;;
+        --dagger-dir) dagger_dir=${2%/}; dagger_dir_explicit=1; shift 2 ;;
+        --prev-dagger-dir) prev_dagger_dir=${2%/}; shift 2 ;;
+        --r1-parent) r1_parent=${2%/}; shift 2 ;;
+        --tag) tag=$2; tag_explicit=1; shift 2 ;;
         --init-from) init_from=$2; shift 2 ;;
         --gear-model) gear_model=$2; shift 2 ;;
         --store-model) store_model=$2; shift 2 ;;
@@ -117,6 +128,11 @@ while [[ $# -gt 0 ]]; do
         *) echo "error: unknown option $1" >&2; usage 2 ;;
     esac
 done
+
+if [[ "$round" == "m04" ]]; then
+    [[ "$tag_explicit" -eq 0 ]] && tag="m04"
+    [[ "$dagger_dir_explicit" -eq 0 ]] && dagger_dir="data-dagger/iter-04-100p"
+fi
 
 # Resolve base BC, GearScorer, and StorePolicy checkpoints consistently across training & eval
 if [[ -z "$init_from" ]]; then
@@ -251,8 +267,28 @@ ensure_baseline_screen() {
     "${cmd[@]}"
 }
 
+seed_m03_references() {
+    # When running Iteration 2 (tag!=m03) at matching seed=1 & games=100, reuse existing clean
+    # matrix-m03 evaluations for base-bc, r1a, and r1c so zero hours are wasted re-running baselines
+    # and the leaderboard compares Iteration-2 models directly against base-bc, r1a, and r1c.
+    if [[ "$tag" == "m03" || "$seed" -ne 1 || "$screen_games" -ne 100 ]]; then return 0; fi
+    local src_matrix="runs/matrix-m03"
+    [[ -d "$src_matrix" ]] || return 0
+    for ref in eval-base-bc eval-r1a eval-r1c confirm-base-bc confirm-fixed-base-bc; do
+        local src="$src_matrix/$ref"
+        local dst="$matrix_dir/$ref"
+        if [[ -d "$src" && ! -e "$dst" ]]; then
+            if [[ "$dry_run" -eq 1 ]]; then
+                echo "[dry-run] ln -s ../matrix-m03/$ref $dst"
+            else
+                ln -s "../matrix-m03/$ref" "$dst"
+            fi
+        fi
+    done
+}
+
 run_candidate() {
-    local cid=$1 ddir=$2 frac=$3 lr=$4 min_lr=$5 decisions=$6 danger_mult=$7 early_frac=$8 seed_off=$9
+    local cid=$1 ddir_spec=$2 frac=$3 lr=$4 min_lr=$5 decisions=$6 danger_mult=$7 early_frac=$8 seed_off=$9 cand_init=${10:-$init_from}
     if ! matches_only "$cid"; then
         return 0
     fi
@@ -260,24 +296,39 @@ run_candidate() {
     mdir=$(model_dir_for "$cid")
     local eval_dir="$matrix_dir/eval-$cid"
 
+    local ddirs=()
+    local dagger_dir_args=()
+    IFS=',' read -ra ddirs <<< "$ddir_spec"
+    for d in "${ddirs[@]}"; do
+        dagger_dir_args+=(--dagger-dir "$d")
+    done
+
     echo ""
-    echo ">>> Candidate [$cid]: dir=$ddir frac=$frac lr=${lr}->${min_lr} decisions=$decisions danger=$danger_mult early=$early_frac"
+    echo ">>> Candidate [$cid]: init=$cand_init dirs=$ddir_spec frac=$frac lr=${lr}->${min_lr} decisions=$decisions danger=$danger_mult early=$early_frac"
 
     if [[ "$eval_only" -eq 0 ]]; then
         if [[ "$force" -eq 0 ]] && is_training_done "$mdir"; then
             echo "  [train] skipping $mdir (already completed; pass --force to retrain)"
         else
-            if [[ "$dry_run" -eq 0 && ! -e "$ddir" ]]; then
-                echo "error: DAgger trace dir missing: $ddir" >&2
-                exit 2
+            if [[ "$dry_run" -eq 0 ]]; then
+                for d in "${ddirs[@]}"; do
+                    if [[ ! -e "$d" ]]; then
+                        echo "error: DAgger trace dir missing: $d" >&2
+                        exit 2
+                    fi
+                done
+                if [[ ! -e "$cand_init" ]]; then
+                    echo "error: --init-from checkpoint missing: $cand_init" >&2
+                    exit 2
+                fi
             fi
             if [[ "$force" -eq 1 && "$dry_run" -eq 0 && -d "$mdir" ]]; then
                 rm -rf "$mdir"
             fi
             local train_cmd=(
                 scripts/train-dagger.sh
-                --init-from "$init_from"
-                --dagger-dir "$ddir"
+                --init-from "$cand_init"
+                "${dagger_dir_args[@]}"
                 --dagger-frac "$frac"
                 --lr "$lr"
                 --min-lr "$min_lr"
@@ -558,6 +609,8 @@ if base_t10 or base_t08:
 
 for cid in cand_ids:
     mdir = f"runs/dagger-{tag}-{cid}"
+    if not os.path.isdir(mdir) and os.path.isdir(f"runs/dagger-m03-{cid}"):
+        mdir = f"runs/dagger-m03-{cid}"
     edir = os.path.join(matrix_dir, f"eval-{cid}")
     vf, drift, dv, dacc, gate = load_metrics(mdir)
     s10 = summarize_spec(load_games(edir, "full-t1.0"), base_t10)
@@ -700,7 +753,10 @@ run_confirm() {
             --spec "warrior-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 1.0"
             --spec "warrior-t0.8:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --temperature 0.8"
         )
-        [[ "$force" -eq 1 ]] && cmd_rand+=(--force) && cmd_fixed+=(--force)
+        if [[ "$force" -eq 1 ]] && { [[ "$cid" != "base-bc" ]] || matches_only "base-bc"; }; then
+            cmd_rand+=(--force)
+            cmd_fixed+=(--force)
+        fi
         if [[ "$dry_run" -eq 1 ]]; then
             echo "[dry-run confirm random ($cid)] ${cmd_rand[*]}"
             echo "[dry-run confirm fixed  ($cid)] ${cmd_fixed[*]}"
@@ -757,14 +813,26 @@ case "$round" in
         run_candidate "r2d-caster2x" "${dagger_dir}-caster2x" "$w_frac"    "$w_lr" "$w_min_lr" "$w_decisions" "$w_danger" "$w_early" 24
         generate_leaderboard
         ;;
+    m04)
+        seed_m03_references
+        agg_dirs="${prev_dagger_dir},${dagger_dir}"
+        # candidate_id  dagger_dirs    frac   lr       min_lr   decisions  danger  early  seed  init_from
+        run_candidate "m04a" "$agg_dirs"   "0.24" "1e-5"   "1e-6"   "16000000" "1.0"  "0.20" 41 "$init_from"
+        run_candidate "m04b" "$agg_dirs"   "0.25" "1.5e-5" "1.5e-6" "16000000" "1.4"  "0.20" 42 "$init_from"
+        run_candidate "m04c" "$agg_dirs"   "0.22" "7e-6"   "1e-6"   "12000000" "1.0"  "0.20" 43 "$r1_parent"
+        run_candidate "m04d" "$dagger_dir" "0.20" "7e-6"   "1e-6"   "10000000" "1.25" "0.20" 44 "$r1_parent"
+        generate_leaderboard
+        ;;
     confirm)
+        seed_m03_references
         run_confirm
         ;;
     leaderboard)
+        seed_m03_references
         generate_leaderboard
         ;;
     *)
-        echo "error: unknown --round '$round' (expected r1 | r2 | confirm | leaderboard)" >&2
+        echo "error: unknown --round '$round' (expected r1 | r2 | m04 | confirm | leaderboard)" >&2
         usage 2
         ;;
 esac

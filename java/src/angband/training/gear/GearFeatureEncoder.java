@@ -29,13 +29,13 @@ public final class GearFeatureEncoder {
             + GearProps.NUM_MODS + 8;
 
     // Candidate-vs-kit marginal interaction features:
-    // 103 resist/flag coverage bits + 18 combat/encumbrance/burden/stat-cap features = 121
+    // 103 resist/flag coverage bits + 22 combat/encumbrance/burden/stat-cap/ranged features = 125
     public static final int INTERACT_BASE_DIM = 3 * GearProps.NUM_ELEMENTS + 2 * GearProps.NUM_FLAGS; // 103
-    public static final int INT_EST_BLOWS = INTERACT_BASE_DIM;             // 103
-    public static final int INT_HEAVY_WIELD = INTERACT_BASE_DIM + 1;       // 104
-    public static final int INT_MELEE_DPS = INTERACT_BASE_DIM + 2;         // 105
-    public static final int INT_DELTA_MELEE_DPS = INTERACT_BASE_DIM + 3;   // 106
-    public static final int INT_HAS_MATCHING_AMMO = INTERACT_BASE_DIM + 4; // 107
+    public static final int INT_EST_BLOWS = INTERACT_BASE_DIM;                 // 103
+    public static final int INT_HEAVY_WIELD = INTERACT_BASE_DIM + 1;           // 104
+    public static final int INT_MELEE_DPS = INTERACT_BASE_DIM + 2;             // 105
+    public static final int INT_DELTA_MELEE_DPS = INTERACT_BASE_DIM + 3;       // 106
+    public static final int INT_HAS_MATCHING_AMMO = INTERACT_BASE_DIM + 4;     // 107
     public static final int INT_MISSING_MATCHING_AMMO = INTERACT_BASE_DIM + 5; // 108
     public static final int INT_ARMOR_WEIGHT_RATIO = INTERACT_BASE_DIM + 6;    // 109
     public static final int INT_ARMOR_MANA_LOSS_RATIO = INTERACT_BASE_DIM + 7; // 110
@@ -45,7 +45,12 @@ public final class GearFeatureEncoder {
     public static final int INT_BURDEN_SPEED_PEN = INTERACT_BASE_DIM + 11;     // 114
     public static final int INT_EFF_STAT_DELTA = INTERACT_BASE_DIM + 12;       // 115..119 (STR..CON)
     public static final int INT_DELTA_BLOWS = INTERACT_BASE_DIM + 17;          // 120
-    public static final int INTERACT_DIM = INTERACT_BASE_DIM + 18;             // 121
+    public static final int LEGACY_INTERACT_DIM_121 = INTERACT_BASE_DIM + 18;  // 121 (gear-20261219)
+    public static final int INT_HEAVY_TO_HIT_PEN = INTERACT_BASE_DIM + 18;     // 121
+    public static final int INT_USABLE_RANGED_DPS = INTERACT_BASE_DIM + 19;    // 122
+    public static final int INT_RANGER_BOW_MATCH = INTERACT_BASE_DIM + 20;     // 123
+    public static final int INT_CUMBER_ARMOR = INTERACT_BASE_DIM + 21;         // 124
+    public static final int INTERACT_DIM = INTERACT_BASE_DIM + 22;             // 125
 
     // Character context continuous features:
     // 14 char stats + 11 target slot one-hot + 5 stat headroom-to-cap + 3 class combat/magic + 3 ammo flags = 36
@@ -60,6 +65,8 @@ public final class GearFeatureEncoder {
     private static final int MOD_DEX = CombatCalc.STAT_DEX;
     private static final int MOD_CON = CombatCalc.STAT_CON;
     private static final int MOD_BLOWS = GearProps.modIndex("BLOWS");
+    private static final int MOD_SHOTS = GearProps.modIndex("SHOTS");
+    private static final int MOD_MIGHT = GearProps.modIndex("MIGHT");
     private static final int NO_FUEL_BIT = GearProps.flagIndex("NO_FUEL");
 
     /**
@@ -73,6 +80,8 @@ public final class GearFeatureEncoder {
         public int otherArmorWeightTenths;
         public int otherOffWeaponToDam;
         public float otherExtraBlows;
+        public float otherExtraShots;
+        public float otherExtraMight;
         public float otherTotalWeightLb;
         public GearItem kitWeapon;
         public int eqSlot;
@@ -241,6 +250,8 @@ public final class GearFeatureEncoder {
             outState.otherArmorWeightTenths = armorWeightTenths;
             outState.otherOffWeaponToDam = offWeaponToDam;
             outState.otherExtraBlows = modSum[MOD_BLOWS];
+            outState.otherExtraShots = modSum[MOD_SHOTS];
+            outState.otherExtraMight = modSum[MOD_MIGHT];
             outState.otherTotalWeightLb = totalWeight;
             outState.kitWeapon = (eqSlot == GearProps.EQ_WEAPON) ? null : kitWeapon;
             outState.eqSlot = eqSlot;
@@ -333,20 +344,33 @@ public final class GearFeatureEncoder {
             meleeDps = CombatCalc.calcMeleeDps(cls, activeWeapon, effStrInd, effDexInd, offToDam, extraBlows, allFlags);
         }
         boolean heavyFlag;
+        int heavyToHitPen;
         if (ks.eqSlot == GearProps.EQ_BOW && present) {
             heavyFlag = CombatCalc.isHeavyShoot(effStrInd, cand.weightLb);
+            heavyToHitPen = CombatCalc.heavyShootToHitPenalty(effStrInd, cand.weightLb);
         } else {
             heavyFlag = activeWeapon != null && activeWeapon.present
                     && CombatCalc.isHeavyWield(effStrInd, activeWeapon.weightLb);
+            heavyToHitPen = (activeWeapon != null && activeWeapon.present)
+                    ? CombatCalc.heavyWieldToHitPenalty(effStrInd, activeWeapon.weightLb) : 0;
         }
 
         float hasMatchingAmmo = 0f;
         float missingMatchingAmmo = 0f;
-        if (present && cand.slot == GearProps.SLOT_BOW && (baseCtx.ammoMask() & CombatCalc.AMMO_KNOWN) != 0) {
+        float usableRangedDps = 0f;
+        float rangerBowMatch = 0f;
+        if (present && cand.slot == GearProps.SLOT_BOW) {
             int need = CombatCalc.bowAmmoBit(cand);
-            if (need != 0) {
+            if ((baseCtx.ammoMask() & CombatCalc.AMMO_KNOWN) != 0 && need != 0) {
                 if ((baseCtx.ammoMask() & need) != 0) hasMatchingAmmo = 1f;
                 else missingMatchingAmmo = 1f;
+            }
+            int extraShots = Math.round(ks.otherExtraShots + cand.mods[MOD_SHOTS]);
+            int extraMight = Math.round(ks.otherExtraMight + cand.mods[MOD_MIGHT]);
+            usableRangedDps = CombatCalc.calcRangedDps(cls, baseCtx.clvl(), cand, effStrInd,
+                    extraShots, extraMight, true, baseCtx.ammoMask());
+            if (CombatCalc.classFastShot(cls) && need == CombatCalc.AMMO_ARROW) {
+                rangerBowMatch = 1f;
             }
         }
 
@@ -360,6 +384,7 @@ public final class GearFeatureEncoder {
         // P2: Caster armor-weight mana encumbrance, Priest/Paladin unblessed edged, burden speed penalty
         int candWgtTenths = present ? Math.max(0, Math.round(cand.weightLb * 10f)) : 0;
         int spellWgt = CombatCalc.classSpellWeight(cls);
+        boolean cumberArmor = false;
         if (spellWgt > 0) {
             int newArmorWgt = ks.otherArmorWeightTenths
                     + (present && CombatCalc.isArmorSlot(cand.slot) ? candWgtTenths : 0);
@@ -367,6 +392,7 @@ public final class GearFeatureEncoder {
             int effSpellInd = (spellStat == MOD_INT) ? effIntInd : effWisInd;
             float newBaseMsp = CombatCalc.calcBaseMsp(cls, baseCtx.clvl(), effSpellInd);
             int manaLoss = CombatCalc.calcArmorManaLoss(cls, newArmorWgt);
+            cumberArmor = manaLoss > 0;
             float lossRatio = newBaseMsp > 0f ? Math.min(1f, manaLoss / newBaseMsp) : (manaLoss > 0 ? 1f : 0f);
             float newNetMsp = Math.max(0f, newBaseMsp - manaLoss);
             out[off + INT_ARMOR_WEIGHT_RATIO] = clamp((float) newArmorWgt / spellWgt, 0f, 2.5f);
@@ -389,6 +415,12 @@ public final class GearFeatureEncoder {
         out[off + INT_EFF_STAT_DELTA + 3] = clamp((effDexInd - ks.baseStatInd[MOD_DEX]) / 5.0f, -3f, 3f);
         out[off + INT_EFF_STAT_DELTA + 4] = clamp((effConInd - ks.baseStatInd[MOD_CON]) / 5.0f, -3f, 3f);
         out[off + INT_DELTA_BLOWS] = clamp((estBlows - ks.baseBlows) / 2.0f, -3f, 3f);
+
+        // v2.2 additions (indices 121..124, zero-padded cleanly when loading legacy 121-dim checkpoints)
+        out[off + INT_HEAVY_TO_HIT_PEN] = clamp(heavyToHitPen / 20.0f, -3f, 0f);
+        out[off + INT_USABLE_RANGED_DPS] = clamp(usableRangedDps / 50.0f, 0f, 5f);
+        out[off + INT_RANGER_BOW_MATCH] = rangerBowMatch;
+        out[off + INT_CUMBER_ARMOR] = cumberArmor ? 1f : 0f;
     }
 
     /** Writes CHAR_DIM character + target-slot features into {@code out[off..off+CHAR_DIM)}. */
