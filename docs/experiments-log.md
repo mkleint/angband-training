@@ -1,6 +1,6 @@
 # Angband Training Experiments Ledger
 
-Last updated: 2026-12-24  
+Last updated: 2026-12-27  
 Related docs: [`bc-policy-v2-plan.md`](bc-policy-v2-plan.md) · [`dagger-v2-plan.md`](dagger-v2-plan.md) · [`gear-scorer-improvements.md`](gear-scorer-improvements.md) · [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md)
 
 This file is the single consolidated ledger of every major architecture, data-pipeline, auxiliary-module, DAgger, and RL experiment run in `angband-traning/`, including exact run directories, hyperparameters, paired sweep numbers, failure post-mortems, and rules to carry forward.
@@ -17,17 +17,20 @@ This file is the single consolidated ledger of every major architecture, data-pi
 | **Frozen BC v2.1 Base** | `runs/bc-20261212-111551` + Dec 19 helpers | 100 random (`runs/matrix-m03/eval-base-bc`, `seed=1`) | `full-t1.0` / `full-t0.8` | **3.30** / **2.75** | 8.0 / 7.0 | 18 / 20 | 22% / 14% | 5.0% / 5.0% | 4.0% / 5.0% | Suffers `-0.55` depth drop at `t=0.8` |
 | **Current Best Gear** | `runs/gear-20261219-091824` | Held-out Borg swaps + live sweeps | `--auto-wield` (`margin 0.75`) | — | — | — | — | — | — | `val_acc 96.74%`, `val_wield_swap 86.58%`, `CombatCalc` blows/DPS |
 | **Current Best Store** | `runs/store-20261219-091824` | Held-out Borg store sessions | `--leave-bias 0.0` | — | — | — | — | — | — | `val_acc 86.93%` (`buy 84.8%`, `sell 91.9%`, `leave 83.8%`) |
-| **Best DAgger (Round 1)** | `runs/dagger-m03-r1a` (fine-tuned on `iter-03-100p`) | 100 random (`runs/matrix-m03/eval-r1a`, `seed=1`) | **`full-t0.8`** (`avg_d 3.26`) | **3.50** *(+0.75 vs `t0.8`, p=0.016)* | **9.1** | 15 *(23 @ t1.0)* | **23.0%** | 6.0% *(0% @ t1.0)* | **1.0%** | First checkpoint where `t=0.8` beats base `t=1.0` (`3.50 > 3.30`) |
+| **Best DAgger (Random Classes)** | `runs/dagger-m03-r1a` (fine-tuned on raw `iter-03-100p`) | 100 random (`runs/matrix-m03/confirm-r1a`, `seed=1`) | **`full-t0.8`** (`avg_d 3.26`) | **3.50** *(+0.75 vs `t0.8`, p=0.016)* | **9.1** | 15 *(23 @ t1.0)* | **23.0%** | 6.0% *(0% @ t1.0)* | **1.0%** | Still #1 overall (`avg_d 3.26` vs `m04d 3.24`) & #1 single-config random (`3.50`); Warriors `6.18` @ `t0.8` |
+| **Best DAgger (Random `t=1.0`)** | `runs/dagger-m04-m04d` (chained from `r1a` on `iter-04-100p` only) | 100 random (`runs/matrix-m04/eval-m04d`, `seed=1`) | **`full-t1.0`** (`avg_d 3.24`) | **3.46** *(+0.16 vs base, +0.44 vs `r1a`)* | **9.0** | 15 | **27.0%** | **2.0%** | 5.0% *(7% @ t0.8)* | Highest `t=1.0` depth & `d>=5%` (`+12pp` vs `r1a`, `p=0.036`), lowest `val` drift (`+0.0023`); `t=0.8` dips to `3.02` |
+| **Best DAgger (`--fixed` Warrior)** | `runs/dagger-m03-r1c` (raw `iter-03-100p` + `--danger-mult 1.4`) | 100 `--fixed` Warrior (`runs/matrix-m03/confirm-fixed-r1c`, `seed=1`) | **`warrior-t0.8`** / `warrior-t1.0` | **6.80** / **6.18** *(+0.87 / +0.53 vs base)* | **13.0** / 12.1 | **26** / 24 | **63%** / 54% | **5.0%** / 2.0% | 6.0% / 8.0% | All-time best Warrior checkpoint (`clvl 8.51`); also #3 random-class (`3.36` @ `t0.8`, `stuck 2%`) |
 
 ### Hard Rules & Lessons Learned ("Do Not Repeat")
 1. **Never feed `prevAction`, `turn_frozen`, or `frozen_streak` into `BcPolicyV2`:** Causes severe causal-confusion copy loops (`stuck%` 30–78%) because `a_t == a_{t-1}` on ~80% of Borg steps.
 2. **Never set `--non-move-weight > 1.0`:** Upweighting multi-key/non-move tokens (`2.5`) distorts sampling calibration (`R*` 40×, `T*` >100×, `<Esc>` spam). Keep `--non-move-weight 1.0`.
 3. **Always train with `BorgLoopFilter`, `DeathTailFilter` (on offline lanes), 32 lanes, and CPU EMA (`bc-ema-*.params`):** Eliminates last-batch recency spikes and rest/tunnel/inscribe spam loops.
-4. **Account for `nkeys=0` masked `contextSteps` when setting `--dagger-frac`:** With `context=12` and `burst=12..24`, ~45% of records in DAgger files have `actionMask=0`. A raw `--dagger-frac 0.12` is only ~6.8% effective gradient share (under-dosed), whereas `--dagger-frac 0.50` + `lr 5e-5` causes catastrophic forgetting. Sweet spot is **`0.20–0.28` raw (`~11–16%` effective)** at **`lr 1e-5 .. 2e-5`**.
+4. **Account for `nkeys=0` masked `contextSteps` when setting `--dagger-frac`—and keep `contextSteps=12`:** With `context=12` and `burst=12..24`, ~45% of records in DAgger files have `actionMask=0`. Stripping `contextSteps` (`ctx0`, `r2b`) costs `-0.40` depth across both `t=1.0` and `t=0.8` because live play runs on student-warmed LSTM hidden states. Sweet spot is **`0.20–0.28` raw (`~11–16%` effective)** at **`lr 1e-5 .. 2e-5`**.
 5. **Always match `GearScorer` + `StorePolicy` versions across collection and paired evaluation:** Evaluating a model collected with Dec 19 helpers against older Dec 12 helpers (or vice versa) confounds BC policy gains with heavy-weapon/store bugs.
 6. **Never stop `DaggerCollect` with `Ctrl-C` expecting usable traces:** `TraceWriter` buffers `1 MB` in RAM per worker without a JVM shutdown hook, leaving truncated `.zst` frames and `0B` files that crash `TraceReader.readHeader()`. Always stop cleanly via `--decisions`.
-7. **Do not drop death-tail danger bursts on DAgger lanes (`--drop-death-bursts`):** Validated by `r2a-survived` (`t=0.8` dropped `3.50 → 2.78`): when a 24-step Borg danger defense hands control back at `<50%` HP for the 15-step student `dangerCooldown` and *the student* dies, dropping the final burst deletes ~20% (`10.8k`) of valid Borg low-HP survival demonstrations.
-8. **Keep wall-clock `RF_SEASONAL` monsters disabled in `-mheadless` (`angband/src/mon-make.c`):** Vanilla Angband spawns 100-HP `red-hatted elf` packs and 1,000-HP `Father Christmas` in Town on Dec 24–26 via `localtime()`, invalidating 45–57% of L1 games and breaking cross-date seed determinism.
+7. **Do not post-prune DAgger death-tails, step-0 180° reversals, or 2× upsample Casters (`r2a/c/d`):** `DaggerCollect`'s online filters (dropping Borg oscillations/granite tunneling and skipping `w/t` + housekeeping) are already sufficient. Post-hoc `--drop-death-bursts` deletes ~20% (`10.8k`) of valid Borg low-HP defenses (`t=0.8: 3.50 → 2.78`), `--drop-cold-uturns` removes genuine dead-end/oscillation turnaround corrections (`2.67`), and 2× Caster upsampling collapses Warrior melee depth (`7.09 → 4.27`).
+8. **Keep wall-clock `RF_SEASONAL` monsters disabled in `-mheadless` (`angband/src/mon-make.c`):** Fixed via `headless_mode` (`game-world.c` / `main-headless.c` / `mon-make.c`); vanilla Angband otherwise spawns 100-HP `red-hatted elf` packs and 1,000-HP `Father Christmas` in Town on Dec 24–26 via `localtime()`.
+9. **Do not pool stale off-policy Iteration-1 DAgger bursts when chaining Iteration-2 fine-tunes (`m04a/b/c` vs `m04d`), and do not run a 3rd Borg-Oracle DAgger iteration:** Because `contextSteps=12` couples bursts to the rollout policy's LSTM hidden states (and `iter-03` included `t=0.5` rollouts from `base-bc`), pooling `iter-03 + iter-04` degraded all three aggregated models (`avg_d 2.69–2.91`) despite higher `val_dagger` accuracy (`73.5–75.0%`), whereas chaining `r1a` on **fresh `iter-04` only** (`m04d`) reached `avg_d 3.24` (`t=1.0 = 3.46`, `d>=5% = 27%`). Meanwhile, flat student-vs-Borg entry agreement (`40.66% → 40.65%`) confirms Phase 4A oracle DAgger has saturated at `avg_d ~ 3.26`.
 
 ---
 
@@ -115,7 +118,7 @@ Collected with 100 parallel games (`scripts/collect-dagger-100.sh`) using **`bc-
 #### Key Findings from Round 1
 1. **`t=0.8` temperature collapse is solved by gentle-LR DAgger (`r1a`):** Base BC loses `-0.55` depth going from `t=1.0 → t=0.8` (`3.30 → 2.75`). **`r1a` reverses the curve (`3.02 → 3.50`)**, achieving a **statistically significant `+0.75` paired gain at `t=0.8` (`Wilcoxon p = 0.0158`)**, cutting starvation **`5.0% → 1.0%`**, raising `d>=5%` **`14% → 23%`**, raising `clvl` **`3.77 → 4.77`**, lifting Hybrids **`2.65 → 4.30` (`+1.65`)** and Casters **`1.90 → 2.17`** with **zero Warrior loss (`7.09 → 7.09`)**, and beating `base-bc @ t=1.0` (`3.50 > 3.30`).
 2. **Clear mechanistic trade-offs on the other axes:**
-   - **`--danger-mult 1.4` (`r1c`)** slashed `t=0.8` `stuck%` to **`2.0%`** and lifted Hybrids (`4.41`) + Casters (`2.40`), at the cost of making Warriors overly cautious (`7.09 → 4.36`).
+   - **`--danger-mult 1.4` (`r1c`)** slashed `t=0.8` `stuck%` to **`2.0%`** and lifted Hybrids (`4.41`) + Casters (`2.40`). *(The apparent `4.36` Warrior dip in Gate 2 was pure `n=11` subsample variance—in Gate 3's 100-game `--fixed` Warrior sweep, `r1c` actually hit **`6.80` @ `t=0.8` and `6.18` @ `t=1.0`**, setting the all-time Warrior record!)*
    - **`--early-frac 0.35` (`r1d`)** produced the highest Caster depth in any run (**`2.58` at `t=0.8`**, `+0.68` over base!), but starved offline lanes of `clvl > 8` Borg examples, capping Warrior depth (`5.18`).
    - **Higher dose/LR (`r1b`)** best preserved `t=1.0` (`3.24`, `d>=5% 23%`, Caster `2.25`, `stuck 1%`), with smaller `t=0.8` gain (`3.04`).
 
@@ -133,36 +136,94 @@ Built `angband.training.bc.DaggerFilter` (`scripts/filter-dagger.sh`) to post-pr
 | **`iter-03-100p-denoised`** | `survived` + `--drop-cold-uturns --max-rest-frac 0.50` | `152,172` (`79.8%`) | `1.73M` / `1.35M` (`56.2%`) | `16.9% / 51.7% / 31.4%` | Also dropped **`18,089 (9.5%)` non-danger cold-handoff 180° U-turns** + `985 (0.5%)` idle rest bursts |
 | **`iter-03-100p-caster2x`** | `denoised` + `--caster-mult 2` *(train files only; `val_dagger` left `1×` unweighted)* | `194,154` (`152k + 42k`) | `2.20M` / `1.74M` (`55.8%`) | `13.3% / 40.5% /` **`46.2%`** | Lifts Caster burst share `31.4% → 46.2%` to match random-class evaluation share (`52%` Casters) |
 
-#### Round 2 Initial Pass & Dec 24 `RF_SEASONAL` Post-Mortem (2026-12-24)
+#### Round 2 Clean Paired Results (Completed 2026-12-24, `0` seasonal spawns, `n=100, seed=1`)
 
-All four Round-2 checkpoints trained cleanly offline (`Gate 1 PASS` across the board with even lower offline `val` drift `+0.0028..+0.0048` than Round 1). However, during Gate-2 live evaluation, **the system clock crossed midnight into Dec 24 (`00:00`) right between `eval-r2a-survived` and `eval-r2b-ctx0`**, triggering vanilla Angband's Dec 24–26 Christmas Easter egg (`angband/src/mon-make.c:252-253` → `RF_SEASONAL` Town spawns: packs of `1d5` **`red-hatted elves`** at `100 HP, speed 110, AC 12` + `1,000 HP` **`Father Christmas`**):
+*(Note: An initial overnight Gate-2 pass on Dec 24 hit vanilla Angband's Dec 24–26 `RF_SEASONAL` Town spawns—45–57% deaths to 100-HP `red-hatted elves`. After gating `RF_SEASONAL` behind `!headless_mode` in `angband/src/mon-make.c` + `main-headless.c`, `r2b`, `r2c`, and `r2d` were cleanly re-evaluated with `--eval-only --force`, verified `0` seasonal spawns and `0.0%` town deaths across all 800 games.)*
 
-| Candidate | `--dagger-frac` | Gate 1: `val` *(drift)* / `dag_acc` *(100% clean)* | Seasonal Elf Deaths (`t1.0` / `t0.8`) | Raw `t1.0` / `t0.8` `d_mean` | **Non-Elf Subset `t1.0` / `t0.8` `d_mean`** | Eval Validity & Takeaway |
-|---|---:|---|---:|---:|---:|---|
-| `r1a` *(R1 ref)* | `0.20` | `PASS` `0.1853 (+0.0041)` / `72.8%` | `0` / `0` | `3.02` / **`3.50`** | `3.02` (100) / **`3.50`** (100) | **Clean reference winner (`avg_d 3.26`)** |
-| **`r2a-survived`** | `0.20` | `PASS` `0.1860 (+0.0048)` / `72.7%` | **`0` / `0`** | **`2.92` / `2.78`** | **`2.92` (100) / `2.78` (100)** | **Clean (Dec 23 22:19–00:34).** Cut `t=0.8 stuck%` `6% → 2%`, **but lost `r1a`'s `+0.75` `t=0.8` lift (`3.50 → 2.78`)** because `--drop-death-bursts` discarded `10,786` (`20%`) of danger bursts. |
-| **`r2b-ctx0`** | `0.11` | `PASS` **`0.1840 (+0.0028)`** / **`75.6%`** | `55` / `55` | *(1.99 / 1.81)* | **`3.31`** (45) / `2.89` (45) | **Eval invalidated by Dec 24 elves** (`town% = 10%`); checkpoint clean — re-eval pending after headless patch. |
-| **`r2c-denoised`** | `0.20` | `PASS` `0.1851 (+0.0039)` / `69.5%` | `52` / `45` | *(1.79 / 2.51)* | `2.62` (48) / **`3.56`** (55, **`d_max 27`**) | **Eval invalidated by Dec 24 elves**; strong `3.56` non-elf `t=0.8` signal (`d_max 27`) despite inheriting `survived`'s death-burst drop — re-eval pending. |
-| **`r2d-caster2x`** | `0.20` | `PASS` `0.1849 (+0.0037)` / `74.5%` | `53` / `57` | *(1.57 / 1.82)* | `2.15` (47) / `2.88` (43) | **Eval invalidated by Dec 24 elves**; checkpoint clean — re-eval pending after headless patch. |
+| Candidate | Dataset & `--dagger-frac` | Gate 1: `val` *(drift)* / `dag_acc` | `t=1.0` `d_mean` *(Δbase, p)* | `t=1.0` W / H / C (`d>=5%`, `stk%`) | **`t=0.8` `d_mean` *(Δbase, Δr1a)*** | `t=0.8` W / H / C (`d>=5%`, `stk%`, `strv%`) | **`avg_d`** |
+|---|---|---|---|---:|---|---:|---:|
+| **`base-bc`** | *(anchor)* | `0.1780 (+0.0000)` / — | **3.30** *(—)* | 7.91 / 3.65 / 2.08 (`22%`, `5%`) | 2.75 *(—, -0.75)* | 7.09 / 2.65 / 1.90 (`14%`, `5%`, `5%`) | 3.02 |
+| **`r1a`** *(R1 & Overall Winner)* | raw `iter-03-100p`, `0.20` | **PASS** `0.1853 (+0.0041)` / `72.8%` | **3.02** *(-0.28, p=0.58)* | 6.55 / 3.41 / **2.00** (`15%`, **`0%`**) | **3.50 *(+0.75, —)*** | **7.09 / 4.30 / 2.17 (`23%`, `6%`, `1%`)** | **3.26** |
+| **`r2b-ctx0`** | `iter-03-100p-ctx0`, `0.11` | **PASS** **`0.1840 (+0.0028)`** / **`75.6%`** | 2.62 *(-0.68, p=0.26)* | 6.18 / 2.89 / 1.67 (`14%`, `6%`) | 3.10 *(+0.35, -0.40)* | 6.36 / 3.68 / 2.00 (`18%`, **`1%`**, `5%`) | 2.86 |
+| **`r2d-caster2x`** | `iter-03-100p-caster2x`, `0.20` | **PASS** `0.1849 (+0.0037)` / `74.5%` | 2.62 *(-0.68, p=0.08)* | 4.18 / 3.38 / 1.75 (`11%`, `1%`) | 3.10 *(+0.35, -0.40)* | 4.27 / **4.46** / 1.88 (`17%`, `4%`, `2%`) | 2.86 |
+| **`r2a-survived`** | `iter-03-100p-survived`, `0.20` | **PASS** `0.1860 (+0.0048)` / `72.7%` | 2.92 *(-0.38, p=0.22)* | 6.18 / 3.51 / 1.81 (`17%`, **`0%`**) | 2.78 *(+0.03, -0.72)* | 6.55 / 2.92 / 1.88 (`13%`, `2%`, `3%`) | 2.85 |
+| **`r2c-denoised`** | `iter-03-100p-denoised`, `0.20` | **PASS** `0.1851 (+0.0039)` / `69.5%` | 2.89 *(-0.41, p=0.38)* | 6.55 / 3.57 / 1.63 (`18%`, `4%`) | 2.67 *(-0.08, -0.83)* | 5.73 / 2.68 / 2.02 (`13%`, `3%`, `6%`) | 2.78 |
 
-#### Key Takeaways from Round 2 So Far
-1. **Clean negative result on `--drop-death-bursts` (`r2a-survived`):** `r2a-survived` completed before Dec 24 spawns (`0` elf deaths) and cleanly answered the `survived` hypothesis: dropping final bursts of dead lives removed **10,786 danger bursts (`54,605 → 43,819`)**, many of which were valid 24-step Borg low-HP defenses where *the student* died afterward during the 15-step solo `dangerCooldown`. Removing them collapsed `t=0.8` depth back from `3.50 → 2.78`.
-2. **Headless determinism fix (`RF_SEASONAL`):** All four `runs/dagger-m03-r2*` `.params` checkpoints are 100% uncontaminated (trained offline on Dec 20–22 `.btr.zst` traces). Disabling `RF_SEASONAL` in `-mheadless` (`angband/src/mon-make.c`) restores 365-day seed parity so `r2b-ctx0`, `r2c-denoised`, and `r2d-caster2x` only need `--eval-only --force` (~2–2.5h, zero retraining).
+#### Conclusions from the Complete 8-Run Matrix (`Round 1 + Round 2`)
+1. **Unfiltered `iter-03-100p` (`r1a`, followed by `r1c` and `r1b`) wins cleanly over all four Round-2 data-massaging variants:** `DaggerCollect`'s built-in online burst filters (dropping Borg oscillations & granite-tunnel spam, skipping `w/t` gear clashes & Borg housekeeping) already capture the clean signal; additional offline pruning or reweighting removes real corrective demonstrations.
+2. **`contextSteps=12` is proven essential (`r1a` vs `r2b-ctx0`: `+0.40` depth at both `t=1.0` and `t=0.8`):** Although `ctx0` achieved the highest offline `val_dagger` accuracy (`75.6%`) on freshly zeroed LSTM states, live inference runs on student-warmed LSTM states `(h, c)`. Prepending 12 masked student context frames (`actionMask=0`) lifted `t=1.0` from `2.62 → 3.02` and `t=0.8` from `3.10 → 3.50` *(note: `ctx0` did achieve `1.0%` `stuck%` at `t=0.8`)*.
+3. **Near-death emergency bursts must NOT be pruned (`r1a` vs `r2a-survived`: `3.50 → 2.78` at `t=0.8`):** Dropping final bursts of dead lives deleted `10,786` (`20%`) of danger bursts—including valid 24-step Borg low-HP defenses where *the student* died afterward during the 15-step solo `dangerCooldown`.
+4. **Step-0 180° reversals contain real turnaround corrections (`r2c-denoised`: `2.67` at `t=0.8`, Wilcoxon `p=0.035` worse than `r1a`):** When the student walks into a dead-end, bad room, or oscillation trap (`56k` stuck+oscillation triggers in `iter-03-100p`), turning around 180° is often the exact corrective action the student needs to learn.
+5. **2× Caster upsampling (`r2d-caster2x`) boosted Hybrids (`4.46`) but collapsed Warriors (`7.09 → 4.27`) without lifting Casters (`1.88`):** Fragile L1–2 Caster survival needs genuine tactical Iteration-2 data rather than duplicating existing L1 Caster bursts at the expense of Warrior melee priors.
 
 ---
 
-## 7. Next Planned Steps
+### 6.5 Gate 3 Full Confirmation Sweep: `base-bc` vs `r1a` vs `r1c` (Completed 2026-12-26)
 
-1. **Re-run clean Gate-2 evaluations on `r2b`, `r2c`, `r2d` (with `RF_SEASONAL` disabled in headless Angband):**
-   ```sh
-   scripts/run-dagger-matrix.sh --round r2 --winner r1a \
-     --only r2b-ctx0,r2c-denoised,r2d-caster2x --eval-only --force
-   ```
-   Then update Section 6.4 with the clean 100-game paired numbers from `runs/matrix-m03/leaderboard.txt`.
-2. *(If `r2c-denoised` improves `t=0.8`)* **Test pure cold-U-turn denoising without `--drop-death-bursts`:**
-   - Filter with `--no-drop-death-bursts --drop-cold-uturns --max-rest-frac 0.50` so all `54,605` danger bursts are retained while still removing the `18,089 (9.5%)` cold exploration U-turns.
-3. **Gate 3 Confirmation (`scripts/run-dagger-matrix.sh --round confirm --only <top1>,<top2>`):**
-   - Test `bc-only`, `full-t1.0`, `full-t0.8`, `full-t0.6` (100 random games) + 100 `--fixed` Human Warrior games (`t=1.0` & `t=0.8`) against `bc-20261212-111551` (`5.99` Warrior benchmark) to verify `t=0.6` stability and confirm zero deep-Warrior regression.
-4. **DAgger Iteration 2 (True On-Policy Progression):**
-   - Roll out the **confirmed winner** at its optimal temperature range (e.g. `temps=0.9,0.8,0.7,0.6`) via `scripts/collect-dagger-100.sh --model runs/dagger-m03-<winner> --decisions 2000000` so collection samples **Depth 4–10 mistakes** rather than `bc-20261212`'s Depth 1–3 mistakes.
-5. **Revisit Phase 4B ReST (`rl-mode rest`)** *only after* the multi-iteration DAgger checkpoint locks in stable `t=0.7–0.8` play and higher Caster survival.
+Ran `scripts/run-dagger-matrix.sh --round confirm --only r1a,r1c` (`runs/matrix-m03/confirm-summary/comparison.txt`: **1,800 games total**, `n=100` paired games per spec at `--seed 1`, `0` seasonal spawns):
+
+| Spec (`n=100`, `seed=1`) | `base-bc` `d_mean` (`d>=5%`, `stk%`, `strv%`) | **`r1a` `d_mean` *(Δbase, W/L/T, p)*** (`d>=5%`, `stk%`, `strv%`) | **`r1c` `d_mean` *(Δbase, W/L/T, p)*** (`d>=5%`, `stk%`, `strv%`) | Class / Tail Notes |
+|---|---|---|---|---|
+| **Random `bc-only` (`t=1.0`)** | **2.79** (`12%`, `0%`, `2%`) | 2.44 *(-0.35, 30/35/35, p=0.35)* (`9%`, `2%`, `4%`) | 2.04 *(-0.75, 28/42/30, p=0.04)* (`5%`, `1%`, `8%`) | Expected: `iter-03` was collected *with* mandatory Gear & Store helpers |
+| **Random `full-t1.0`** | **3.30** (`22%`, `5%`, `4%`) | 3.02 *(-0.28, 37/34/29, p=0.58)* (`15%`, **`0%`**, `5%`) | 3.02 *(-0.28, 34/37/29, p=0.64)* (`17%`, `2%`, `3%`) | Both eliminate/halve `t=1.0` stuck loops; statistically tied on Wilcoxon |
+| **Random `full-t0.8`** | 2.75 (`14%`, `5%`, `5%`) | **3.50 *(+0.75, 41/26/33, p=0.016)*** (**`23%`**, `6%`, **`1%`**) | **3.36** *(+0.61, 39/28/33, p=0.090)* (`18%`, **`2%`**, `5%`) | **`r1a`**: `d_p90 9.1`, `clvl 4.77`; **`r1c`**: Hybrids `4.41`, Casters **`2.40`**, `stuck 2%` |
+| **Random `full-t0.6`** | **3.05** (`19%`, `8%`, `2%`) | 2.89 *(-0.16, 42/31/27, p=0.71)* (`16%`, `12%`, **`1%`**) | 2.80 *(-0.25, 32/30/38, p=0.79)* (`17%`, **`8%`**, `2%`) | `r1a` wins more paired seeds (`42W/31L`, Caster `2.19`), but `t=0.6` raises `r1a` stuck% (`12%`) |
+| **`--fixed` `warrior-t1.0`** | 5.65 (`52%`, `2%`, `9%`) | **5.77** *(+0.12, 44/45/11, p=0.85)* (`52%`, `2%`, **`4%`**) | **6.18 *(+0.53, 49/44/7, p=0.39)*** (**`54%`**, `2%`, `8%`) | **`r1a`** cuts Warrior starvation `9% → 4%`; **`r1c`** hits `d_max 24` |
+| **`--fixed` `warrior-t0.8`** | 5.93 (`47%`, `6%`, `6%`) | **6.18** *(+0.25, 50/38/12, p=0.45)* (`52%`, `14%`, `5%`) | **6.80 *(+0.87, 57/37/6, p=0.135)*** (**`63%`**, **`5%`**, `6%`) | **`r1c` sets all-time Warrior record** (`d_med 5.0`, `d_p90 13.0`, `d_max 26`, `clvl 8.51`, `d>=5% +16 pts`) |
+
+#### Gate 3 Conclusions
+1. **Zero deep-Warrior regression — both `r1a` and `r1c` beat `base-bc` on 100-game `--fixed` Warriors at both `t=1.0` and `t=0.8`!**
+2. **Finishing `r1c` overturned an `n=11` illusion:** `r1c` (`--danger-mult 1.4`) did *not* make Warriors timid—on `n=100` Warriors at `t=0.8`, `r1c` jumped **`5.93 → 6.80` (`+0.87`, `57W/37L/6T`, `d>=5%` `47% → 63%`)** while keeping `stuck%` at **`5.0%`** (vs `r1a`'s `14.0%`) and keeping random-class `full-t0.8` `stuck%` at **`2.0%`** with **Casters at `2.40` and Hybrids at `4.41`**.
+3. **Complementary strengths of `r1a` and `r1c`:**
+   - **`r1a`** is the strongest all-class random checkpoint (`full-t0.8 = 3.50, p=0.016, d>=5% = 23%, starv = 1%`, lowest offline `val` drift `+0.0041`), making it the cleanest primary rollout policy for **DAgger Iteration 2 (`iter-04-100p`)**.
+   - **`r1c`** proves `--danger-mult 1.3–1.4` + `--dagger-frac 0.24` (`lr 1.5e-5`) dramatically improves deep Warrior survival (`6.80`) and low-temperature loop resistance (`2%` stuck), so both `r1a` and `r1c` training recipes should be run on aggregated `iter-03 + iter-04`.
+
+---
+
+## 7. DAgger Iteration 2: `iter-04-100p` & Matrix `matrix-m04` (Completed 2026-12-27)
+
+### 7.1 Collection Corpus: `data-dagger/iter-04-100p`
+Collected with 100 parallel games (`14h 44m`, `38.7M` game actions) rolling out **`runs/dagger-m03-r1a` + `gear-20261219-091824` + `store-20261219-091824`** on disjoint **`--seed 2002`** and centered temperatures **`temps=[1.0,0.9,0.8,0.7,0.6]`** (`burst=12..24, context=12, probe=0.004`):
+- **Scale:** `3,462` games → **`2,000,031` labeled Borg records + `1,618,344` student context records = `3,618,375` raw records** (`55.3%` labeled, `38 rec/s`) across **`188,113` flushed bursts** (mean `10.6` steps; `8,892` osc & `1,611` tunnel dropped; `41,149` gear `w/t` & `29,640` housekeeping skipped).
+- **Collection gameplay (`iter-04` vs `iter-03`):** `d_mean = 4.49` vs `4.32` (`p90 12` vs `11`, `best 29`), `clvl mean 5.7` vs `5.6` (`best 25`), `d>=5% = 31.2%` vs `30.9%`, `d>=10% = 14.4%` vs `13.2%`, `stuck = 3.61%` vs `4.10%`, outcomes `{died=3107, stuck=125, limit=110, target=100, cap=17, crashed=3}`.
+- **Triggers & Oracle Agreement:** `probe 87,689 (41.8%)`, `danger 61,109 (29.2%)`, `stuck 40,591 (19.4%)`, `oscillate 20,189 (9.6%)`; oracle status `OK 97.6% / PROMPT 1.0% / SKIP 1.4%`. Crucially, **student-vs-Borg burst-entry agreement stayed flat** vs Iteration 1: **`40.65%` overall** (vs `40.66%`) and **`50.47%` in danger** (vs `50.09%`).
+
+### 7.2 Iteration-2 Matrix Design & Paired Gate-2 Results (`runs/matrix-m04`)
+`scripts/run-dagger-matrix.sh --round m04` tested a 4-candidate matrix crossing **initialization** (fresh `bc-20261212-111551` vs chained `dagger-m03-r1a`), **DAgger corpus** (aggregated `iter-03 + iter-04` vs on-policy `iter-04` only), and **`--danger-mult`** (`1.0` vs `1.25` / `1.4`), evaluated on the exact same `n=100, seed=1` paired random-class benchmark (`0` seasonal spawns across all 1,400 games, reusing clean `matrix-m03` anchors for `base-bc`, `r1a`, and `r1c`):
+
+| Candidate | Init & DAgger Corpus (`--dagger-frac`, `lr`, `dec`, `danger`) | Gate 1: `val` *(drift)* / `dag_acc` | **`t=1.0` `d_mean` *(Δbase, Δr1a)*** | `t=1.0` W / H / C (`d>=5%`, `stk%`) | **`t=0.8` `d_mean` *(Δbase, Δr1a)*** | `t=0.8` W / H / C (`d>=5%`, `stk%`, `strv%`) | **`avg_d`** |
+|---|---|---|---:|---|---:|---|---:|
+| **`base-bc`** | `bc-20261212-111551` (anchor) | `0.1780 (+0.0000)` / — | 3.30 *(—, +0.28)* | 7.91 / 3.65 / 2.08 (`22%`, `5%`) | 2.75 *(—, -0.75)* | 7.09 / 2.65 / 1.90 (`14%`, `5%`, `5%`) | 3.02 |
+| **`r1a`** *(Iter-1 & Overall Winner)* | `base-bc` + `iter-03` (`0.20`, `1e-5`, `12M`, `d=1.0`) | **PASS** `0.1853 (+0.0041)` / `72.8%` | 3.02 *(-0.28, —)* | 6.55 / 3.41 / 2.00 (`15%`, **`0%`**) | **3.50 *(+0.75, —)*** | 7.09 / **4.30** / 2.17 (**`23%`**, `6%`, **`1%`**) | **3.26** |
+| **`m04d`** *(Best Iter-2 & Best `t=1.0`)* | **`r1a` + `iter-04` only** (`0.20`, `7e-6`, `10M`, `d=1.25`) | **PASS** **`0.1835 (+0.0023)`** / `71.7%` | **3.46 *(+0.16, +0.44)*** | 6.82 / **4.16** / **2.25** (**`27%`**, `2%`) | 3.02 *(+0.27, -0.48)* | 8.00 / 3.35 / 1.73 (`17%`, `6%`, `7%`) | **3.24** |
+| **`r1c`** *(Iter-1 #2 & Warrior Champ)* | `base-bc` + `iter-03` (`0.24`, `1.5e-5`, `12M`, `d=1.4`) | **PASS** `0.1863 (+0.0051)` / `73.2%` | 3.02 *(-0.28, +0.00)* | 6.09 / 3.38 / 2.12 (`17%`, `2%`) | **3.36** *(+0.61, -0.14)* | 4.36 / **4.41** / **2.40** (`18%`, `2%`, `5%`) | **3.19** |
+| **`m04b`** | `base-bc` + `iter-03+04` (`0.25`, `1.5e-5`, `16M`, `d=1.4`) | **PASS** `0.1850 (+0.0038)` / **`75.0%`** | 2.78 *(-0.52, -0.24)* | 6.82 / 3.19 / 1.63 (`15%`, **`0%`**) | 3.04 *(+0.29, -0.46)* | **8.09** / 3.14 / 1.90 (`17%`, **`1%`**, **`1%`**) | 2.91 |
+| **`m04c`** | `r1a` + `iter-03+04` (`0.22`, `7e-6`, `12M`, `d=1.0`) | **PASS** `0.1849 (+0.0037)` / `74.7%` | 2.63 *(-0.67, -0.39)* | 5.73 / 3.14 / 1.62 (`14%`, `1%`) | 2.96 *(+0.21, -0.54)* | 5.82 / 3.16 / 2.21 (`15%`, `2%`, `2%`) | 2.79 |
+| **`m04a`** | `base-bc` + `iter-03+04` (`0.24`, `1e-5`, `16M`, `d=1.0`) | **PASS** `0.1839 (+0.0027)` / `73.4%` | 2.61 *(-0.69, -0.41)* | 5.45 / 2.54 / 2.06 (`14%`, **`0%`**) | 2.78 *(+0.03, -0.72)* | 4.09 / 3.27 / 2.15 (`12%`, `10%`, `5%`) | 2.69 |
+
+### 7.3 Post-Mortem & Saturation Diagnosis
+1. **Did `matrix-m04` beat Round 1 (`matrix-m03`)? Not on composite `avg_d` or peak `t=0.8`, though `m04d` set a new `full-t1.0` high:**
+   - **`r1a` remains #1 overall (`avg_d = 3.26` vs `m04d = 3.24`) and #1 single-config random-class checkpoint (`full-t0.8 = 3.50`, Wilcoxon `p=0.0158` vs `base-bc`, `starv = 1.0%`, `clvl = 4.77`).**
+   - **`m04d` is the first DAgger model to exceed `base-bc` at `full-t1.0` (`3.46` vs `3.30`, and `+0.44` vs `r1a`'s `3.02`)**, achieving the campaign-best **`t=1.0` `d>=5%` (`27.0%`**, `+12.0 pp` over `r1a` at paired McNemar `p=0.0357`, `p_holm=0.0714`), `d_p90 = 9.0`, `clvl = 4.20`, lowest offline `val` drift (`0.1835, +0.0023`), and strongest `t=1.0` Hybrids (`4.16`) + Casters (`2.25`, tied with `r1b`). However, its overall paired depth gain at `t=1.0` is within noise (`38W/38L/24T` vs `r1a`, Wilcoxon `p=0.349`, `MDE80 = ±1.32`), and its `t=0.8` depth gave back `-0.48` vs `r1a` (`3.02` vs `3.50`, `29W/40L/31T`, `p=0.261`), with `t=0.8` Casters dipping (`2.17 → 1.73`), starvation rising (`1.0% → 7.0%`, `p=0.070`), and `ItemMiss/1k` increasing vs `base-bc` (`0.05 → 0.51`, `p<0.0001` Holm).
+2. **Why `m04a/b/c` regressed (`avg_d 2.69–2.91`) while `m04d` (`3.24`) held up — off-policy `contextSteps` staleness:**
+   - Look at the controlled pair **`m04c` vs `m04d`**: both initialized from `r1a`, both trained at `lr 7e-6 → 1e-6` for `10M–12M` decisions at `~19–22%` DAgger lane share. Adding `iter-03-100p` in `m04c` cost **`-0.45 avg_d`** (`2.79` vs `3.24`, and `-0.83` at `t=1.0`).
+   - All three pooled `iter-03 + iter-04` runs (`m04a/b/c`) fit offline `val_dagger` *more* tightly (`73.5–75.0%` vs `r1a` `72.8%` and `m04d` `71.7%`), yet played worse live (`m04a` `t=0.8` `d>=5%` fell `23% → 12%`, `p=0.043`, `stuck 10%`; `m04c` exhibited 4 torch-swap oscillations; `m04b` raised `frozen%` `+0.65–0.87 pp`, Holm `p<0.041`, though its `--danger-mult 1.4` again delivered `1%` `stuck%` / `1%` `starv%` and `8.09` `n=11` Warrior depth at `t=0.8`). Re-training on `iter-03` (collected under `base-bc` including `t=0.5`) pulls `BcPolicyV2` back toward stale `base-bc` hidden-state trajectories and overfits frequent L1–2 failure states.
+3. **Why Borg-Oracle DAgger has saturated at Iteration 2:**
+   - Between `iter-03-100p` (rolled out from `base-bc`) and `iter-04-100p` (rolled out from `r1a`), collection `d_mean` moved only `4.32 → 4.49` and **oracle burst-entry agreement remained unchanged (`40.66% → 40.65%` overall, `50.09% → 50.47%` in danger)**. Because the C Borg plans deterministically over internal flow/danger grids while `BcPolicyV2` acts under partial screen/snapshot observability + stochastic sampling + external `GearScorer`/`StoreController` interventions, ~50–60% entry disagreement is an irreducible multi-modal / partial-observability floor rather than covariate shift.
+4. **Subsystem red flag surfaced by `angband-sweep diagnose`:**
+   - Every recorded shopping game across `eval-m04a/b/c/d` triggered **repeated identical store buys within a single store visit** (`max 5×–15×` identical `BUY` commands per visit), and several deep starvation deaths (e.g. `m04d` `t=0.8` `g54` at `d=10` with `229` store visits and `115` buys) show `StoreController` still burning gold/inventory slots on redundant items while failing to stock food.
+
+---
+
+## 8. Next Planned Steps (Post-`matrix-m04`)
+
+1. **(Optional) Gate-3 `--fixed` Warrior Confirmation on `m04d`:**
+   - While `m04d` did not unseat `r1a` on random classes (`avg_d 3.24` vs `3.26`), it hit `3.46` (`d>=5% 27%`) at `t=1.0` and `8.00` on `n=11` Warriors at `t=0.8`. If we want to check whether `m04d` beats `r1c` (`6.80` / `6.18`) on `n=100` `--fixed` Human Warriors:
+     ```sh
+     scripts/run-dagger-matrix.sh --round confirm --tag m04 --only m04d
+     ```
+2. **Audit `StoreController` Repeated Single-Visit Buys Before Phase 4B:**
+   - Inspect why `StoreController` issues `5×–15×` identical `BUY` actions in a single store session and occasionally starves after `100+` store visits (`g54`), ensuring food replenishment and per-visit duplicate-buy caps are solid before self-play RL.
+3. **Conclude Phase 4A DAgger & Pivot to Phase 4B Outcome-Weighted Self-Play (`--rl-mode rest`):**
+   - Do **not** collect `iter-05-100p` (oracle DAgger gains have saturated).
+   - Start Phase 4B ReST (`--rl-mode rest`, [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md)) initialized from **`runs/dagger-m03-r1a`** (using `t=0.8..0.9` rollouts where `r1a` already achieves `d_mean 3.50, d>=5% 23%, starv 1%`) with `data/20261119-213357` + `data-dagger/iter-04-100p` as replay anchors so outcome-filtered self-play directly rewards surviving L1–3 Casters and Depth 5–15 transitions rather than imitating ambiguous Borg tie-breaks.
