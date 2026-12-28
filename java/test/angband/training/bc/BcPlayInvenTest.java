@@ -334,4 +334,120 @@ class BcPlayInvenTest {
         assertFalse(BcPlay.needsTownSuppliesBeforeDive(
                 makeSnap(0, CombatCalc.CLASS_WARRIOR, 20, 20, 10, 6000, "", null, invFood, eqPhial, noMon)));
     }
+
+    private static Snapshot makeSnapWithSpells(int depth, int cls, int chp, int mhp, int csp, int msp,
+            int turn, int food, String statusRow, List<String> invenRows, List<String> equipRows,
+            List<String> spellRows) {
+        int[] stats = new int[Snapshot.NSTATS];
+        stats[Snapshot.DEPTH] = depth;
+        stats[Snapshot.MAX_DEPTH] = Math.max(depth, 5);
+        stats[Snapshot.LEV] = 8;
+        stats[Snapshot.CHP] = chp;
+        stats[Snapshot.MHP] = mhp;
+        stats[Snapshot.CSP] = csp;
+        stats[Snapshot.MSP] = msp;
+        stats[Snapshot.TURN] = turn;
+        stats[Snapshot.FOOD] = food;
+        stats[Snapshot.AU] = 750;
+        stats[Snapshot.CLASS] = cls;
+
+        char[] chars = new char[Snapshot.CELLS];
+        Arrays.fill(chars, ' ');
+        if (statusRow != null && !statusRow.isEmpty()) putRow(chars, 0, Snapshot.ROWS - 1, statusRow);
+
+        char[] pchars = new char[Snapshot.PANELS * Snapshot.CELLS];
+        Arrays.fill(pchars, ' ');
+        for (int y = 0; y < invenRows.size() && y < Snapshot.ROWS; y++) {
+            putRow(pchars, Snapshot.INVEN * Snapshot.CELLS, y, invenRows.get(y));
+        }
+        for (int y = 0; y < equipRows.size() && y < Snapshot.ROWS; y++) {
+            putRow(pchars, Snapshot.EQUIP * Snapshot.CELLS, y, equipRows.get(y));
+        }
+        for (int y = 0; y < spellRows.size() && y < Snapshot.ROWS; y++) {
+            putRow(pchars, Snapshot.SPELLS * Snapshot.CELLS, y, spellRows.get(y));
+        }
+
+        ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int st : stats) b.putInt(st);
+        b.putShort((short) 0);
+        b.putShort((short) 0);
+        for (char c : chars) b.putChar(c);
+        for (int i = 0; i < Snapshot.CELLS; i++) b.put((byte) 1);
+        for (char c : pchars) b.putChar(c);
+        for (int i = 0; i < Snapshot.PANELS * Snapshot.CELLS; i++) b.put((byte) 1);
+        b.flip();
+        return Snapshot.read(b);
+    }
+
+    @Test
+    void deathDiagnosticsAnalyzeInventorySpellsAndFormatSummary() {
+        assertTrue(BcPlay.isStarvationCause("starvation"));
+        assertTrue(BcPlay.isPoisonCause("poison"));
+        assertTrue(BcPlay.isStarvationOrPoisonCause("starvation"));
+        assertTrue(BcPlay.isStarvationOrPoisonCause("poison"));
+        assertFalse(BcPlay.isStarvationOrPoisonCause("a soldier"));
+
+        List<String> eq = List.of(
+                "a) Wielding      a Dagger (1d4) (+3,+4)   1.2 lb",
+                "f) Light source  a Wooden Torch (2000 turns)   2.2 lb");
+
+        // Case 1: Starving character carrying 3 Rations of Food -> HAD_FOOD
+        Snapshot snapWithFood = makeSnapWithSpells(2, CombatCalc.CLASS_WARRIOR, 4, 65, 0, 0, 95000, 30,
+                "             LF:1-? Light 2000  Starving 0 %",
+                List.of("Burden 12.0 lb", "a) 3 Rations of Food   2.4 lb", "b) 2 Potions of Cure Light Wounds   0.8 lb"),
+                eq, List.of());
+        BcPlay.DeathInventoryDiag dFood = BcPlay.analyzeDeathInventory(snapWithFood);
+        assertEquals(3, dFood.foodItems());
+        assertEquals(0, dFood.poisonCureItems());
+        assertEquals(2, dFood.healItems());
+        assertTrue(dFood.hasFoodOption());
+        assertEquals("HAD_FOOD", dFood.diagnosisTag("starvation"));
+
+        String panels = BcPlay.formatFinalPanels(snapWithFood);
+        assertTrue(panels.contains("--- equipment ---"));
+        assertTrue(panels.contains("a Dagger (1d4) (+3,+4)"));
+        assertTrue(panels.contains("--- inventory ---"));
+        assertTrue(panels.contains("3 Rations of Food"));
+        assertFalse(panels.contains("--- spells ---"));
+
+        // Case 2: Poisoned caster with Cure Poison spell (4 mana) but only 1 CSP -> NO_CURE_SPELL_OOM
+        Snapshot snapSpellOom = makeSnapWithSpells(3, CombatCalc.CLASS_PRIEST, 5, 50, 1, 20, 42000, 4000,
+                "             Poisoned",
+                List.of("Burden 10.0 lb", "a) 2 Potions of Cure Light Wounds   0.8 lb"),
+                eq,
+                List.of("1aa Cure Poison           3   4  12% L"));
+        BcPlay.DeathInventoryDiag dOom = BcPlay.analyzeDeathInventory(snapSpellOom);
+        assertEquals(0, dOom.poisonCureItems());
+        assertEquals(2, dOom.healItems());
+        assertTrue(dOom.hasPoisonCureSpell());
+        assertFalse(dOom.canCastPoisonCureSpellNow());
+        assertFalse(dOom.hasPoisonCureOption());
+        assertEquals("NO_CURE_SPELL_OOM", dOom.diagnosisTag("poison"));
+
+        String panelsWithSpells = BcPlay.formatFinalPanels(snapSpellOom);
+        assertTrue(panelsWithSpells.contains("--- spells ---"));
+        assertTrue(panelsWithSpells.contains("Cure Poison"));
+
+        // Case 3: Poisoned character with Neutralize Poison + Remove Hunger spell castable now
+        Snapshot snapWithCure = makeSnapWithSpells(4, CombatCalc.CLASS_PRIEST, 6, 55, 10, 20, 50000, 20,
+                "             Poisoned",
+                List.of("Burden 10.0 lb", "a) 2 Potions of Neutralize Poison   0.8 lb"),
+                eq,
+                List.of("1ab Remove Hunger         2   3  10% L"));
+        BcPlay.DeathInventoryDiag dCure = BcPlay.analyzeDeathInventory(snapWithCure);
+        assertEquals(2, dCure.poisonCureItems());
+        assertTrue(dCure.hasPoisonCureOption());
+        assertTrue(dCure.canCastFoodSpellNow());
+        assertTrue(dCure.hasFoodOption());
+        assertEquals("HAD_POISON_CURE", dCure.diagnosisTag("poison"));
+        assertEquals("HAD_FOOD_SPELL", dCure.diagnosisTag("starvation"));
+
+        // Case 4: Summary breakdown formatting
+        BcPlay.DeathInventoryDiag dEmpty = new BcPlay.DeathInventoryDiag(0, 0, 0, false, false, false, false);
+        String summary = BcPlay.formatStarvationPoisonSummary(
+                List.of(dFood, dCure, dEmpty),
+                List.of(dCure, dOom));
+        assertTrue(summary.contains("starvation: 3 total -> had food/spell: 2 (pack: 1, castable spell: 1), no food: 1"));
+        assertTrue(summary.contains("poison:     2 total -> had cure/spell: 1 (pack: 1, castable spell: 0), no cure: 1 (had heal: 1) (spell oom: 1)"));
+    }
 }

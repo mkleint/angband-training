@@ -110,10 +110,20 @@ class GearAndStoreCpuLoadTest {
         }
     }
 
+    private static boolean hasCheckpoint(Path dir, String prefix) throws java.io.IOException {
+        if (!java.nio.file.Files.isDirectory(dir)) return false;
+        try (var stream = java.nio.file.Files.list(dir)) {
+            return stream.anyMatch(p -> {
+                String n = p.getFileName().toString();
+                return n.startsWith(prefix + "-") && n.endsWith(".params");
+            });
+        }
+    }
+
     @Test
     void gearEvaluatorLoadsLegacy121CheckpointBackwardCompatiblyOnCpu() throws Exception {
         Path legacyDir = Path.of("runs/gear-20261219-091824");
-        if (!java.nio.file.Files.isDirectory(legacyDir)) return;
+        if (!hasCheckpoint(legacyDir, "gear")) return;
         GearCatalog gc = GearCatalog.get();
         GearItem[] eq = baseEquipment();
         CharContext ctx = new CharContext(0, 0, 15, 15, 15, 220, 0, 2000, false, 18.5f, 10f, 10f, 17f, 17f, true, 60f);
@@ -135,7 +145,7 @@ class GearAndStoreCpuLoadTest {
     @Test
     void gearEvaluatorLoadsV22CheckpointOnCpuAndFindsTwoSlotGlovesRingUpgrade() throws Exception {
         Path v22Dir = Path.of("runs/gear-20261228-081029");
-        if (!java.nio.file.Files.isDirectory(v22Dir)) return;
+        if (!hasCheckpoint(v22Dir, "gear")) return;
         GearCatalog gc = GearCatalog.get();
         GearItem[] eq = baseEquipment();
         eq[GearProps.EQ_HANDS] = gc.parse("a Set of Leather Gloves [1,+4]   1.0 lb");

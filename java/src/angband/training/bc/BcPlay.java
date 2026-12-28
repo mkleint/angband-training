@@ -20,6 +20,7 @@ import angband.training.inven.InvenFeatureEncoder.PackState;
 import angband.training.inven.InvenProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
+import angband.training.spells.SpellPanel;
 import angband.training.store.StoreController;
 import angband.training.store.StoreScreen;
 import angband.training.store.TownMemory;
@@ -46,6 +47,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -408,6 +410,7 @@ public final class BcPlay {
     }
 
     private void run() throws Exception {
+        Files.deleteIfExists(out.resolve("starvation-poison-deaths.txt"));
         ExecutorService pool = Executors.newFixedThreadPool(parallel);
         Slot[] slots = new Slot[parallel];
         long start = System.nanoTime(), lastReport = start;
@@ -3014,6 +3017,172 @@ public final class BcPlay {
         return s.game.lastMessage;
     }
 
+    static final int RECENT_EVENTS_MAX = 60;
+    static final int SUPPLY_LOG_MAX = 40;
+
+    static boolean isStarvationCause(String cause) {
+        return cause != null && cause.trim().equalsIgnoreCase("starvation");
+    }
+
+    static boolean isPoisonCause(String cause) {
+        return cause != null && cause.toLowerCase(Locale.ROOT).contains("poison");
+    }
+
+    static boolean isStarvationOrPoisonCause(String cause) {
+        return isStarvationCause(cause) || isPoisonCause(cause);
+    }
+
+    /** Summary of food / poison-cure / healing availability right before death. */
+    record DeathInventoryDiag(
+            int foodItems,
+            int poisonCureItems,
+            int healItems,
+            boolean hasFoodSpell,
+            boolean canCastFoodSpellNow,
+            boolean hasPoisonCureSpell,
+            boolean canCastPoisonCureSpellNow) {
+
+        boolean hasFoodOption() {
+            return foodItems > 0 || canCastFoodSpellNow;
+        }
+
+        boolean hasPoisonCureOption() {
+            return poisonCureItems > 0 || canCastPoisonCureSpellNow;
+        }
+
+        String diagnosisTag(String cause) {
+            if (isStarvationCause(cause)) {
+                if (foodItems > 0 && canCastFoodSpellNow) return "HAD_FOOD_AND_SPELL";
+                if (foodItems > 0) return "HAD_FOOD";
+                if (canCastFoodSpellNow) return "HAD_FOOD_SPELL";
+                if (hasFoodSpell) return "NO_FOOD_SPELL_OOM";
+                return "NO_FOOD";
+            }
+            if (isPoisonCause(cause)) {
+                if (poisonCureItems > 0 && canCastPoisonCureSpellNow) return "HAD_CURE_AND_SPELL";
+                if (poisonCureItems > 0) return "HAD_POISON_CURE";
+                if (canCastPoisonCureSpellNow) return "HAD_CURE_SPELL";
+                if (hasPoisonCureSpell) return "NO_CURE_SPELL_OOM";
+                return "NO_POISON_CURE";
+            }
+            return "";
+        }
+
+        String describe(String cause) {
+            String tag = diagnosisTag(cause);
+            String foodSp = canCastFoodSpellNow ? "castable" : (hasFoodSpell ? "known(oom)" : "no");
+            String poisSp = canCastPoisonCureSpellNow ? "castable" : (hasPoisonCureSpell ? "known(oom)" : "no");
+            return String.format("%sfood_items=%d, food_spell=%s, poison_cures=%d, poison_spell=%s, heal_items=%d",
+                    tag.isEmpty() ? "" : tag + " | ", foodItems, foodSp, poisonCureItems, poisSp, healItems);
+        }
+    }
+
+    static DeathInventoryDiag analyzeDeathInventory(Snapshot snap) {
+        if (snap == null) return new DeathInventoryDiag(0, 0, 0, false, false, false, false);
+        InvenCatalog ic = InvenCatalog.get();
+        int foodItems = 0, poisonCureItems = 0, healItems = 0;
+        for (InvenItem it : ic.parsePack(snap)) {
+            if (!it.present || it.def.isHarmful()) continue;
+            if (it.def.hasCap(InvenProps.CAP_FOOD_HI) || it.def.hasCap(InvenProps.CAP_FOOD_LO)) {
+                foodItems += it.stackCount;
+            }
+            if (it.def.hasCap(InvenProps.CAP_CURE_POISON)) {
+                poisonCureItems += it.stackCount;
+            }
+            if (it.def.hasCap(InvenProps.CAP_HEAL)) {
+                healItems += it.stackCount;
+            }
+        }
+        List<SpellPanel.Spell> spells = SpellPanel.parse(snap);
+        long knownMask = spells.isEmpty() ? 0L
+                : InvenCatalog.computeSpellCapMask(spells, Math.max(1, snap.stat(Snapshot.MSP)), -1);
+        long nowMask = spells.isEmpty() ? 0L
+                : InvenCatalog.computeSpellCapMask(spells, Math.max(0, snap.stat(Snapshot.CSP)), -1);
+        return new DeathInventoryDiag(
+                foodItems,
+                poisonCureItems,
+                healItems,
+                InvenProps.hasSpellCap(knownMask, InvenProps.SP_REMOVE_HUNGER),
+                InvenProps.hasSpellCap(nowMask, InvenProps.SP_REMOVE_HUNGER),
+                InvenProps.hasSpellCap(knownMask, InvenProps.SP_CURE_POISON),
+                InvenProps.hasSpellCap(nowMask, InvenProps.SP_CURE_POISON));
+    }
+
+    /** Formats equipment, inventory, and (if non-empty) spells once from the final alive snapshot. */
+    static String formatFinalPanels(Snapshot snap) {
+        if (snap == null) return "";
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append(String.format("=== final state before end (d=%d clvl=%d hp=%d/%d sp=%d/%d au=%d food=%d turn=%d) ===%n",
+                snap.stat(Snapshot.DEPTH), snap.stat(Snapshot.LEV),
+                snap.stat(Snapshot.CHP), snap.stat(Snapshot.MHP),
+                snap.stat(Snapshot.CSP), snap.stat(Snapshot.MSP),
+                snap.stat(Snapshot.AU), snap.stat(Snapshot.FOOD),
+                snap.stat(Snapshot.TURN)));
+        String statusRow = snap.row(Snapshot.ROWS - 1).strip();
+        if (!statusRow.isEmpty()) {
+            sb.append("status: ").append(statusRow).append('\n');
+        }
+        String eq = snap.panelText(Snapshot.EQUIP);
+        sb.append("--- equipment ---\n");
+        sb.append(eq.isBlank() ? "(empty)\n" : eq);
+        String inv = snap.panelText(Snapshot.INVEN);
+        sb.append("--- inventory ---\n");
+        sb.append(inv.isBlank() ? "(empty)\n" : inv);
+        String sp = snap.panelText(Snapshot.SPELLS);
+        if (!sp.isBlank()) {
+            sb.append("--- spells ---\n").append(sp);
+        }
+        return sb.toString();
+    }
+
+    static String formatStarvationPoisonSummary(List<DeathInventoryDiag> starvDiags, List<DeathInventoryDiag> poisDiags) {
+        if (starvDiags.isEmpty() && poisDiags.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("starvation/poison death breakdown:\n");
+        if (!starvDiags.isEmpty()) {
+            int hadAny = 0, hadPack = 0, hadSpellNow = 0, noFood = 0, spellOom = 0;
+            for (DeathInventoryDiag d : starvDiags) {
+                if (d == null) {
+                    noFood++;
+                    continue;
+                }
+                if (d.hasFoodOption()) {
+                    hadAny++;
+                    if (d.foodItems() > 0) hadPack++;
+                    if (d.canCastFoodSpellNow()) hadSpellNow++;
+                } else {
+                    noFood++;
+                    if (d.hasFoodSpell()) spellOom++;
+                }
+            }
+            sb.append(String.format("  starvation: %d total -> had food/spell: %d (pack: %d, castable spell: %d), no food: %d%s%n",
+                    starvDiags.size(), hadAny, hadPack, hadSpellNow, noFood,
+                    spellOom > 0 ? String.format(" (spell oom: %d)", spellOom) : ""));
+        }
+        if (!poisDiags.isEmpty()) {
+            int hadAny = 0, hadPack = 0, hadSpellNow = 0, noCure = 0, noCureHadHeal = 0, spellOom = 0;
+            for (DeathInventoryDiag d : poisDiags) {
+                if (d == null) {
+                    noCure++;
+                    continue;
+                }
+                if (d.hasPoisonCureOption()) {
+                    hadAny++;
+                    if (d.poisonCureItems() > 0) hadPack++;
+                    if (d.canCastPoisonCureSpellNow()) hadSpellNow++;
+                } else {
+                    noCure++;
+                    if (d.healItems() > 0) noCureHadHeal++;
+                    if (d.hasPoisonCureSpell()) spellOom++;
+                }
+            }
+            sb.append(String.format("  poison:     %d total -> had cure/spell: %d (pack: %d, castable spell: %d), no cure: %d (had heal: %d)%s%n",
+                    poisDiags.size(), hadAny, hadPack, hadSpellNow, noCure, noCureHadHeal,
+                    spellOom > 0 ? String.format(" (spell oom: %d)", spellOom) : ""));
+        }
+        return sb.toString();
+    }
+
     /** Statistics (and optional logs) of one played game. */
     private final class Game {
         static final String CSV_HEADER = "game,race,class,outcome,actions,game_turns,max_depth,max_clvl,max_exp,gold,"
@@ -3060,6 +3229,10 @@ public final class BcPlay {
         long seconds;
         final PrintWriter keyLog;
         final ArrayDeque<String> screens;
+        Snapshot lastAliveScreen;
+        DeathInventoryDiag deathDiag;
+        final ArrayDeque<String> recentEvents = new ArrayDeque<>();
+        final ArrayDeque<String> supplyLog = new ArrayDeque<>();
 
         Game(int id, long gameSeed, double temperature, Snapshot first, boolean recorded) throws IOException {
             this.id = id;
@@ -3071,6 +3244,7 @@ public final class BcPlay {
             cls = first.row(3).substring(0, 12).trim();
             startTurn = lastTurn = first.stat(Snapshot.TURN);
             lastChars = first.chars();
+            if (!first.isDead()) lastAliveScreen = first;
             cacheSidebar(first);
             if (recorded) {
                 keyLog = new PrintWriter(Files.newBufferedWriter(out.resolve(String.format("game-%03d-keys.txt", id))));
@@ -3087,9 +3261,29 @@ public final class BcPlay {
             autoWieldLog.addLast(String.format("  act=%d d=%d %s", actions, depth, entry));
         }
 
+        void recordRecentEvent(String entry) {
+            if (recentEvents.size() >= RECENT_EVENTS_MAX) recentEvents.removeFirst();
+            recentEvents.addLast(entry);
+        }
+
+        void recordSupplyEvent(int depth, String entry) {
+            if (supplyLog.size() >= SUPPLY_LOG_MAX) supplyLog.removeFirst();
+            supplyLog.addLast(String.format("  act=%d d=%d %s", actions, depth, entry));
+        }
+
         void before(Snapshot s, String keys) {
+            if (!s.isDead()) lastAliveScreen = s;
             String msg = s.row(0).strip();
             if (!msg.isEmpty()) lastMessage = msg;
+            StringBuilder ev = new StringBuilder(96);
+            ev.append("  act=").append(actions)
+                    .append(" t=").append(s.stat(Snapshot.TURN))
+                    .append(" d=").append(s.stat(Snapshot.DEPTH))
+                    .append(" hp=").append(s.stat(Snapshot.CHP)).append('/').append(s.stat(Snapshot.MHP))
+                    .append(" food=").append(s.stat(Snapshot.FOOD))
+                    .append(" keys=").append(keys);
+            if (!msg.isEmpty()) ev.append(" | ").append(msg);
+            recordRecentEvent(ev.toString());
             if (keyLog != null) {
                 keyLog.printf("%d\t%d\t%d\t%d\t%d/%d\t%s\t%s%n", actions, s.stat(Snapshot.TURN), s.stat(Snapshot.DEPTH),
                         s.stat(Snapshot.LEV), s.stat(Snapshot.CHP), s.stat(Snapshot.MHP), keys, msg);
@@ -3101,10 +3295,17 @@ public final class BcPlay {
 
         void note(String text) {
             if (keyLog != null) keyLog.println("#\t" + text);
+            recordRecentEvent("  # " + text);
+            if (text.startsWith("store-ctrl") || text.startsWith("auto-prune") || text.startsWith("auto-pickup")
+                    || text.startsWith("item not found") || text.startsWith("substitute:")) {
+                int depth = lastAliveScreen != null ? lastAliveScreen.stat(Snapshot.DEPTH) : maxDepth;
+                recordSupplyEvent(depth, text);
+            }
         }
 
         void after(Snapshot s) {
             actions++;
+            if (!s.isDead()) lastAliveScreen = s;
             int turn = s.stat(Snapshot.TURN);
             if (turn == lastTurn) {
                 frozen++;
@@ -3136,6 +3337,7 @@ public final class BcPlay {
 
         /** Takes in a screen reached without a model action (auto-study/auto-wield/store), so the next action compares with it. */
         void observe(Snapshot s) {
+            if (!s.isDead()) lastAliveScreen = s;
             int turn = s.stat(Snapshot.TURN);
             if (turn != lastTurn) {
                 clearGearBlock();
@@ -3376,11 +3578,44 @@ public final class BcPlay {
             seconds = (System.nanoTime() - startNanos) / 1_000_000_000L;
             autoWieldState.invalidate();
             autoInvenState.invalidate();
+            if ("died".equals(outcome) && lastAliveScreen != null) {
+                deathDiag = analyzeDeathInventory(lastAliveScreen);
+            }
             if (keyLog != null) {
                 keyLog.close();
                 StringBuilder sb = new StringBuilder();
                 for (String scr : screens) sb.append(scr);
+                if (lastAliveScreen != null) {
+                    sb.append(formatFinalPanels(lastAliveScreen));
+                }
                 Files.writeString(out.resolve(String.format("game-%03d-last-screens.txt", id)), sb.toString());
+            }
+            if ("died".equals(outcome) && isStarvationOrPoisonCause(cause)) {
+                StringBuilder sb = new StringBuilder();
+                int deathDepth = lastAliveScreen != null ? lastAliveScreen.stat(Snapshot.DEPTH) : maxDepth;
+                sb.append(String.format("=== game %d (seed=%s) %s %s: died of %s after %,d actions (%,d turns), depth %d (max %d), clvl %d, au %d ===%n",
+                        id, Long.toUnsignedString(gameSeed & 0xFFFFFFFFL), race, cls, cause, actions,
+                        lastTurn - startTurn, deathDepth, maxDepth, maxLevel, gold));
+                sb.append(String.format("stats: store_visits=%d buys=%d sells=%d, auto_pruned=%d (consumed=%d), inven_blocked=%d, auto_picked_up=%d, item_not_found=%d, substitutions=%d%n",
+                        storeVisits, storeBuys, storeSells, autoPruned, autoConsumed, invenBlocked, autoPickedUp,
+                        unresolved, substitutions));
+                if (deathDiag != null) {
+                    sb.append("diagnosis: ").append(deathDiag.describe(cause)).append('\n');
+                }
+                if (lastAliveScreen != null) {
+                    sb.append(formatFinalPanels(lastAliveScreen));
+                }
+                if (!supplyLog.isEmpty()) {
+                    sb.append("--- recent supply/store/prune/item events (").append(supplyLog.size()).append(") ---\n");
+                    for (String line : supplyLog) sb.append(line).append('\n');
+                }
+                if (!recentEvents.isEmpty()) {
+                    sb.append("--- recent actions before death (").append(recentEvents.size()).append(") ---\n");
+                    for (String line : recentEvents) sb.append(line).append('\n');
+                }
+                sb.append('\n');
+                Files.writeString(out.resolve("starvation-poison-deaths.txt"), sb.toString(),
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             }
             if (autoWielded > 30) {
                 StringBuilder sb = new StringBuilder();
@@ -3390,6 +3625,12 @@ public final class BcPlay {
                 Files.writeString(out.resolve("auto-wield-anomalies.txt"), sb.toString(),
                         StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             }
+            // Free per-game buffers once written so long runs don't retain Snapshot/log memory.
+            lastAliveScreen = null;
+            if (screens != null) screens.clear();
+            recentEvents.clear();
+            supplyLog.clear();
+            autoWieldLog.clear();
         }
 
         String csv() {
@@ -3456,10 +3697,20 @@ public final class BcPlay {
                     g.stream().mapToLong(x -> x.storeSells).sum()));
         }
         Map<String, Integer> causes = new HashMap<>();
-        for (Game x : g) if ("died".equals(x.outcome)) causes.merge(x.cause, 1, Integer::sum);
+        List<DeathInventoryDiag> starvDiags = new ArrayList<>();
+        List<DeathInventoryDiag> poisDiags = new ArrayList<>();
+        for (Game x : g) {
+            if ("died".equals(x.outcome)) {
+                causes.merge(x.cause, 1, Integer::sum);
+                if (isStarvationCause(x.cause)) starvDiags.add(x.deathDiag);
+                else if (isPoisonCause(x.cause)) poisDiags.add(x.deathDiag);
+            }
+        }
         sb.append("causes of death:\n");
         causes.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(15)
                 .forEach(e -> sb.append(String.format("  %4d  %s%n", e.getValue(), e.getKey())));
+        String spSummary = formatStarvationPoisonSummary(starvDiags, poisDiags);
+        if (!spSummary.isEmpty()) sb.append(spSummary);
         long total = actionCounts.values().stream().mapToLong(Integer::longValue).sum();
         sb.append("most common actions:\n");
         actionCounts.entrySet().stream().sorted((a, b) -> b.getValue() - a.getValue()).limit(20)

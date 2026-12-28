@@ -176,12 +176,23 @@ class StoreControllerEquilibriumTest {
         assertFalse(lbCloak[0], "Must never buy a 2nd Cloak in the same town trip");
     }
 
+    private static boolean hasCheckpoint(Path dir, String prefix) throws java.io.IOException {
+        if (!Files.isDirectory(dir)) return false;
+        try (var stream = Files.list(dir)) {
+            return stream.anyMatch(p -> {
+                String n = p.getFileName().toString();
+                return n.startsWith(prefix + "-") && n.endsWith(".params");
+            });
+        }
+    }
+
     @Test
     void legacyStoreCheckpointLoadsCleanlyAndEquilibriumStopsTorchSpamWithRealInvenEvaluator() throws Exception {
         Path legacyStore = Path.of("runs/store-20261219-091824");
         Path invenModel = Path.of("runs/inven-20261227-232349");
         Path gearModel = Path.of("runs/gear-20261228-081029");
-        if (!Files.isDirectory(legacyStore) || !Files.isDirectory(invenModel) || !Files.isDirectory(gearModel)) return;
+        if (!hasCheckpoint(legacyStore, "store") || !hasCheckpoint(invenModel, "inven")
+                || !hasCheckpoint(gearModel, "gear")) return;
 
         ItemCatalog ic = ItemCatalog.get();
         GearCatalog gc = GearCatalog.get();
@@ -234,7 +245,8 @@ class StoreControllerEquilibriumTest {
         Path v2Store = Path.of("runs/store-20261228-083724");
         Path invenModel = Path.of("runs/inven-20261227-232349");
         Path gearModel = Path.of("runs/gear-20261228-081029");
-        if (!Files.isDirectory(v2Store) || !Files.isDirectory(invenModel) || !Files.isDirectory(gearModel)) return;
+        if (!hasCheckpoint(v2Store, "store") || !hasCheckpoint(invenModel, "inven")
+                || !hasCheckpoint(gearModel, "gear")) return;
 
         try (StoreController ctrl = StoreController.load(v2Store, Device.cpu());
              GearEvaluator ge = GearEvaluator.load(gearModel, Device.cpu());
