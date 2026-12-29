@@ -70,9 +70,18 @@ public final class TraceWriter implements AutoCloseable {
 
     /** Appends one labeled decision record and updates the .progress sidecar periodically. */
     public synchronized void write(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
+        write(life, snap, keys, queuedDirection, 0);
+    }
+
+    /**
+     * Appends one labeled decision record with an optional packed 16-bit panel offset
+     * (see {@link TraceReader#packPanelOffset(int, int)}; pass {@code 0} when unavailable).
+     */
+    public synchronized void write(long life, Snapshot snap, int[] keys, int queuedDirection,
+            int packedPanelOffset) throws IOException {
         if (closed) throw new IOException("TraceWriter already closed: " + path);
         if (keys == null || keys.length == 0) return;
-        writeRecord(life, snap, keys, queuedDirection);
+        writeRecord(life, snap, keys, queuedDirection, packedPanelOffset);
     }
 
     /**
@@ -81,20 +90,26 @@ public final class TraceWriter implements AutoCloseable {
      * action loss ({@link angband.training.bc.BatchLoader} sets {@code actionMask = 0}).
      */
     public synchronized void writeContext(long life, Snapshot snap) throws IOException {
+        writeContext(life, snap, 0);
+    }
+
+    /** Appends one context-only observation record with an optional packed 16-bit panel offset. */
+    public synchronized void writeContext(long life, Snapshot snap, int packedPanelOffset) throws IOException {
         if (closed) throw new IOException("TraceWriter already closed: " + path);
-        writeRecord(life, snap, EMPTY_KEYS, 0);
+        writeRecord(life, snap, EMPTY_KEYS, 0, packedPanelOffset);
     }
 
     private static final int[] EMPTY_KEYS = new int[0];
 
-    private void writeRecord(long life, Snapshot snap, int[] keys, int queuedDirection) throws IOException {
+    private void writeRecord(long life, Snapshot snap, int[] keys, int queuedDirection,
+            int packedPanelOffset) throws IOException {
         fixedBB.clear();
         fixedBB.putInt((int) seq);
         fixedBB.putInt((int) life);
         snap.write(fixedBB);
         fixedBB.order(ByteOrder.LITTLE_ENDIAN);
         fixedBB.putShort((short) keys.length);
-        fixedBB.putShort((short) 0);
+        fixedBB.putShort((short) (packedPanelOffset & 0xFFFF));
         fixedBB.putInt(queuedDirection);
         out.write(fixedBuf);
 

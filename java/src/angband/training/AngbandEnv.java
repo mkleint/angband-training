@@ -112,6 +112,46 @@ public final class AngbandEnv implements AutoCloseable {
         return dismissMore();
     }
 
+    /** Main terminal's map panel origin ({@code Term->offset_x, Term->offset_y}) in cave coordinates. */
+    public record PanelOffset(boolean valid, int offsetX, int offsetY) {
+        public static final PanelOffset INVALID = new PanelOffset(false, -1, -1);
+
+        /** Packs into the 16-bit BTRC v3 reserved slot ({@code 0} when invalid or out of range). */
+        public int toPackedShort() {
+            return valid ? TraceReader.packPanelOffset(offsetX, offsetY) : 0;
+        }
+
+        /** Unpacks a 16-bit BTRC v3 reserved slot produced by {@link TraceReader#packPanelOffset}. */
+        public static PanelOffset fromPackedShort(int packed) {
+            return TraceReader.hasPanelOffset(packed)
+                    ? new PanelOffset(true, TraceReader.panelOffsetX(packed), TraceReader.panelOffsetY(packed))
+                    : INVALID;
+        }
+    }
+
+    /**
+     * Queries the main terminal's current map panel offset without advancing game time,
+     * perturbing Angband's RNG, or mutating terminal/player state.
+     */
+    public PanelOffset queryPanel() throws IOException {
+        out.write("panel\n");
+        out.flush();
+        byte[] buf = new byte[10];
+        try {
+            in.readFully(buf);
+        } catch (EOFException e) {
+            throw new IOException(exitDetail("angband exited during panel query"), e);
+        }
+        if (buf[0] != 'P' || buf[1] != 'A' || buf[2] != 'N' || buf[3] != 'L') {
+            throw new IOException(exitDetail("bad panel frame from angband"));
+        }
+        ByteBuffer bb = ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN);
+        boolean valid = Short.toUnsignedInt(bb.getShort(4)) != 0;
+        int ox = Short.toUnsignedInt(bb.getShort(6));
+        int oy = Short.toUnsignedInt(bb.getShort(8));
+        return valid ? new PanelOffset(true, ox, oy) : PanelOffset.INVALID;
+    }
+
     /** Result of an on-demand Borg oracle query on the current waiting frame. */
     public record OracleResult(OracleStatus status, int[] keys, int queuedDirection) {
         public boolean isOk() {

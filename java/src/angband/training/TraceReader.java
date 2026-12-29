@@ -18,10 +18,56 @@ import java.util.NoSuchElementException;
  */
 public final class TraceReader implements Iterable<TraceReader.Record>, AutoCloseable {
 
+    /** Bit 15 of the 16-bit reserved slot marks a valid packed panel offset. */
+    public static final int PANEL_VALID_BIT = 0x8000;
+
+    /**
+     * Packs Angband's {@code (Term->offset_x, Term->offset_y)} into the 16-bit BTRC v3 reserved
+     * slot: bit 15 = valid, bits 8..14 = {@code offsetY} (0..127), bits 0..7 = {@code offsetX} (0..255).
+     * Returns {@code 0} (invalid) if either coordinate is out of range.
+     */
+    public static int packPanelOffset(int offsetX, int offsetY) {
+        if (offsetX < 0 || offsetX > 255 || offsetY < 0 || offsetY > 127) {
+            return 0;
+        }
+        return PANEL_VALID_BIT | ((offsetY & 0x7F) << 8) | (offsetX & 0xFF);
+    }
+
+    public static boolean hasPanelOffset(int packed) {
+        return (packed & PANEL_VALID_BIT) != 0;
+    }
+
+    public static int panelOffsetX(int packed) {
+        return hasPanelOffset(packed) ? (packed & 0xFF) : -1;
+    }
+
+    public static int panelOffsetY(int packed) {
+        return hasPanelOffset(packed) ? ((packed >>> 8) & 0x7F) : -1;
+    }
+
     /** One Borg decision: what the screen showed and the keys the Borg queued. */
-    public record Record(long seq, long life, Snapshot snapshot, int[] keys, int queuedDirection) {
+    public record Record(long seq, long life, Snapshot snapshot, int[] keys, int queuedDirection,
+            int packedPanelOffset) {
+
+        /** Backwards-compatible 5-arg constructor defaulting {@code packedPanelOffset} to 0 (unpacked/legacy). */
+        public Record(long seq, long life, Snapshot snapshot, int[] keys, int queuedDirection) {
+            this(seq, life, snapshot, keys, queuedDirection, 0);
+        }
+
         public int firstKey() {
             return keys.length > 0 ? keys[0] : 0;
+        }
+
+        public boolean hasPanelOffset() {
+            return TraceReader.hasPanelOffset(packedPanelOffset);
+        }
+
+        public int panelOffsetX() {
+            return TraceReader.panelOffsetX(packedPanelOffset);
+        }
+
+        public int panelOffsetY() {
+            return TraceReader.panelOffsetY(packedPanelOffset);
         }
     }
 
@@ -82,7 +128,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         Snapshot snap = Snapshot.read(b);
         b.order(ByteOrder.LITTLE_ENDIAN);
         int nkeys = Short.toUnsignedInt(b.getShort());
-        b.getShort();
+        int packedPanel = Short.toUnsignedInt(b.getShort());
         int qdir = b.getInt();
         byte[] kb = new byte[nkeys * 4];
         try {
@@ -94,7 +140,7 @@ public final class TraceReader implements Iterable<TraceReader.Record>, AutoClos
         int[] keys = new int[nkeys];
         for (int i = 0; i < nkeys; i++) keys[i] = k.getInt();
         recordsRead++;
-        return new Record(seq, life, snap, keys, qdir);
+        return new Record(seq, life, snap, keys, qdir, packedPanel);
     }
 
     /** Number of raw trace records consumed so far (via {@link #next}, {@link #nextHeader}, or {@link #skipRecords}). */

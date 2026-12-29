@@ -128,4 +128,61 @@ class TraceWriterTest {
         assertEquals(2, read.get(2).seq());
         assertArrayEquals(new int[] {'q', 'a'}, read.get(2).keys());
     }
+
+    @Test
+    void roundTripsPackedPanelOffsetsAndLegacyZero(@TempDir Path dir) throws Exception {
+        Snapshot s0 = makeSnapshot(10, 0, 1, 20, 5, "Town.");
+        Snapshot s1 = makeSnapshot(20, 1, 2, 21, 5, "Dungeon panel (33, 11).");
+        Snapshot s2 = makeSnapshot(30, 1, 2, 22, 6, "Dungeon panel (132, 44).");
+        Snapshot s3 = makeSnapshot(40, 1, 2, 23, 6, "Boundary panel (255, 127).");
+
+        // Bit-packing helpers
+        assertEquals(0, TraceReader.packPanelOffset(-1, 0));
+        assertEquals(0, TraceReader.packPanelOffset(256, 0));
+        assertEquals(0, TraceReader.packPanelOffset(0, 128));
+        assertEquals(false, TraceReader.hasPanelOffset(0));
+        assertEquals(-1, TraceReader.panelOffsetX(0));
+        assertEquals(-1, TraceReader.panelOffsetY(0));
+
+        int p00 = TraceReader.packPanelOffset(0, 0);
+        assertEquals(true, TraceReader.hasPanelOffset(p00));
+        assertEquals(0, TraceReader.panelOffsetX(p00));
+        assertEquals(0, TraceReader.panelOffsetY(p00));
+
+        AngbandEnv.PanelOffset po = new AngbandEnv.PanelOffset(true, 132, 44);
+        assertEquals(po, AngbandEnv.PanelOffset.fromPackedShort(po.toPackedShort()));
+        assertEquals(AngbandEnv.PanelOffset.INVALID, AngbandEnv.PanelOffset.fromPackedShort(0));
+
+        Path file = dir.resolve("panels.btr.zst");
+        try (TraceWriter w = new TraceWriter(file)) {
+            w.write(0, s0, new int[] {'6'}, 0); // legacy default = 0
+            w.write(0, s1, new int[] {'2'}, 0, TraceReader.packPanelOffset(33, 11));
+            w.writeContext(0, s2, TraceReader.packPanelOffset(132, 44));
+            w.write(0, s3, new int[] {'4'}, 0, TraceReader.packPanelOffset(255, 127));
+        }
+
+        List<TraceReader.Record> read = new ArrayList<>();
+        try (TraceReader r = new TraceReader(file)) {
+            for (TraceReader.Record rec : r) read.add(rec);
+        }
+        assertEquals(4, read.size());
+
+        assertEquals(false, read.get(0).hasPanelOffset());
+        assertEquals(0, read.get(0).packedPanelOffset());
+        assertEquals(-1, read.get(0).panelOffsetX());
+        assertEquals(-1, read.get(0).panelOffsetY());
+
+        assertEquals(true, read.get(1).hasPanelOffset());
+        assertEquals(33, read.get(1).panelOffsetX());
+        assertEquals(11, read.get(1).panelOffsetY());
+
+        assertEquals(true, read.get(2).hasPanelOffset());
+        assertEquals(132, read.get(2).panelOffsetX());
+        assertEquals(44, read.get(2).panelOffsetY());
+        assertEquals(0, read.get(2).keys().length);
+
+        assertEquals(true, read.get(3).hasPanelOffset());
+        assertEquals(255, read.get(3).panelOffsetX());
+        assertEquals(127, read.get(3).panelOffsetY());
+    }
 }
