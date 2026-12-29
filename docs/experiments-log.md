@@ -1,6 +1,6 @@
 # Angband Training Experiments Ledger
 
-Last updated: 2026-12-27  
+Last updated: 2026-12-29  
 Related docs: [`bc-policy-v2-plan.md`](bc-policy-v2-plan.md) · [`dagger-v2-plan.md`](dagger-v2-plan.md) · [`gear-scorer-improvements.md`](gear-scorer-improvements.md) · [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md)
 
 This file is the single consolidated ledger of every major architecture, data-pipeline, auxiliary-module, DAgger, and RL experiment run in `angband-traning/`, including exact run directories, hyperparameters, paired sweep numbers, failure post-mortems, and rules to carry forward.
@@ -215,7 +215,67 @@ Collected with 100 parallel games (`14h 44m`, `38.7M` game actions) rolling out 
 
 ---
 
-## 8. Next Planned Steps (Post-`matrix-m04`)
+## 8. Auxiliary Pack/Store v2.2 (`InvenScorer` Module C + `GearScorer` / `StorePolicy` v2.2) & Starvation/Poison Forensics (Completed 2026-12-29)
+
+### 8.1 Auxiliary Checkpoints & Runtime Integration (Commits `196b39a`, `8b15cd0`)
+Motivated by `matrix-m04`'s single-visit duplicate store-buy red flags (`5×–15×` identical `BUY`s per session) and pack clutter, we built **Module C (`InvenScorer` / `InvenEvaluator`, `--inven-model` + `--auto-inven`)** to score whole-pack composition and marginal item utility alongside refreshed Module A & B v2.2 checkpoints and `TownMemory` / `StoreController` equilibrium guards:
+- **Module C (`runs/inven-20261227-232349`):** 20 epochs (`batch 1024, lr 1.5e-3`), `val_loss = 0.1869`, **`val_acc = 92.31%`** (`val_macro = 92.04%`: `drop 91.66%`, `swap 94.41%`, `pickup 81.33%`, `buy 96.53%`, `sat 91.69%`, `sell 90.73%`). Wired into `BcPlay` for passive essential-drop blocking (`adjustInvenAction`), active pack pruning/consumption (`autoPrunePack`), floor pickup (`autoPickup`), and Town dive gating (`blockTownDive` / `needsTownSuppliesBeforeDive`).
+- **Module A v2.2 (`runs/gear-20261228-081029`, `gear-0019.params`):** `val_loss = 0.0866`, **`val_acc = 96.97%`**, **`val_wield_swap = 87.60%`** (up from `86.58%` in `gear-20261219-091824`), `val_buy_gear = 94.59%`, `val_same_kind = 95.25%` (adds two-slot gloves/ring coordination).
+- **Module B v2.2 (`runs/store-20261228-083724`, `store-0015.params`):** Conditioned directly on `gear-20261228-081029` + `inven-20261227-232349` marginal scores; `val_loss = 0.2864` (down from `0.398`), **`val_acc = 90.93%`** (up from `86.93%`: `buy 88.45%`, `sell 94.37%`, `leave_post 88.84%`), paired with `StoreController` + `TownMemory` per-trip buy ceilings (`<= 4` per item, `< 6` food, `< 5` torches/oil), gold reserves, and mandatory survival buy overrides.
+- **Starvation & Poison Death Forensics (`BcPlay.java`, `8b15cd0`):** Records final alive `EQUIP`/`INVEN`/`SPELLS` panels, recent 40 supply/store/prune events, recent 60 actions, and `DeathInventoryDiag` (`HAD_FOOD` / `HAD_FOOD_SPELL` / `NO_FOOD` / `HAD_POISON_CURE` / `NO_POISON_CURE` + `heal_items`) to `starvation-poison-deaths.txt` and `summary.txt`.
+
+### 8.2 `n=200` Evaluation Sweeps & Paired Comparisons vs. Dec 19 Helpers (`seed=1`)
+Evaluated both **`dagger-m03-r1a`** (`runs/sweep-20261228-212708`, `n=200, seed=1, fixed=0`; plus `runs/sweep-v22-r1a-warrior`, `n=100, fixed=1`) and offline **`base-bc`** (`runs/sweep-20261229-073922`, `baselines/bc-v2.1-250m-20261212/bc`, `n=200, seed=1, fixed=0`) with `@GEAR@ + @INVEN@ + @STORE@`:
+
+| Sweep (`n=200, seed=1`) | BC Policy | Config | `d_mean ± sd` | `p90` / `Max` | `d>=5%` / `d>=10%` | W / H / C (`23/82/95`) | `clvl` | `Stuck%` | `Starv%` | `Poison%` | `Buys/1k` (`Buys/vis`) |
+|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| **`sweep-20261228-212708`** | `dagger-m03-r1a` | `full-t1.0` | `3.19 ± 3.58` | `8.0` / `19` | `17.5%` / `8.5%` | `7.00 / 3.38 / 2.11` | `4.21` | `4.0%` | `3.0%` | `4.5%` | `2.89 (0.51)` |
+| | `dagger-m03-r1a` | `full-t0.8` | `2.90 ± 3.17` | `7.0` / `21` | `15.5%` / `4.0%` | `7.09 / 2.94 / 1.86` | `4.08` | `6.0%` | `2.0%` | `6.0%` | `2.68 (0.41)` |
+| | `dagger-m03-r1a` | `full-t0.6` | `3.25 ± 2.96` | `8.0` / `16` | `20.0%` / `6.5%` | `7.09 / 3.27 / 2.29` | `4.70` | `12.5%` | `5.0%` | `9.0%` | `2.28 (0.44)` |
+| **`sweep-20261229-073922`** | `base-bc` (`v2.1`) | **`full-t1.0`** | **`3.79 ± 4.19`** | **`11.0` / `26`** | **`25.0%` / `12.5%`** | **`8.13 / 3.88 / 2.65`** | **`4.59`** | **`2.0%`** | **`2.0%`** | `4.5%` | `2.39 (0.48)` |
+| | `base-bc` (`v2.1`) | `full-t0.8` | `3.33 ± 3.81` | `9.0` / `27` | `20.5%` / `8.0%` | `6.57 / 3.62 / 2.31` | `4.36` | `4.5%` | `4.0%` | `5.0%` | `2.43 (0.48)` |
+| | `base-bc` (`v2.1`) | `full-t0.6` | `3.23 ± 3.68` | `6.1` / `26` | `20.0%` / `6.0%` | `6.87 / 3.50 / 2.11` | `4.72` | `13.5%` | `4.0%` | `8.5%` | `2.08 (0.49)` |
+
+#### Paired Statistical Comparisons (`angband-sweep compare`)
+
+| Paired Comparison (`seed=1`) | Config (`n`) | Depth `A → B` | `ΔMean [95% CI]` | W/L/T | `MDE80` | Wilcoxon `p` (`p_holm`) | `Δd>=5% (p)` | `ΔStuck% (p)` | `ΔStarv% (p)` | Key Significant Shifts (`p < 0.05`) |
+|---|---|---:|---:|---|---:|---:|---:|---:|---:|---|
+| **Dec 19 → Dec 28 Helpers on `r1a`** (`confirm-r1a` → `sweep-20261228`) | `full-t1.0` (`100`) | `3.02 → 3.26` | `+0.24 [-0.74,+1.22]` | `32/37/31` | `±1.40` | `0.813 (0.903)` | `+3.0pp (0.68)` | `+5.0pp (0.06)` | `-1.0pp (1.00)` | `Frozen% +1.14pp` (**HOLM** `0.0024`), `ItemMiss +0.36/1k` (**HOLM** `0.009`), `sec/g -133s` (**HOLM** `0.035`) |
+| | `full-t0.8` (`100`) | `3.50 → 2.90` | `-0.60 [-1.43,+0.20]` | `34/38/28` | `±1.16` | `0.245 (0.736)` | `-8.0pp (0.17)` | `+0.0pp (1.00)` | `+1.0pp (1.00)` | `sec/g -548s` (**HOLM** `0.0003`), `Awld/1k +0.97` (`0.0012`) |
+| | `full-t0.6` (`100`) | `2.89 → 3.16` | `+0.27 [-0.37,+0.92]` | `35/33/32` | `±0.93` | `0.452 (0.903)` | `+4.0pp (0.48)` | `-5.0pp (0.27)` | `+6.0pp (0.07)` | `sec/g -608s` (**HOLM** `0.0003`), `Buys/1k -2.17` (`0.0076`), `Buys/vis -0.22` (`0.0125`) |
+| **Dec 19 → Dec 28 Helpers on `--fixed` Warrior `r1a`** (`confirm-fixed-r1a` → `sweep-v22-r1a-warrior`) | `warrior-t0.8` (`100`) | `6.18 → 6.72` | `+0.54 [-0.70,+1.78]` | `43/43/14` | `±1.74` | `0.417 (0.417)` | `+8.0pp (0.29)` | `-6.0pp (0.29)` | `+4.0pp (0.42)` | `Buys/vis -0.40` (`<0.0001`), `Buys/1k -1.81` (`0.0014`) |
+| **Dec 19 → Dec 28 Helpers on `base-bc`** (`confirm-base-bc` → `sweep-20261229`) | `full-t1.0` (`100`) | `3.30 → 3.45` | `+0.15 [-0.76,+0.99]` | `39/32/29` | `±1.25` | `0.555 (1.000)` | `+3.0pp (0.68)` | `-2.0pp (0.73)` | `-3.0pp (0.38)` | `Buys/1k -1.75` (`0.0449`) |
+| | `full-t0.8` (`100`) | `2.75 → 2.95` | `+0.20 [-0.54,+1.05]` | `33/31/36` | `±1.15` | `0.750 (1.000)` | `-1.0pp (1.00)` | `-2.0pp (0.73)` | `-3.0pp (0.45)` | `sec/g -209s` (`0.0279`), `Awld/1k +0.54` (`0.0187`) |
+| | `full-t0.6` (`100`) | `3.05 → 3.34` | `+0.29 [-0.46,+1.03]` | `45/35/20` | `±1.06` | `0.729 (1.000)` | `+2.0pp (0.85)` | `+5.0pp (0.38)` | `+5.0pp (0.18)` | `clvl +0.86` (`0.0305`), `turns +29.6k` (`0.0268`), `Buys/1k -3.98` (`0.0002`), `Depth/1k -0.34` (**HOLM** `0.0394`) |
+| **Head-to-Head Under Dec 28 Helpers: `r1a` → `base-bc`** (`sweep-20261228` → `sweep-20261229`) | `full-t1.0` (`200`) | `3.19 → 3.79` | `+0.59 [-0.12,+1.30]` | `83/63/54` | `±0.99` | `0.080 (0.239)` | `+7.5pp (0.06)` | `-2.0pp (0.39)` | `-1.0pp (0.75)` | `ItemMiss -0.39/1k` (**HOLM** `0.0002`), `Buys/vis -0.12` (`0.0466`) |
+| | `full-t0.8` (`200`) | `2.90 → 3.33` | `+0.43 [-0.12,+1.01]` | `69/67/64` | `±0.83` | `0.596 (0.698)` | `+5.0pp (0.17)` | `-1.5pp (0.66)` | `+2.0pp (0.34)` | `Limit% -4.50pp` (**HOLM** `0.0117`), `DirDrop% -3.99pp` (`0.0261`) |
+| | `full-t0.6` (`200`) | `3.25 → 3.23` | `-0.02 [-0.57,+0.57]` | `69/78/53` | `±0.81` | `0.349 (0.698)` | `+0.0pp (1.00)` | `+1.0pp (0.87)` | `-1.0pp (0.80)` | `ItemMiss -0.28/1k` (**HOLM** `0.0120`), `Frozen% -1.13pp` (**HOLM** `0.0199`) |
+
+### 8.3 Starvation & Poison Death Forensics (`1,200` Games Across Both Sweeps)
+
+| Sweep / Config (`n=200`) | Starvation Total | **`HAD_FOOD` / `HAD_FOOD_SPELL`** | **`NO_FOOD`** | Poison Total | **`HAD_POISON_CURE`** | **`NO_POISON_CURE`** *(Had Heal Potions)* | `InvenScorer` (`blocked / pruned / consumed / pickup`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`r1a`** `full-t1.0` | 6 (`3.0%`) | **1** *(pack: 1, spell: 0)* | **5** | 9 (`4.5%`) | **0** | **9** *(had heal: 5)* | `234 / 690 / 25 / 0` |
+| **`r1a`** `full-t0.8` | 4 (`2.0%`) | **1** *(pack: 0, spell: 1)* | **3** | 12 (`6.0%`) | **2** *(pack: 2)* | **10** *(had heal: 8)* | `319 / 1,035 / 48 / 2` |
+| **`r1a`** `full-t0.6` | 10 (`5.0%`) | **5** *(pack: 5, spell: 1)* | **5** | 18 (`9.0%`) | **2** *(pack: 2)* | **16** *(had heal: 12)* | `487 / 1,337 / 48 / 0` |
+| **`base-bc`** `full-t1.0` | 4 (`2.0%`) | **0** | **4** | 9 (`4.5%`) | **2** *(pack: 2)* | **7** *(had heal: 6)* | `464 / 852 / 28 / 0` |
+| **`base-bc`** `full-t0.8` | 8 (`4.0%`) | **4** *(pack: 2, spell: 2)* | **4** | 10 (`5.0%`) | **0** | **10** *(had heal: 7)* | `489 / 844 / 28 / 0` |
+| **`base-bc`** `full-t0.6` | 8 (`4.0%`) | **5** *(pack: 5, spell: 1)* | **3** | 17 (`8.5%`) | **6** *(pack: 6)* | **11** *(had heal: 7)* | `691 / 1,742 / 79 / 4` |
+| **Combined (`1,200g`)** | **40 (`3.3%`)** | **16 (`40.0%`)** | **24 (`60.0%`)** | **75 (`6.25%`)** | **12 (`16.0%`)** | **63 (`84.0%`)** *(45 = `71%` had heal)* | `2,684 / 6,500 / 256 / 6` |
+
+### 8.4 Conclusions & Root-Cause Post-Mortem
+1. **Overall survival impact is neutral (`p >= 0.245`), while store shopping loops are completely cured:**
+   - Single-visit repeated store `BUY` red flags fell from **`100%` of recorded games (`5×–15×` identical buys)** in `confirm-r1a` / `confirm-base-bc` / `matrix-m04` to **`0 / 30` recorded games (`max 4×`)**, cutting `Buys/1k` by `1.75–3.98/1k` and halving `r1a` wall-clock game duration at `t <= 0.8`.
+   - Confirming §1 Rule #5 (**on-policy helper matching**), changing all three auxiliary helpers after DAgger collection favored offline **`base-bc`** (`full-t1.0 = 3.79, d>=5% = 25.0%, d>=10% = 12.5%` on `n=200`) over **`dagger-m03-r1a`** (`3.19 / 2.90 / 3.25`), whose `contextSteps=12` DAgger bursts were collected under Dec 19 Gear/Store without `InvenScorer`.
+2. **Why `InvenScorer` + `StoreController` v2.2 did not reduce starvation (`3.3%`) or poison (`6.25%`) deaths — 4 concrete mechanisms from `starvation-poison-deaths.txt`:**
+   - **Consumption failure on carried supplies (`40%` of starvations `HAD_FOOD` / `HAD_FOOD_SPELL`; `16%` of poison deaths `HAD_POISON_CURE`):** Lowering temperature (`t=1.0 → 0.8 → 0.6`) causes `HAD_FOOD` starvations to surge from **`10%` (`1/10`) → `42%` (`5/12`) → `56%` (`10/18`)** and `HAD_POISON_CURE` deaths to hit **`23%` (`8/35`) at `t=0.6`**. Even when `food < 100` (`"You are starving!!"`, e.g. `r1a t1.0 g105` with 6 Rations, `base-bc t0.8 g178` at `d=12` with 8 Rations) or when lethally poisoned (`r1a t0.6 g100` at `d=10` with 8 `Neutralize Poison`), `BcPolicyV2` keeps emitting movement/melee keys (`4/6/8/2/+3`) and never samples `E` / `q`, while `BcPlay.safeConsumeCommand` only eats food when pruning an overfull pack (`usedSlots >= 20`).
+   - **Alchemy Shop override gap for `Neutralize Poison` (`84%` of poison deaths had `NO_POISON_CURE`, `0` were `spell oom`, and `71%` died holding `1–25` CLW/CSW heal potions):** `TownMemory.isMandatorySurvivalWare` classifies `CAP_CURE_POISON` (`st.curePoisonCnt == 0`) as mandatory, **but `StoreController.mandatorySurvivalBuyOverride` omits `CAP_CURE_POISON` in `STORE_ALCHEMY`** (only overriding `LEAVE` for Recall, Phase/Teleport, and basic Heal). Rich characters (`g13` with `1,511 AU` & `25 CLW`, `g61` with `1,008 AU` & `5 CLW`) therefore leave the Alchemy Shop with `0` `Neutralize Poison`; additionally, selling an unidentified flavor potion (`base-bc t1.0 g23` selling a Grey Potion -> `Neutralize Poison`) triggers `townMem.wasSoldInTown` buy-back blocking.
+   - **Dungeon stranding at `Light 0` / `Wielding (nothing)` (`60%` of starvations had `NO_FOOD` despite `60–196` store visits and `600–4,764 AU`):** Nearly every `NO_FOOD` victim (`g46`, `g48` at `d=7` with `3,181 AU`, `g124`, `g23`, `g62` with `2,066 AU` & `49 CLW`) died at **`Light 0` (`Light source: (nothing)`)**, and several (`g46, g48, g100`) also had **`Wielding (nothing)`** (punching bare-handed). Once `blockTownDive` expires after `townActions >= 80` (and only requires `>= 1` food item) or a torch burns out to `0` underground without re-lighting, the agent wanders blind in dark rooms for `100k–450k` turns until food runs out.
+   - **Minor `auto-prune` / `auto-pickup` observations:** `autoPickup` fired only `6` times across `1,200` games (Angband's built-in auto-pickup already collects stackables, while `parseFloorItems` only triggers on single-turn Row-0 `"You see ..."` prompts). In `autoPrunePack`, single-unit stack drops (`dropAll=false` on large unknown scroll stacks or extra class books, e.g. `r1a t0.6 g62` `21 Scrolls titled "si ex video"`) do not mark `{ignore}`, allowing native auto-pickup to re-grab the dropped unit (`21 → 20 → 21`).
+
+---
+
+## 9. Next Planned Steps (Open Questions After Auxiliary v2.2 Sweeps)
 
 1. **(Optional) Gate-3 `--fixed` Warrior Confirmation on `m04d`:**
    - While `m04d` did not unseat `r1a` on random classes (`avg_d 3.24` vs `3.26`), it hit `3.46` (`d>=5% 27%`) at `t=1.0` and `8.00` on `n=11` Warriors at `t=0.8`. If we want to check whether `m04d` beats `r1c` (`6.80` / `6.18`) on `n=100` `--fixed` Human Warriors:
