@@ -1,7 +1,7 @@
 # Angband Training Experiments Ledger
 
-Last updated: 2026-12-29  
-Related docs: [`bc-policy-v2-plan.md`](bc-policy-v2-plan.md) · [`dagger-v2-plan.md`](dagger-v2-plan.md) · [`gear-scorer-improvements.md`](gear-scorer-improvements.md) · [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md)
+Last updated: 2026-12-30  
+Related docs: [`floor-memory-and-skill-plan.md`](floor-memory-and-skill-plan.md) · [`bc-policy-v2-plan.md`](bc-policy-v2-plan.md) · [`dagger-v2-plan.md`](dagger-v2-plan.md) · [`gear-scorer-improvements.md`](gear-scorer-improvements.md) · [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md)
 
 This file is the single consolidated ledger of every major architecture, data-pipeline, auxiliary-module, DAgger, and RL experiment run in `angband-traning/`, including exact run directories, hyperparameters, paired sweep numbers, failure post-mortems, and rules to carry forward.
 
@@ -275,15 +275,61 @@ Evaluated both **`dagger-m03-r1a`** (`runs/sweep-20261228-212708`, `n=200, seed=
 
 ---
 
-## 9. Next Planned Steps (Open Questions After Auxiliary v2.2 Sweeps)
+## 9. Global Floor Memory & Learned `SkillPolicy` Navigation (Phases 1–3, Completed 2026-12-30)
 
-1. **(Optional) Gate-3 `--fixed` Warrior Confirmation on `m04d`:**
-   - While `m04d` did not unseat `r1a` on random classes (`avg_d 3.24` vs `3.26`), it hit `3.46` (`d>=5% 27%`) at `t=1.0` and `8.00` on `n=11` Warriors at `t=0.8`. If we want to check whether `m04d` beats `r1c` (`6.80` / `6.18`) on `n=100` `--fixed` Human Warriors:
-     ```sh
-     scripts/run-dagger-matrix.sh --round confirm --tag m04 --only m04d
-     ```
-2. **Audit `StoreController` Repeated Single-Visit Buys Before Phase 4B:**
-   - Inspect why `StoreController` issues `5×–15×` identical `BUY` actions in a single store session and occasionally starves after `100+` store visits (`g54`), ensuring food replenishment and per-visit duplicate-buy caps are solid before self-play RL.
-3. **Conclude Phase 4A DAgger & Pivot to Phase 4B Outcome-Weighted Self-Play (`--rl-mode rest`):**
-   - Do **not** collect `iter-05-100p` (oracle DAgger gains have saturated).
-   - Start Phase 4B ReST (`--rl-mode rest`, [`phase-4b-rl-guide.md`](phase-4b-rl-guide.md)) initialized from **`runs/dagger-m03-r1a`** (using `t=0.8..0.9` rollouts where `r1a` already achieves `d_mean 3.50, d>=5% 23%, starv 1%`) with `data/20261119-213357` + `data-dagger/iter-04-100p` as replay anchors so outcome-filtered self-play directly rewards surviving L1–3 Casters and Depth 5–15 transitions rather than imitating ambiguous Borg tie-breaks.
+Following [`floor-memory-and-skill-plan.md`](floor-memory-and-skill-plan.md), we pivoted from flat primitive-keystroke RL to **Option 1B + 2A + 3B**: backward-compatible `198×66` `FloorMemory` + multi-source BFS navigation skills with 1-tick threat interrupts, supervised via Borg-agnostic hindsight trajectory relabeling.
+
+### 9.1 Implementation & Training Milestones
+- **Phase 1 (C `2cb5162c9`, Java `e007d64`):** Packed `(Term->offset_x, Term->offset_y)` into `borg-trace.c`'s `uint16_t reserved` (keeping `Snapshot.BYTES = 28,868`), added non-mutating `panel` query in `main-headless.c`, and built `FloorMemory` (panel-overlap stitcher + multi-source BFS to frontier, `<`, `>`, loot, dead-end search, and Town shops).
+- **Phase 2 (Java `242b033`):** Wired `NavExecutor` + `RuleNavPlanner` behind `--nav-mode {off,unstick,rule-hybrid}` in `BcPlay` with 1-tick dungeon/town/self-care interrupts and anti-stall guards.
+- **Phase 3 (`angband.training.skill`, `runs/skill-data-v1`, `runs/skill-20261229-201308`):**
+  - `SkillExampleExtractor` streamed `data/20261119-213357` (`minLifeDepth=5, deathTail=50, horizon=200, stride=8`) into **`14,064,727` train + `1,094,115` val** causally legal 98-dim examples (`458 MB` total in `runs/skill-data-v1/`).
+  - `SkillTrain` trained a 299k-param CPU-portable ResMLP (`12` epochs, `batch 4096, lr 2e-3`, `512.4s` on MPS): best epoch 12 hit **`val_loss = 0.4174`**, **`val_acc = 83.10%`**, **`macro_acc = 50.62%`** (`EXPLORE 86.7%`, `FETCH_LOOT 88.4%`, `GOTO_DOWN_STAIRS 81.5%`, `SAFE_REST 81.0%`, `GOTO_UP_STAIRS 70.6%`, `TOWN_SHOP_4 79.8%`).
+  - Qualitative CPU sanity probes passed **3/5** (passed Warrior vs Mage dive discrimination, depth-4 out-of-food `<`, and Town 0-food shop; **failed** wounded safe-tile `SAFE_REST` where `GOTO_UP_STAIRS` scored `75.7%` vs `SAFE_REST 8.5%`, and stocked-town exit without visited-store masking).
+  - Wired `LearnedNavPlanner` (`--nav-mode learned --skill-model PATH --skill-temp T --skill-down-bias B --skill-up-bias U`) with hard town-shop deduplication, `townActions >= 100` exit cap, and fresh-floor anti-munchkin `<` suppression (`turns < 600 && explored < 350`).
+
+### 9.2 Phase 2 & Phase 3 Evaluation Sweeps (`r1a` + Dec 28 Helpers, `seed=1, t=0.8`)
+
+| Sweep & Config | `n` | `d_mean ± sd` | `p90` / `Max` | `d>=5%` / `d>=10%` | W / H / C | `clvl` | `Stuck%` | `Froz%` | `Starv%` | `Visits/g` | `Wall` |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| **`sweep-20261228` `full-t0.8`** (`nav-off` anchor) | 200 | `2.90 ± 3.17` | `7.0` / `21` | `15.5%` / `4.0%` | `7.09 / 2.94 / 1.86` | `4.08` | `6.0%` | `4.9%` | `2.0%` | `51.10` | `1:28:22` |
+| **`sweep-nav-phase2-100` `nav-off-t0.8`** | 100 | `2.90 ± 3.23` | `5.2` / `21` | `15.0%` / `4.0%` | `7.00 / 3.03 / 1.94` | `4.09` | `6.0%` | `5.3%` | `2.0%` | `51.72` | `0:52:39` |
+| **`sweep-nav-phase2-100` `nav-unstick-t0.8`** | 100 | `3.15 ± 3.98` | `7.1` / `30` | `14.0%` / `7.0%` | `6.27 / 2.73 / 2.79` | `4.13` | `6.0%` | `5.9%` | `6.0%` | `14.79` | `0:45:30` |
+| **`sweep-nav-phase2-100` `nav-hybrid-t0.8`** | 100 | `2.46 ± 2.55` | `5.0` / `13` | `12.0%` / `5.0%` | `6.36 / 2.35 / 1.71` | `3.12` | `5.0%` | `8.0%` | `1.0%` | `6.70` | `0:15:42` |
+| **`sweep-nav-phase3-100` `learned-base-t0.8`** (`bias 0/0`) | 300 | `2.50 ± 2.54` | `4.0` / `21` | `9.7%` / `4.0%` | `5.85 / 2.51 / 1.69` | `3.69` | `2.3%` | `6.8%` | `2.0%` | `13.78` | `1:22:40` |
+| **`sweep-nav-phase3-100` `learned-mid-t0.8`** (`+0.5 / -0.25`) | 300 | `2.70 ± 2.70` | `6.0` / `16` | `14.3%` / `3.7%` | `6.00 / 2.76 / 1.86` | `3.62` | `4.0%` | `7.1%` | `2.3%` | `10.07` | `1:04:35` |
+| **`sweep-nav-phase3-100` `learned-dive-t0.8`** (`+1.0 / -0.5`) | 300 | **`2.74 ± 2.58`** | `6.0` / `15` | **`15.3%`** / `3.7%` | **`6.94 / 2.74 / 1.74`** | `3.47` | `3.3%` | `7.1%` | `2.3%` | `7.61` | **`0:54:18`** |
+
+#### Paired Statistical Comparisons (`angband-sweep compare`, `seed=1`)
+
+| Paired Comparison | `n` | Depth `A → B` | `ΔMean [95% CI]` | W/L/T | `MDE80` | Wilcoxon `p` (`p_holm`) | `Δd>=5% (p)` | `ΔStuck% (p)` | Key Significant Shifts (`p < 0.05`) |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---|
+| `nav-off-t0.8` → `nav-unstick-t0.8` (Phase 2) | 100 | `2.90 → 3.15` | `+0.25 [-0.64,+1.23]` | — | — | `0.853 (0.853)` | `-1.0pp (1.00)` | `+0.0pp (1.00)` | `Starv% +4.0pp (0.219)` |
+| `nav-off-t0.8` → `nav-hybrid-t0.8` (Phase 2) | 100 | `2.90 → 2.46` | `-0.44 [-1.09,+0.18]` | — | — | `0.140 (0.280)` | `-3.0pp (0.63)` | `-1.0pp (1.00)` | `clvl -0.97` (**HOLM** `0.0035`), `Frozen% -0.19pp` (**HOLM** `<0.0001`) |
+| `learned-base` → `learned-mid` (within Phase 3) | 300 | `2.50 → 2.70` | `+0.20 [-0.12,+0.53]` | — | — | `0.186 (0.186)` | **`+4.7pp (0.0488)`** | `+1.7pp (0.23)` | `d>=5%` **HOLM** `0.0488` |
+| `learned-base` → `learned-dive` (within Phase 3) | 300 | `2.50 → 2.74` | **`+0.24 [-0.03,+0.52]`** | — | — | **`0.0473 (0.095)`** | **`+5.7pp (0.0161)`** | `+1.0pp (0.51)` | `d>=5%` **HOLM** `0.0322` |
+| `full-t0.8` (`nav-off`) → `learned-base-t0.8` | 200 | `2.90 → 2.48` | `-0.42 [-0.91,+0.06]` | `59/74/67` | `±0.69` | `0.126 (0.126)` | `-5.5pp (0.09)` | **`-5.5pp (0.0034)`** | `Stuck%`, `Limit% 4.5%→0.0%` (`0.0039`), `Frozen% -0.97pp`, `sec/g -240s`, `Depth/1k +2.75` (**all HOLM**) |
+| `full-t0.8` (`nav-off`) → `learned-mid-t0.8` | 200 | `2.90 → 2.71` | `-0.20 [-0.71,+0.33]` | `74/75/51` | `±0.76` | `0.597 (0.597)` | `-1.5pp (0.76)` | `-3.5pp (0.12)` | `Limit% 4.5%→0.0%`, `Frozen% -1.42pp`, `ItemMiss -0.08/1k`, `sec/g -281s`, `Depth/1k +3.02`, `Studied +0.34/g` (**all HOLM**) |
+| `full-t0.8` (`nav-off`) → `learned-dive-t0.8` | 200 | `2.90 → 2.77` | `-0.14 [-0.59,+0.31]` | `70/73/57` | `±0.66` | `0.888 (0.888)` | `+0.5pp (1.00)` | `-4.0pp (0.08)` | **`sec/g 471→167s (2.82×)`**, **`Depth/1k 0.93→4.32 (4.6×)`**, `Limit% 4.5%→0.0%`, `Frozen% -1.14pp`, **`clvl -0.56 (0.0208)`** (**all HOLM**) |
+| `nav-hybrid-t0.8` (Phase 2) → `learned-dive-t0.8` | 100 | `2.46 → 2.76` | `+0.30 [-0.21,+0.82]` | `34/24/42` | `±0.75` | `0.251 (0.251)` | `+2.0pp (0.80)` | `-3.0pp (0.45)` | `Depth/1k +1.89` (**HOLM** `0.0238`), `0` regressions |
+
+### 9.3 Forensics & Root-Cause Analysis
+1. **Huge efficiency & reliability win (`~2.82×` wall speedup, `4.6×` depth/1k actions, `0%` action-limit timeouts):**
+   - `NavExecutor` executed **`63.3%–63.7%` of all frames on CPU** (bypassing `BcPolicyV2`'s autoregressive MPS decode loop), cutting mean actions/game `3.6×` (`7,875 → 2,160`), median game turns `5.5×` (`54,594 → 9,985`), town store visits `6.7×` (`51.1 → 7.6/g`), and eliminating `50k`-action timeouts (`4.5% → 0.0%`, `p=0.0039`).
+   - Because `nav-off` accidentally XP-farmed ambient respawns across `~110k` mean turns of corridor wandering, eliminating that wandering explains the **`-0.47..-0.56 clvl`** shift at identical dungeon depths.
+2. **Three surgical leaks keeping `d_mean` flat (`~2.74` vs `2.90`, W/L `70/73`) despite major single-game gains (`g89: 1→15`, `g109: 2→16`, `g200: 1→15`, `g100: 5→15`):**
+   - **Town range-1 interrupt vs. +10-speed dogs (`Fang` deaths `2% → 9%`, #1 killer):** `NavExecutor.hasAdjacentAggressiveTownEnemy` only interrupts at Chebyshev `<= 1`, so double-speed `Fang` / `Grip` / `wild cat` step adjacent and bite on the same turn during a blind BFS walk (`Fang + Grip` alone caused `16%` of all deaths in `learned-dive`).
+   - **`SAFE_REST` under-firing (`0.5%–0.6%` of nav actions):** Mirroring failed Sanity Probe #3, `SkillPolicy` predicts `GOTO_UP_STAIRS` (`75.7%`) over `SAFE_REST` (`8.5%`) when wounded; once `--skill-up-bias -0.5` suppresses `<`, wounded/low-MP characters (`55%–85%` HP) push into fresh rooms/stairs without resting.
+   - **Unconditional `downBias` on `clvl < depth`:** Applying `+1.0` `GOTO_DOWN_STAIRS` bias regardless of character level pushes fragile `clvl 1–2` Hybrids/Casters down L1–L4 stairs before clearing early rooms and loot.
+
+---
+
+## 10. Next Planned Steps (Phase 3.1 Guardrails → Phase 4 Short-Horizon Skill/Tactical RL)
+
+1. **Phase 3.1 Guardrail Tightening (`NavExecutor` + `LearnedNavPlanner`) & `n=200` Paired Sweep:**
+   - Widen Town threat interrupt radius to Chebyshev `<= 4` for fast town predators (`fang`, `grip`, `wild cat`, `scrawny cat`, `scruffy little dog`) and `<= 2` for armed town thugs (`soldier`, `cutpurse`, `mercenar`, `veteran`, `rogue`, `acolyte`, `apprentice`).
+   - Enforce `SAFE_REST` before `EXPLORE` / `GOTO_DOWN_STAIRS` on safe dungeon tiles when `CHP < 85% MHP` or (`MSP > 0 && CSP < 60% MSP`) with adequate food.
+   - Gate positive `downBias` on `clvl >= depth` (or `frontierTiles == 0`) and hold `clvl < depth` characters on L1–L4 while `EXPLORE` / `FETCH_LOOT` remain available.
+   - Validate via paired `n=200, seed=1` sweep (~38 min/config at 3× speed) against `sweep-20261228-212708/full-t0.8` and `sweep-nav-phase3-100/learned-dive-t0.8`.
+2. **Phase 4 Short-Horizon Self-Play RL (Replaces Flat Primitive-Action RL):**
+   - Leverage the `~3×` faster rollout throughput and compressed `~30–80` decision/floor horizon for strategic RL over `SkillPolicy` and bounded `5–25`-turn tactical combat RL over `BcPolicyV2` (especially L1–3 fragile Casters and `HAD_FOOD`/`HAD_POISON_CURE` survival).

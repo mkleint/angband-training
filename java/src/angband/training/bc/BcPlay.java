@@ -25,6 +25,8 @@ import angband.training.nav.GridPos;
 import angband.training.nav.NavExecutor;
 import angband.training.nav.NavMode;
 import angband.training.nav.NavSkill;
+import angband.training.skill.LearnedNavPlanner;
+import angband.training.skill.SkillEvaluator;
 import angband.training.spells.SpellPanel;
 import angband.training.store.StoreController;
 import angband.training.store.StoreScreen;
@@ -130,7 +132,11 @@ public final class BcPlay {
                                      equilibrium (StoreController + drop guard + --auto-inven)
                   --auto-inven       with --inven-model, enable active dungeon pack pruning and floor pickup
                   --pickup-margin X  minimum InvenScorer marginal score for --auto-inven pickup (default 0.75)
-                  --nav-mode MODE    hybrid navigation mode: off, unstick, rule-hybrid (default off)
+                  --nav-mode MODE    hybrid navigation mode: off, unstick, rule-hybrid, learned (default off)
+                  --skill-model PATH optional SkillPolicy run dir or skill-NNNN.params (implies --nav-mode learned)
+                  --skill-temp T     sampling temperature for --skill-model (default 0.0 = argmax)
+                  --skill-down-bias X optional dungeon logit bias for GOTO_DOWN_STAIRS (default 0.0)
+                  --skill-up-bias X  optional dungeon logit bias for GOTO_UP_STAIRS (default 0.0)
                   --seed S           (default 1)
                 """);
         System.exit(2);
@@ -138,12 +144,14 @@ public final class BcPlay {
 
     public static void main(String[] args) throws Exception {
         Path modelPath = null, gearModelPath = null, storeModelPath = null, invenModelPath = null,
-                out = null, angband = Path.of("../angband");
+                skillModelPath = null, out = null, angband = Path.of("../angband");
         int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
-        double temperature = 1.0;
-        float wieldMargin = 0.75f, leaveBias = 0.0f, pickupMargin = 0.75f;
+        double temperature = 1.0, skillTemp = 0.0;
+        float wieldMargin = 0.75f, leaveBias = 0.0f, pickupMargin = 0.75f,
+                skillDownBias = 0.0f, skillUpBias = 0.0f;
         String device = "mps";
         boolean fixed = false, autoStudy = true, autoWield = false, autoInven = false, rawWeights = false;
+        boolean navModeExplicit = false;
         NavMode navMode = NavMode.OFF;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
@@ -158,7 +166,11 @@ public final class BcPlay {
                 case "--auto-inven" -> autoInven = true;
                 case "--no-auto-inven" -> autoInven = false;
                 case "--pickup-margin" -> pickupMargin = Float.parseFloat(args[++i]);
-                case "--nav-mode" -> navMode = NavMode.parse(args[++i]);
+                case "--nav-mode" -> { navMode = NavMode.parse(args[++i]); navModeExplicit = true; }
+                case "--skill-model" -> skillModelPath = Path.of(args[++i]);
+                case "--skill-temp" -> skillTemp = Double.parseDouble(args[++i]);
+                case "--skill-down-bias" -> skillDownBias = Float.parseFloat(args[++i]);
+                case "--skill-up-bias" -> skillUpBias = Float.parseFloat(args[++i]);
                 case "--games" -> games = Integer.parseInt(args[++i]);
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
@@ -178,6 +190,13 @@ public final class BcPlay {
             }
         }
         if (modelPath == null) usage();
+        if (skillModelPath != null && !navModeExplicit) {
+            navMode = NavMode.LEARNED;
+        }
+        if (navMode == NavMode.LEARNED && skillModelPath == null) {
+            System.err.println("--nav-mode learned requires --skill-model PATH");
+            usage();
+        }
         parallel = Math.max(1, Math.min(parallel, games));
         if (out == null) {
             out = Path.of("runs", "play-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss")));
@@ -189,16 +208,24 @@ public final class BcPlay {
         try (Model model = loadModel(modelPath, dev, rawWeights);
              GearEvaluator gear = gearModelPath != null ? GearEvaluator.load(gearModelPath, Device.cpu()) : null;
              InvenEvaluator inven = invenModelPath != null ? InvenEvaluator.load(invenModelPath, Device.cpu()) : null;
-             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, Device.cpu()) : null) {
+             StoreController storeCtrl = storeModelPath != null ? StoreController.load(storeModelPath, Device.cpu()) : null;
+             SkillEvaluator skill = (navMode == NavMode.LEARNED && skillModelPath != null)
+                     ? SkillEvaluator.load(skillModelPath, Device.cpu()) : null) {
             if (gear != null) System.out.printf("gear model %s on %s (auto-wield=%s, margin=%.2f)%n", gearModelPath, gear.device(), autoWield, wieldMargin);
             if (inven != null) System.out.printf("inven model %s on %s (auto-inven=%s, pickup-margin=%.2f)%n", invenModelPath, inven.device(), autoInven, pickupMargin);
             if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f%s)%n",
                     storeModelPath, storeCtrl.device(), leaveBias,
                     storeCtrl.policy().wasWidenedFromLegacyV1() ? ", widened legacy v1" : "");
-            if (navMode != NavMode.OFF) System.out.printf("nav mode %s%n", navMode.cliName());
+            if (skill != null) {
+                System.out.printf("skill model %s on %s (nav-mode=%s, skill-temp=%.2f, down-bias=%.2f, up-bias=%.2f)%n",
+                        skillModelPath, skill.device(), navMode.cliName(), skillTemp, skillDownBias, skillUpBias);
+            } else if (navMode != NavMode.OFF) {
+                System.out.printf("nav mode %s%n", navMode.cliName());
+            }
             new BcPlay(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
                     angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
-                    recordScreens, fixed, autoStudy, seed, null, navMode).run();
+                    recordScreens, fixed, autoStudy, seed, null, navMode, skill, skillTemp,
+                    skillDownBias, skillUpBias).run();
         }
     }
 
@@ -286,6 +313,10 @@ public final class BcPlay {
     private final DaggerConfig dagger;
     private final DaggerStats daggerStats;
     private final NavMode navMode;
+    private final SkillEvaluator skillEvaluator;
+    private final double skillTemp;
+    private final float skillDownBias;
+    private final float skillUpBias;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
@@ -297,14 +328,15 @@ public final class BcPlay {
             int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger) {
         this(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
                 angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
-                recordScreens, fixed, autoStudy, seed, dagger, NavMode.OFF);
+                recordScreens, fixed, autoStudy, seed, dagger, NavMode.OFF, null, 0.0, 0.0f, 0.0f);
     }
 
     private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
             InvenEvaluator inven, boolean autoInven, float pickupMargin,
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
-            int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger, NavMode navMode) {
+            int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger, NavMode navMode,
+            SkillEvaluator skillEvaluator, double skillTemp, float skillDownBias, float skillUpBias) {
         this.model = model;
         this.policy = (BcPolicyV2) model.getBlock();
         this.gear = gear;
@@ -331,6 +363,10 @@ public final class BcPlay {
         this.dagger = dagger;
         this.daggerStats = dagger != null ? new DaggerStats() : null;
         this.navMode = navMode != null ? navMode : NavMode.OFF;
+        this.skillEvaluator = skillEvaluator;
+        this.skillTemp = Math.max(0.0, skillTemp);
+        this.skillDownBias = skillDownBias;
+        this.skillUpBias = skillUpBias;
     }
 
     /** Deterministic per-game 64-bit seed (SplitMix64) so game N is paired across configs regardless of slot scheduling. */
@@ -352,6 +388,7 @@ public final class BcPlay {
         final TraceWriter writer;
         final FloorMemory floorMemory;
         final NavExecutor navExecutor;
+        final Random skillRng = new Random();
         NavExecutor.Decision pendingNav;
         long life = -1;
         boolean inDanger;
@@ -380,7 +417,11 @@ public final class BcPlay {
                     ? new TraceWriter(dagger.traceDir().resolve(String.format("worker-%02d.btr.zst", i)))
                     : null;
             floorMemory = navMode != NavMode.OFF ? new FloorMemory() : null;
-            navExecutor = navMode != NavMode.OFF ? new NavExecutor(navMode) : null;
+            navExecutor = navMode == NavMode.OFF ? null
+                    : (navMode == NavMode.LEARNED
+                            ? new NavExecutor(navMode, new LearnedNavPlanner(skillEvaluator, skillTemp,
+                                    skillDownBias, skillUpBias, skillRng))
+                            : new NavExecutor(navMode));
         }
 
         void resetBurstState() {
@@ -590,6 +631,7 @@ public final class BcPlay {
             s.resetBurstState();
             s.pendingNav = null;
             if (navMode != NavMode.OFF) {
+                s.skillRng.setSeed(gSeed ^ 0x517CC1B727220A95L);
                 s.floorMemory.reset();
                 s.navExecutor.reset();
                 updateNavState(s);
@@ -1195,7 +1237,7 @@ public final class BcPlay {
     }
 
     /** True if the action starts with a manual gear-management command ('w' wield or 't' take off). */
-    static boolean isGearMgmtCommand(int[] keys) {
+    public static boolean isGearMgmtCommand(int[] keys) {
         if (keys == null) return false;
         int i = 0;
         while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;
@@ -1214,7 +1256,7 @@ public final class BcPlay {
      * True for Borg-internal ignore/uninscribe housekeeping ({@code k-aa}, {@code }...}, or
      * {@code {...borg ignore...}}) that adds noise to DAgger student policies.
      */
-    static boolean isBorgHousekeeping(int[] keys) {
+    public static boolean isBorgHousekeeping(int[] keys) {
         if (keys == null) return false;
         int i = 0;
         while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) i++;

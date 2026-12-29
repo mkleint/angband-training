@@ -87,6 +87,9 @@ public final class FloorMemory {
     private final int[] monsterSeenStamp = new int[CANVAS_SIZE];
     private final int[] viewportStamp = new int[CANVAS_SIZE];
     private int totalSearchesOnFloor = 0;
+    private int exploredTileCount = 0;
+    private int visibleMonsterCount = 0;
+    private int featureChangeEpoch = 0;
 
     // Reusable viewport buffer for stitcher
     private final byte[] viewStatic = new byte[VIEW_WID * VIEW_HGT];
@@ -335,6 +338,9 @@ public final class FloorMemory {
         Arrays.fill(monsterSeenStamp, 0);
         Arrays.fill(viewportStamp, 0);
         totalSearchesOnFloor = 0;
+        exploredTileCount = 0;
+        visibleMonsterCount = 0;
+        featureChangeEpoch++;
         minKnownX = CANVAS_WID;
         maxKnownX = -1;
         minKnownY = CANVAS_HGT;
@@ -495,6 +501,7 @@ public final class FloorMemory {
     }
 
     private void ingestViewport(Snapshot s, int depth, int turn, int playerVx, int playerVy) {
+        visibleMonsterCount = 0;
         boolean halluc = s.row(Snapshot.ROWS - 1).contains("Halluc");
 
         // Quick scan of MONLIST panel to disambiguate rare monster symbols (',', '$', '?').
@@ -575,12 +582,18 @@ public final class FloorMemory {
                         continue;
                     }
                     case '<' -> {
-                        terrain[id] = FloorTile.STAIR_UP;
+                        if (terrain[id] != FloorTile.STAIR_UP) {
+                            terrain[id] = FloorTile.STAIR_UP;
+                            featureChangeEpoch++;
+                        }
                         rememberedItem[id] = false;
                         continue;
                     }
                     case '>' -> {
-                        terrain[id] = FloorTile.STAIR_DOWN;
+                        if (terrain[id] != FloorTile.STAIR_DOWN) {
+                            terrain[id] = FloorTile.STAIR_DOWN;
+                            featureChangeEpoch++;
+                        }
                         rememberedItem[id] = false;
                         continue;
                     }
@@ -598,7 +611,10 @@ public final class FloorMemory {
                         // '*' is either a treasure vein (MAGMA_K/QUARTZ_K) or an unknown item/gold on floor.
                         byte prev = terrain[id];
                         if (prev == FloorTile.FLOOR || FloorTile.isPersistentFeature(prev)) {
-                            if (!halluc) rememberedItem[id] = true;
+                            if (!halluc && !rememberedItem[id]) {
+                                rememberedItem[id] = true;
+                                featureChangeEpoch++;
+                            }
                         } else {
                             terrain[id] = FloorTile.VEIN;
                             rememberedItem[id] = false;
@@ -607,9 +623,13 @@ public final class FloorMemory {
                     }
                     default -> {
                         if (depth == 0 && ch >= '1' && ch <= '8') {
-                            terrain[id] = (ch == '8')
+                            byte st = (ch == '8')
                                     ? FloorTile.SHOP_HOME
                                     : (byte) (FloorTile.SHOP_1 + (ch - '1'));
+                            if (terrain[id] != st) {
+                                terrain[id] = st;
+                                featureChangeEpoch++;
+                            }
                             rememberedItem[id] = false;
                             continue;
                         }
@@ -624,6 +644,7 @@ public final class FloorMemory {
 
                 if (isMonster) {
                     monsterSeenStamp[id] = updateStamp;
+                    visibleMonsterCount++;
                     byte prev = terrain[id];
                     if (prev == FloorTile.UNKNOWN || prev == FloorTile.DOOR_CLOSED) {
                         terrain[id] = FloorTile.FLOOR;
@@ -633,8 +654,9 @@ public final class FloorMemory {
                     if (!FloorTile.isPersistentFeature(prev)) {
                         terrain[id] = FloorTile.FLOOR;
                     }
-                    if (!halluc) {
+                    if (!halluc && !rememberedItem[id]) {
                         rememberedItem[id] = true;
+                        featureChangeEpoch++;
                     }
                 } else {
                     // Fallback for any unexpected non-blank symbol: keep persistent terrain or mark floor.
@@ -648,7 +670,10 @@ public final class FloorMemory {
     }
 
     private void markSeen(int gx, int gy, int id, int turn) {
-        everSeen[id] = true;
+        if (!everSeen[id]) {
+            everSeen[id] = true;
+            exploredTileCount++;
+        }
         lastSeenTurn[id] = turn;
         if (gx < minKnownX) minKnownX = gx;
         if (gx > maxKnownX) maxKnownX = gx;
@@ -1555,6 +1580,21 @@ public final class FloorMemory {
         return totalSearchesOnFloor;
     }
 
+    /** O(1) count of {@code everSeen} tiles on the current floor (no BFS required). */
+    public int exploredTileCount() {
+        return exploredTileCount;
+    }
+
+    /** O(1) count of visible monster glyphs observed in the most recent viewport update. */
+    public int visibleMonsterCount() {
+        return visibleMonsterCount;
+    }
+
+    /** Monotonic counter incremented whenever a new stair, town store, or remembered item enters memory. */
+    public int featureChangeEpoch() {
+        return featureChangeEpoch;
+    }
+
     public byte terrainAt(int gx, int gy) {
         return inCanvas(gx, gy) ? terrain[idx(gx, gy)] : FloorTile.UNKNOWN;
     }
@@ -1577,6 +1617,39 @@ public final class FloorMemory {
 
     public int searchCountAt(int gx, int gy) {
         return inCanvas(gx, gy) ? searchCount[idx(gx, gy)] : 0;
+    }
+
+    private static final int[] EMPTY_INTS = new int[0];
+
+    /** Packs a global canvas coordinate {@code (gx, gy)} into a single int for compact tracking. */
+    public static int packPos(int gx, int gy) {
+        return (gy << 10) | (gx & 0x3FF);
+    }
+
+    /** Returns packed {@code (gy << 10) | gx} coordinates of all currently remembered non-ignored floor items. */
+    public int[] rememberedLootPacked() {
+        if (minKnownX > maxKnownX) return EMPTY_INTS;
+        int count = 0;
+        for (int y = minKnownY; y <= maxKnownY; y++) {
+            int row = y * CANVAS_WID;
+            for (int x = minKnownX; x <= maxKnownX; x++) {
+                int id = row + x;
+                if (rememberedItem[id] && !ignoredLoot[id]) count++;
+            }
+        }
+        if (count == 0) return EMPTY_INTS;
+        int[] out = new int[count];
+        int k = 0;
+        for (int y = minKnownY; y <= maxKnownY; y++) {
+            int row = y * CANVAS_WID;
+            for (int x = minKnownX; x <= maxKnownX; x++) {
+                int id = row + x;
+                if (rememberedItem[id] && !ignoredLoot[id]) {
+                    out[k++] = packPos(x, y);
+                }
+            }
+        }
+        return out;
     }
 
     public boolean rememberedItemAt(int gx, int gy) {

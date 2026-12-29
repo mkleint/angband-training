@@ -54,7 +54,23 @@ public record PackInfo(
         boolean halluc,
         boolean stun,
         boolean cut,
-        boolean paralyzed) {
+        boolean paralyzed,
+        int healItems,
+        boolean hasHealSpell,
+        int curePoisonItems,
+        boolean hasCurePoisonSpell,
+        int phaseItems,
+        int teleportItems,
+        boolean hasEscapeSpell,
+        int recallItems,
+        boolean hasRecallSpell,
+        int sellableItems,
+        int totalPackWeightTenths,
+        boolean isRecalling,
+        boolean lfKnown,
+        float lfDanger,
+        float lfStuff,
+        float sidebarAc) {
 
     private static final long NO_FUEL_MASK = 1L << GearProps.flagIndex("NO_FUEL");
 
@@ -91,9 +107,16 @@ public record PackInfo(
 
         boolean hasFoodSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_REMOVE_HUNGER);
         boolean canCastFoodSpellNow = InvenProps.hasSpellCap(nowSpellMask, InvenProps.SP_REMOVE_HUNGER);
+        boolean hasHealSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_HEAL_LIGHT)
+                || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_HEAL_BIG);
         boolean canCastHealSpellNow = InvenProps.hasSpellCap(nowSpellMask, InvenProps.SP_HEAL_LIGHT)
                 || InvenProps.hasSpellCap(nowSpellMask, InvenProps.SP_HEAL_BIG);
+        boolean hasCurePoisonSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_CURE_POISON);
         boolean canCastCurePoisonNow = InvenProps.hasSpellCap(nowSpellMask, InvenProps.SP_CURE_POISON);
+        boolean hasEscapeSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_PHASE_DOOR)
+                || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_TELEPORT)
+                || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_TELEPORT_LEVEL);
+        boolean hasRecallSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_RECALL);
 
         GearItem[] eq = gc.parseEquipment(s);
         GearItem light = eq[GearProps.EQ_LIGHT];
@@ -127,6 +150,13 @@ public record PackInfo(
         int foodItems = 0;
         int packTorches = 0;
         int packOil = 0;
+        int healItems = 0;
+        int curePoisonItems = 0;
+        int phaseItems = 0;
+        int teleportItems = 0;
+        int recallItems = 0;
+        int sellableItems = 0;
+        int totalPackWeightTenths = 0;
         boolean hasHealItem = false;
         boolean hasCurePoisonItem = false;
         boolean hasCureBlindItem = false;
@@ -139,6 +169,7 @@ public record PackInfo(
 
         for (InvenItem it : pack) {
             if (!it.present) continue;
+            totalPackWeightTenths += Math.max(0, Math.round(it.unitWeightLb * it.stackCount * 10f));
             if (!it.def.isHarmful()) {
                 if (it.def.hasCap(InvenProps.CAP_FOOD_HI) || it.def.hasCap(InvenProps.CAP_FOOD_LO)) {
                     foodItems += it.stackCount;
@@ -149,8 +180,23 @@ public record PackInfo(
                 if (it.itemId == ic.idFlaskOil) {
                     packOil += it.stackCount;
                 }
-                if (it.def.hasCap(InvenProps.CAP_HEAL)) hasHealItem = true;
-                if (it.def.hasCap(InvenProps.CAP_CURE_POISON)) hasCurePoisonItem = true;
+                if (it.def.hasCap(InvenProps.CAP_HEAL)) {
+                    hasHealItem = true;
+                    healItems += it.stackCount;
+                }
+                if (it.def.hasCap(InvenProps.CAP_CURE_POISON)) {
+                    hasCurePoisonItem = true;
+                    curePoisonItems += it.stackCount;
+                }
+                if (it.def.hasCap(InvenProps.CAP_PHASE_DOOR)) {
+                    phaseItems += it.stackCount;
+                }
+                if (it.def.hasCap(InvenProps.CAP_TELEPORT) || it.def.hasCap(InvenProps.CAP_TELEPORT_LEVEL)) {
+                    teleportItems += it.stackCount;
+                }
+                if (it.def.hasCap(InvenProps.CAP_RECALL)) {
+                    recallItems += it.stackCount;
+                }
                 if (it.def.hasCap(InvenProps.CAP_CURE_BLIND)) hasCureBlindItem = true;
                 if (it.def.hasCap(InvenProps.CAP_CURE_CONF)) {
                     hasCureConfItem = true;
@@ -179,10 +225,15 @@ public record PackInfo(
                     && (it.def.hasCap(InvenProps.CAP_FOOD_HI) || it.def.hasCap(InvenProps.CAP_FOOD_LO));
 
             if (!isNeededFuel && !isGoodFood) {
+                boolean anyStoreBuys = false;
                 for (int st = 0; st < StoreScreen.NUM_STORES; st++) {
                     if (StoreScreen.storeBuysType(st, tval)) {
                         sellableStoreMask |= (1 << st);
+                        anyStoreBuys = true;
                     }
+                }
+                if (anyStoreBuys) {
+                    sellableItems++;
                 }
                 if (StoreScreen.storeBuysType(StoreScreen.STORE_GENERAL, tval)) {
                     generalClutter = true;
@@ -255,6 +306,22 @@ public record PackInfo(
                 st[StatusParser.IDX_HALLUC] > 0f,
                 st[StatusParser.IDX_STUN] > 0f,
                 st[StatusParser.IDX_CUT] > 0f,
-                st[StatusParser.IDX_PARALYZED] > 0f);
+                st[StatusParser.IDX_PARALYZED] > 0f,
+                healItems,
+                hasHealSpell,
+                curePoisonItems,
+                hasCurePoisonSpell,
+                phaseItems,
+                teleportItems,
+                hasEscapeSpell,
+                recallItems,
+                hasRecallSpell,
+                sellableItems,
+                totalPackWeightTenths,
+                st[StatusParser.IDX_RECALL] > 0f,
+                st[StatusParser.IDX_LF_KNOWN] > 0f,
+                st[StatusParser.IDX_LF_DANGER],
+                st[StatusParser.IDX_LF_STUFF],
+                st[StatusParser.IDX_AC] * 100f);
     }
 }

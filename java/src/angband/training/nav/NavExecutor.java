@@ -23,6 +23,11 @@ import java.util.regex.Pattern;
 public final class NavExecutor {
 
     public static final int UNSTICK_BURST_STEPS = 12;
+    public static final int LEARNED_EXPLORE_REPLAN_STEPS = 8;
+    public static final int LEARNED_SEARCH_REPLAN_STEPS = 4;
+    public static final int LEARNED_GOAL_MAX_STEPS = 60;
+    public static final int LEARNED_LOOT_MAX_STEPS = 40;
+    public static final int LEARNED_SHOP_MAX_STEPS = 50;
     public static final int UNSEEN_THREAT_COOLDOWN = 3;
     public static final int REPEAT_INTERRUPT_COOLDOWN = 4;
     public static final int REPEAT_INTERRUPT_WINDOW = 12;
@@ -91,6 +96,8 @@ public final class NavExecutor {
     private GridPos activeExploreTarget = null;
     private boolean storeEnteredSinceLastStep = false;
     private int unstickBurstRemaining = 0;
+    private int activeSkillSteps = 0;
+    private int lastLearnedLegalBits = 0;
     private int tacticalCooldown = 0;
 
     // Anti-stall guards (floor-scoped)
@@ -144,6 +151,8 @@ public final class NavExecutor {
         activeExploreTarget = null;
         storeEnteredSinceLastStep = false;
         unstickBurstRemaining = 0;
+        activeSkillSteps = 0;
+        lastLearnedLegalBits = 0;
         failedMoveCell = null;
         failedMoveAttempts = 0;
         failedDoorCell = null;
@@ -346,6 +355,7 @@ public final class NavExecutor {
                 lootStep.isFound() ? lootStep.distance() : -1);
 
         NavSkill chosen;
+        int navLegalBits = navLegalMaskBits(legal);
         if (mode == NavMode.UNSTICK && unstickBurstRemaining > 0 && activeSkill != null && activeSkill.isNavigation()) {
             if (ctx.isLegal(activeSkill)) {
                 chosen = activeSkill;
@@ -355,11 +365,16 @@ public final class NavExecutor {
                 unstickBurstRemaining = 0;
                 chosen = NavSkill.TACTICAL;
             }
+        } else if (mode == NavMode.LEARNED && shouldContinueLearnedSkill(ctx, activeSkill, navLegalBits)) {
+            chosen = activeSkill;
+            activeSkillSteps++;
         } else {
             chosen = planner.choose(ctx);
             if (chosen == null || !ctx.isLegal(chosen)) {
                 chosen = NavSkill.TACTICAL;
             }
+            activeSkillSteps = 0;
+            lastLearnedLegalBits = navLegalBits;
             if (mode == NavMode.UNSTICK) {
                 if (chosen.isNavigation()) {
                     unstickBurstRemaining = UNSTICK_BURST_STEPS;
@@ -596,6 +611,59 @@ public final class NavExecutor {
         activeLootTarget = null;
         activeExploreTarget = null;
         unstickBurstRemaining = 0;
+        activeSkillSteps = 0;
+        lastLearnedLegalBits = 0;
+    }
+
+    private boolean shouldContinueLearnedSkill(NavContext ctx, NavSkill active, int navLegalBits) {
+        if (active == null || !active.isNavigation() || active == NavSkill.SAFE_REST) {
+            return false;
+        }
+        if (!ctx.isLegal(active)) {
+            return false;
+        }
+        int depth = ctx.snapshot().stat(Snapshot.DEPTH);
+        if (depth == 0) {
+            if (ctx.townActions() >= 100 && active != NavSkill.GOTO_DOWN_STAIRS) {
+                return false;
+            }
+            if (active == NavSkill.GOTO_DOWN_STAIRS && ctx.blockTownDive()) {
+                return false;
+            }
+            if (active.isTownShop()) {
+                int st = active.townStoreType();
+                if (ctx.isStoreVisited(st) || ctx.isStoreBlocked(st)) {
+                    return false;
+                }
+                return activeSkillSteps < LEARNED_SHOP_MAX_STEPS;
+            }
+        }
+        if (active == NavSkill.EXPLORE) {
+            boolean gainedNewOption = (navLegalBits & ~lastLearnedLegalBits) != 0;
+            return !gainedNewOption && activeSkillSteps < LEARNED_EXPLORE_REPLAN_STEPS;
+        }
+        if (active == NavSkill.SEARCH_DEAD_END) {
+            if (ctx.isLegal(NavSkill.EXPLORE) || ctx.isLegal(NavSkill.GOTO_DOWN_STAIRS)) {
+                return false;
+            }
+            return activeSkillSteps < LEARNED_SEARCH_REPLAN_STEPS;
+        }
+        if (active == NavSkill.FETCH_LOOT) {
+            return activeSkillSteps < LEARNED_LOOT_MAX_STEPS;
+        }
+        if (active == NavSkill.GOTO_DOWN_STAIRS && depth > 0
+                && (RuleNavPlanner.isOutOfFood(ctx.snapshot(), ctx.pack()) || RuleNavPlanner.isOutOfLight(ctx.pack()))) {
+            return false;
+        }
+        return activeSkillSteps < LEARNED_GOAL_MAX_STEPS;
+    }
+
+    private static int navLegalMaskBits(boolean[] legal) {
+        int bits = 0;
+        for (int i = 1; i < NavSkill.NUM_SKILLS && i < legal.length; i++) {
+            if (legal[i]) bits |= (1 << i);
+        }
+        return bits;
     }
 
     private void recordFrameState(int depth, int chartEpoch, int turn, int chp, GridPos playerPos) {
@@ -611,7 +679,7 @@ public final class NavExecutor {
     // Interrupt Predicates (package-private / public static for unit testing)
     // =========================================================================
 
-    static boolean hasUnseenThreatMessage(Snapshot sc) {
+    public static boolean hasUnseenThreatMessage(Snapshot sc) {
         String r0 = sc.row(0).toLowerCase(Locale.ROOT);
         if (r0.isBlank()) return false;
         for (String pat : UNSEEN_THREAT_MESSAGES) {
@@ -620,7 +688,7 @@ public final class NavExecutor {
         return false;
     }
 
-    static boolean needsAcuteSelfCareHandoff(Snapshot sc, PackInfo pack) {
+    public static boolean needsAcuteSelfCareHandoff(Snapshot sc, PackInfo pack) {
         // 1. Hunger: yield ONLY if carrying food or able to cast Remove Hunger right now.
         if (pack.hungryOrWorse() && (pack.foodItems() > 0 || pack.canCastFoodSpellNow())) {
             return true;
@@ -648,7 +716,7 @@ public final class NavExecutor {
         return false;
     }
 
-    static boolean isRestEligible(Snapshot sc, PackInfo pack) {
+    public static boolean isRestEligible(Snapshot sc, PackInfo pack) {
         int food = sc.stat(Snapshot.FOOD);
         if ((food > 0 && food < 2500) || pack.hungryOrWorse()) return false;
         if (pack.poisoned() || pack.cut()) return false;
@@ -666,7 +734,7 @@ public final class NavExecutor {
      * {@code @}. Uses exact {@code MONLIST} offsets when available (single-monster rows) and falls
      * back to checking adjacent map glyphs for multi-monster stacks or synthetic snapshots.
      */
-    static boolean hasAdjacentAggressiveTownEnemy(Snapshot sc, FloorMemory floor, GridPos playerPos) {
+    public static boolean hasAdjacentAggressiveTownEnemy(Snapshot sc, FloorMemory floor, GridPos playerPos) {
         if (playerPos == null) return false;
         int px = playerPos.x();
         int py = playerPos.y();

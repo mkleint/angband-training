@@ -2,7 +2,7 @@
 # Read this file first before scanning `data*/` or `runs/`.
 # Stable symlinks for active use live in `runs/champions/`.
 
-updated = "2026-12-28"
+updated = "2026-12-30"
 
 # ==============================================================================
 # 1. TRACE & SELF-PLAY DATASETS
@@ -50,6 +50,16 @@ path = "data-rl/iter-01"
 status = "exploratory"
 notes = "Early Phase 4B AWR/ReST self-play trial rolled out from base `bc-20261212-111551` before DAgger."
 
+[datasets.skill_hindsight_v1]
+path = "runs/skill-data-v1"
+status = "derived-readonly"
+format = "SKIL v1 (.skil.gz, 98-dim SkillFeatureEncoder + 15-skill legal mask)"
+source = "data/20261119-213357 (minLifeDepth=5, deathTail=50, horizon=200, stride=8)"
+size_mb = 458
+train_examples = 14_064_727
+val_examples = 1_094_115
+notes = "Borg-agnostic hindsight navigation skill supervision dataset extracted by SkillExampleExtractor."
+
 # ==============================================================================
 # 2. CHAMPION CHECKPOINTS (symlinked under `runs/champions/`)
 # ==============================================================================
@@ -96,7 +106,7 @@ role = "Verified Production StorePolicy (Module B)"
 metrics = "val_acc=86.93% (buy=84.8%, sell=91.9%, leave=83.8%)"
 
 # ==============================================================================
-# 3. ACTIVE CANDIDATES UNDER EVALUATION (2026-12-28)
+# 3. ACTIVE CANDIDATES UNDER EVALUATION (2026-12-28 .. 2026-12-30)
 # ==============================================================================
 
 [candidates.gear_20261228]
@@ -114,3 +124,10 @@ symlink = "runs/champions/candidate-inven"
 run_dir = "runs/inven-20261227-232349"
 role = "New Module C (InvenScorer / --auto-inven pack composition scorer)"
 eval_sweep = "runs/sweep-20261228-212708"
+
+[candidates.skill_20261229]
+run_dir = "runs/skill-20261229-201308"
+dataset = "runs/skill-data-v1"
+role = "Phase 3 Learned Navigation SkillPolicy (299k ResMLP, CPU inference in BcPlay)"
+metrics = "val_loss=0.4174, val_acc=83.10%, macro_acc=50.62% (12 ep, batch 4096, lr 2e-3; 3/5 sanity probes)"
+eval_sweep = "runs/sweep-nav-phase3-100"

@@ -9,11 +9,12 @@
 #   --gear-model PATH     GearScorer run dir, gear-NNNN.params, or 'none'
 #   --inven-model PATH    InvenScorer run dir, inven-NNNN.params, or 'none'
 #   --store-model PATH    StorePolicy run dir, store-NNNN.params, or 'none'
+#   --skill-model PATH    SkillPolicy run dir, skill-NNNN.params, 'auto', or 'none' (default: none)
 #
 # Sweep definition:
 #   --preset NAME         built-in grid: default | quick | temps | switches (default: default)
 #   --spec "LABEL:ARGS"   custom config (repeatable; overrides --preset when given).
-#                         In ARGS, @GEAR@, @INVEN@, and @STORE@ expand to model paths.
+#                         In ARGS, @GEAR@, @INVEN@, @STORE@, and @SKILL@ expand to model paths.
 #
 # Shared BcPlay options (applied before each spec's extra args; spec args override):
 #   --games N             games per config (default 50)
@@ -87,6 +88,7 @@ model=""
 gear_model="auto"
 inven_model="auto"
 store_model="auto"
+skill_model="none"
 preset="default"
 custom_specs=()
 games=50
@@ -112,6 +114,7 @@ while [[ $# -gt 0 ]]; do
         --gear-model) gear_model=$2; shift 2 ;;
         --inven-model) inven_model=$2; shift 2 ;;
         --store-model) store_model=$2; shift 2 ;;
+        --skill-model) skill_model=$2; shift 2 ;;
         --preset) preset=$2; shift 2 ;;
         --spec) custom_specs+=("$2"); shift 2 ;;
         --games) games=$2; shift 2 ;;
@@ -382,6 +385,10 @@ if [[ "$store_model" == "auto" ]]; then
     store_model=$(latest_model_dir store)
     [[ -z "$store_model" ]] && store_model="none"
 fi
+if [[ "$skill_model" == "auto" ]]; then
+    skill_model=$(latest_model_dir skill)
+    [[ -z "$skill_model" ]] && skill_model="none"
+fi
 
 inven_full_flags=""
 if [[ "$inven_model" != "none" ]]; then
@@ -489,9 +496,18 @@ for entry in "${specs[@]}"; do
         echo "skipping $label (requires --store-model, none available)"
         continue
     fi
+    if [[ "$raw_extra" == *"@SKILL@"* && "$skill_model" == "none" ]]; then
+        skill_model=$(latest_model_dir skill)
+        [[ -z "$skill_model" ]] && skill_model="none"
+    fi
+    if [[ "$raw_extra" == *"@SKILL@"* && "$skill_model" == "none" ]]; then
+        echo "skipping $label (requires --skill-model, none available)"
+        continue
+    fi
     expanded=${raw_extra//@GEAR@/$gear_model}
     expanded=${expanded//@INVEN@/$inven_model}
     expanded=${expanded//@STORE@/$store_model}
+    expanded=${expanded//@SKILL@/$skill_model}
     active_labels+=("$label")
     active_cmds+=("$expanded")
 done
@@ -506,6 +522,9 @@ echo "bc model     : $model"
 echo "gear model   : $gear_model"
 echo "inven model  : $inven_model"
 echo "store model  : $store_model"
+if [[ "$skill_model" != "none" ]]; then
+    echo "skill model  : $skill_model"
+fi
 echo "configs (${#active_labels[@]}) : ${active_labels[*]}"
 
 if [[ "$dry_run" -eq 1 ]]; then
@@ -525,6 +544,7 @@ mkdir -p "$out"
     echo "gear_model=$gear_model"
     echo "inven_model=$inven_model"
     echo "store_model=$store_model"
+    echo "skill_model=$skill_model"
     echo "preset=$preset"
     echo "configs=${active_labels[*]}"
     echo "games=$games parallel=$parallel seed=$seed fixed=$fixed device=$device"

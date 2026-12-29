@@ -35,7 +35,7 @@ public final class RuleNavPlanner implements NavPlanner {
     @Override
     public NavSkill choose(NavContext ctx) {
         return switch (mode) {
-            case OFF -> NavSkill.TACTICAL;
+            case OFF, LEARNED -> NavSkill.TACTICAL;
             case UNSTICK -> chooseUnstick(ctx);
             case RULE_HYBRID -> chooseRuleHybrid(ctx);
         };
@@ -217,13 +217,13 @@ public final class RuleNavPlanner implements NavPlanner {
         return NavSkill.TACTICAL;
     }
 
-    static boolean isOutOfFood(Snapshot sc, PackInfo pack) {
+    public static boolean isOutOfFood(Snapshot sc, PackInfo pack) {
         if (pack.foodItems() > 0 || pack.hasFoodSpell()) return false;
         int food = sc.stat(Snapshot.FOOD);
         return food < 5000;
     }
 
-    static boolean isOutOfLight(PackInfo pack) {
+    public static boolean isOutOfLight(PackInfo pack) {
         return !pack.isNecromancer() && !pack.permLight() && pack.totalLightTurns() < 400;
     }
 }
