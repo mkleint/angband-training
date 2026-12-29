@@ -20,6 +20,11 @@ import angband.training.inven.InvenFeatureEncoder.PackState;
 import angband.training.inven.InvenProps;
 import angband.training.items.ItemActions;
 import angband.training.items.ItemCatalog;
+import angband.training.nav.FloorMemory;
+import angband.training.nav.GridPos;
+import angband.training.nav.NavExecutor;
+import angband.training.nav.NavMode;
+import angband.training.nav.NavSkill;
 import angband.training.spells.SpellPanel;
 import angband.training.store.StoreController;
 import angband.training.store.StoreScreen;
@@ -125,6 +130,7 @@ public final class BcPlay {
                                      equilibrium (StoreController + drop guard + --auto-inven)
                   --auto-inven       with --inven-model, enable active dungeon pack pruning and floor pickup
                   --pickup-margin X  minimum InvenScorer marginal score for --auto-inven pickup (default 0.75)
+                  --nav-mode MODE    hybrid navigation mode: off, unstick, rule-hybrid (default off)
                   --seed S           (default 1)
                 """);
         System.exit(2);
@@ -138,6 +144,7 @@ public final class BcPlay {
         float wieldMargin = 0.75f, leaveBias = 0.0f, pickupMargin = 0.75f;
         String device = "mps";
         boolean fixed = false, autoStudy = true, autoWield = false, autoInven = false, rawWeights = false;
+        NavMode navMode = NavMode.OFF;
         long seed = 1;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -151,6 +158,7 @@ public final class BcPlay {
                 case "--auto-inven" -> autoInven = true;
                 case "--no-auto-inven" -> autoInven = false;
                 case "--pickup-margin" -> pickupMargin = Float.parseFloat(args[++i]);
+                case "--nav-mode" -> navMode = NavMode.parse(args[++i]);
                 case "--games" -> games = Integer.parseInt(args[++i]);
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
@@ -187,9 +195,10 @@ public final class BcPlay {
             if (storeCtrl != null) System.out.printf("store model %s on %s (leave-bias=%.2f%s)%n",
                     storeModelPath, storeCtrl.device(), leaveBias,
                     storeCtrl.policy().wasWidenedFromLegacyV1() ? ", widened legacy v1" : "");
+            if (navMode != NavMode.OFF) System.out.printf("nav mode %s%n", navMode.cliName());
             new BcPlay(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
                     angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
-                    recordScreens, fixed, autoStudy, seed, null).run();
+                    recordScreens, fixed, autoStudy, seed, null, navMode).run();
         }
     }
 
@@ -276,6 +285,7 @@ public final class BcPlay {
     private final long seed;
     private final DaggerConfig dagger;
     private final DaggerStats daggerStats;
+    private final NavMode navMode;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
@@ -285,6 +295,16 @@ public final class BcPlay {
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
             int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger) {
+        this(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
+                angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
+                recordScreens, fixed, autoStudy, seed, dagger, NavMode.OFF);
+    }
+
+    private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
+            InvenEvaluator inven, boolean autoInven, float pickupMargin,
+            StoreController storeCtrl, float leaveBias, Path angband, Path out,
+            int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
+            int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger, NavMode navMode) {
         this.model = model;
         this.policy = (BcPolicyV2) model.getBlock();
         this.gear = gear;
@@ -310,6 +330,7 @@ public final class BcPlay {
         this.seed = seed;
         this.dagger = dagger;
         this.daggerStats = dagger != null ? new DaggerStats() : null;
+        this.navMode = navMode != null ? navMode : NavMode.OFF;
     }
 
     /** Deterministic per-game 64-bit seed (SplitMix64) so game N is paired across configs regardless of slot scheduling. */
@@ -329,6 +350,9 @@ public final class BcPlay {
         final AngbandEnv env;
         final ObservationEncoder.StepState stepState = new ObservationEncoder.StepState();
         final TraceWriter writer;
+        final FloorMemory floorMemory;
+        final NavExecutor navExecutor;
+        NavExecutor.Decision pendingNav;
         long life = -1;
         boolean inDanger;
         Game game;
@@ -355,6 +379,8 @@ public final class BcPlay {
             writer = dagger != null
                     ? new TraceWriter(dagger.traceDir().resolve(String.format("worker-%02d.btr.zst", i)))
                     : null;
+            floorMemory = navMode != NavMode.OFF ? new FloorMemory() : null;
+            navExecutor = navMode != NavMode.OFF ? new NavExecutor(navMode) : null;
         }
 
         void resetBurstState() {
@@ -470,6 +496,10 @@ public final class BcPlay {
                 for (Slot s : slots) {
                     if (s.game != null && s.game.outcome != null) {
                         if (dagger != null) flushBurst(s);
+                        if (s.navExecutor != null) {
+                            s.game.navInterrupts = s.navExecutor.interruptCount();
+                            s.game.navBlocked = s.navExecutor.blockedCount();
+                        }
                         s.game.finish();
                         synchronized (finished) {
                             finished.add(s.game);
@@ -478,6 +508,7 @@ public final class BcPlay {
                         csv.flush();
                         System.out.println(s.game.summaryLine());
                         s.game = null;
+                        s.pendingNav = null;
                     }
                 }
                 List<Slot> idle = new ArrayList<>();
@@ -557,8 +588,55 @@ public final class BcPlay {
             s.reset = true;
             s.stepState.reset();
             s.resetBurstState();
+            s.pendingNav = null;
+            if (navMode != NavMode.OFF) {
+                s.floorMemory.reset();
+                s.navExecutor.reset();
+                updateNavState(s);
+            }
         } catch (IOException e) {
             throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * Queries the exact C panel offset, updates {@link FloorMemory}, and evaluates {@link NavExecutor}
+     * on the worker thread so the GPU batch loop never blocks on panel queries or BFS.
+     */
+    private void updateNavState(Slot s) {
+        Game g = s.game;
+        if (navMode == NavMode.OFF || g == null || g.outcome != null || s.screen == null || s.screen.isDead()) {
+            s.pendingNav = null;
+            return;
+        }
+        try {
+            AngbandEnv.PanelOffset panel = s.env.queryPanel();
+            s.floorMemory.update(s.screen, panel);
+            if (g.droppedOnCurrentTile && s.floorMemory.hasPlayerPos()) {
+                s.floorMemory.ignoreLoot(s.floorMemory.playerPos());
+                g.droppedOnCurrentTile = false;
+            }
+            int depth = s.screen.stat(Snapshot.DEPTH);
+            boolean blockDive = (storeCtrl != null || inven != null)
+                    && depth == 0 && g.townActions < 80 && s.screen.stat(Snapshot.AU) >= 6
+                    && needsTownSuppliesBeforeDive(s.screen);
+            int blockedStoresMask = g.blockedTownStoresMask(s.screen, s.floorMemory, blockDive);
+            s.pendingNav = s.navExecutor.decide(
+                    s.screen,
+                    s.floorMemory,
+                    g.townMemory,
+                    g.charContext(s.screen),
+                    g.actions,
+                    g.townActions,
+                    g.frozen,
+                    s.isOscillating(),
+                    autoInven,
+                    blockDive,
+                    blockedStoresMask);
+        } catch (IOException e) {
+            s.pendingNav = null;
+            g.outcome = "crashed";
+            g.cause = e.getMessage();
         }
     }
 
@@ -574,7 +652,8 @@ public final class BcPlay {
         ItemActions.Available[] avail = new ItemActions.Available[p];
         int[][] prefix = new int[p][maxLen];
         for (int i = 0; i < p; i++) {
-            done[i] = slots[i].game == null || (dagger != null && slots[i].burstRemaining > 0);
+            done[i] = slots[i].game == null || slots[i].pendingNav != null
+                    || (dagger != null && slots[i].burstRemaining > 0);
             if (!done[i]) avail[i] = ItemActions.available(slots[i].screen);
         }
         for (int k = 0; k < maxLen; k++) {
@@ -691,6 +770,7 @@ public final class BcPlay {
                 g.cause = e.getMessage();
             }
             s.stepState.update(preScreen);
+            updateNavState(s);
             return;
         }
         if (dagger != null && !s.screen.isDead()) {
@@ -848,9 +928,51 @@ public final class BcPlay {
                 }
             }
         }
+        if (s.pendingNav != null && !s.screen.isDead()) {
+            NavExecutor.Decision nav = s.pendingNav;
+            s.pendingNav = null;
+            int[] navKeys = nav.keys();
+            String describedNav = ActionCodec.describe(navKeys);
+            synchronized (actionCounts) {
+                actionCounts.merge(describedNav, 1, Integer::sum);
+            }
+            g.navActions++;
+            g.navSkillCounts[nav.skill().ordinal()]++;
+            s.clearRecentMoves();
+            g.before(s.screen, "[nav:" + nav.skill().cliName() + "] " + describedNav);
+            try {
+                send(s, g, navKeys);
+                g.after(s.screen);
+                if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
+                    s.screen = s.env.step(Keys.ESCAPE);
+                    g.escapes++;
+                    g.unchanged = 0;
+                }
+                if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
+                if (autoStudy && !s.screen.isDead()) study(s);
+                if (autoInven && !s.screen.isDead()) autoPickup(s);
+                if (autoWield && !s.screen.isDead()) autoWield(s);
+                if (autoInven && !s.screen.isDead()) autoPrunePack(s);
+            } catch (IOException e) {
+                g.outcome = "crashed";
+                g.cause = e.getMessage();
+                return;
+            }
+            s.stepState.update(preScreen);
+            updateOutcome(s, g);
+            updateNavState(s);
+            return;
+        }
         if (action.length == 0) {
             s.stepState.update(preScreen);
+            updateNavState(s);
             return;
+        }
+        if (navMode != NavMode.OFF) {
+            g.tacticalActions++;
+            if (dagger == null) {
+                s.recordStudentMove(action);
+            }
         }
         String described = ActionCodec.describe(action);
         synchronized (actionCounts) {
@@ -925,6 +1047,7 @@ public final class BcPlay {
         }
         s.stepState.update(preScreen);
         updateOutcome(s, g);
+        updateNavState(s);
     }
 
     private void updateOutcome(Slot s, Game g) {
@@ -1055,7 +1178,7 @@ public final class BcPlay {
         return futileMsgs >= 2 || tunnelCmds >= 6 || (tunnelCmds >= 4 && tunnelCmds * 3 >= buf.size());
     }
 
-    static boolean isHome(Snapshot s) {
+    public static boolean isHome(Snapshot s) {
         for (int y = 0; y < 5; y++) {
             String row = s.row(y);
             if (row.contains("Your Home") || row.contains("Home Inventory")) return true;
@@ -1510,7 +1633,7 @@ public final class BcPlay {
     }
 
     /** True if {@link Snapshot#MONLIST} reports any visible monster (or hallucination). */
-    static boolean hasVisibleMonsters(Snapshot s) {
+    public static boolean hasVisibleMonsters(Snapshot s) {
         String row0 = s.panelRow(Snapshot.MONLIST, 0).strip();
         return !row0.isEmpty() && !row0.startsWith("You can see no monsters");
     }
@@ -1947,6 +2070,7 @@ public final class BcPlay {
         GearCatalog gc = GearCatalog.get();
         g.storeVisits++;
         int firstStoreType = StoreScreen.parseStoreType(sc);
+        int goldBeforeVisit = sc.stat(Snapshot.AU);
         if (firstStoreType == StoreScreen.STORE_GENERAL) {
             g.generalStoreVisitsThisTown++;
         }
@@ -2027,6 +2151,9 @@ public final class BcPlay {
         s.screen = sc;
         g.observe(sc);
         g.markStoreExited(sc);
+        if (s.navExecutor != null && firstStoreType >= 0) {
+            s.navExecutor.onStoreVisited(firstStoreType, goldBeforeVisit, sc.stat(Snapshot.AU), g.actions);
+        }
     }
 
     // --- Module C (InvenEvaluator): Passive drop guard + Active pack equilibrium (prune & pickup) ---
@@ -2493,7 +2620,7 @@ public final class BcPlay {
     private static final Pattern FLOOR_SINGLE_MSG = Pattern.compile("You (see|have no room for) ([^.]+)\\.");
 
     /** True if Row 0 shows Angband's multi-item floor overlay ("You see: " / "You have no room for the following objects: "). */
-    static boolean isFloorListOverlay(Snapshot sc) {
+    public static boolean isFloorListOverlay(Snapshot sc) {
         String r0 = sc.row(0).strip();
         return r0.startsWith("You see:") || r0.startsWith("You have no room for the following objects");
     }
@@ -2834,7 +2961,7 @@ public final class BcPlay {
      * spell) OR 0 light fuel turns (not Necromancer, no permanent/artifact light, and 0 matching
      * fuel in pack). Used by {@link Game#blockTownDive}.
      */
-    static boolean needsTownSuppliesBeforeDive(Snapshot s) {
+    public static boolean needsTownSuppliesBeforeDive(Snapshot s) {
         InvenCatalog ic = InvenCatalog.get();
         GearCatalog gc = GearCatalog.get();
         List<InvenItem> pack = ic.parsePack(s);
@@ -3220,6 +3347,9 @@ public final class BcPlay {
         final AutoWieldState autoWieldState = new AutoWieldState();
         final ArrayDeque<String> autoWieldLog = new ArrayDeque<>();
         int storeVisits, storeBuys, storeSells;
+        int navActions, tacticalActions, navInterrupts, navBlocked;
+        final int[] navSkillCounts = new int[NavSkill.NUM_SKILLS];
+        boolean droppedOnCurrentTile;
         final float[] lastSidebarStats = new float[5];
         boolean hasSidebarStats;
         int exitedStoreTurn = Integer.MIN_VALUE, exitedStoreGold = Integer.MIN_VALUE, exitedStoreInvenHash = 0;
@@ -3415,6 +3545,36 @@ public final class BcPlay {
             int py = pos != null ? pos[1] : -1;
             recentlyDroppedItems.add(new DroppedEntry(
                     s.stat(Snapshot.DEPTH), px, py, itemId, normalizeItemDesc(rawDesc), actions));
+            droppedOnCurrentTile = true;
+        }
+
+        int blockedTownStoresMask(Snapshot s, FloorMemory floor, boolean blockDive) {
+            if (s.stat(Snapshot.DEPTH) != 0) {
+                if (!recentStoreDoors.isEmpty()) recentStoreDoors.clear();
+                return 0;
+            }
+            if (recentStoreDoors.isEmpty()) return 0;
+            if (s.stat(Snapshot.AU) != storeCooldownGold || s.stat(Snapshot.LEV) != storeCooldownLevel) {
+                recentStoreDoors.clear();
+                return 0;
+            }
+            recentStoreDoors.values().removeIf(a -> actions - a >= 120);
+            if (blockDive && generalStoreVisitsThisTown < 2 && !recentStoreDoors.isEmpty()) {
+                recentStoreDoors.clear();
+                return 0;
+            }
+            int mask = 0;
+            for (int st = 0; st < StoreScreen.NUM_STORES; st++) {
+                GridPos pos = floor.findTownStorePos(st);
+                if (pos != null) {
+                    int screenX = FloorMemory.COL_MAP + (pos.x() - floor.panelX());
+                    int screenY = FloorMemory.ROW_MAP + (pos.y() - floor.panelY());
+                    if (recentStoreDoors.containsKey(screenY * 100 + screenX)) {
+                        mask |= (1 << st);
+                    }
+                }
+            }
+            return mask;
         }
 
         /**
@@ -3695,6 +3855,35 @@ public final class BcPlay {
             sb.append(String.format("store-ctrl: visits %,d, buys %,d, sells %,d%n",
                     g.stream().mapToLong(x -> x.storeVisits).sum(), g.stream().mapToLong(x -> x.storeBuys).sum(),
                     g.stream().mapToLong(x -> x.storeSells).sum()));
+        }
+        if (navMode != NavMode.OFF) {
+            long navTot = g.stream().mapToLong(x -> x.navActions).sum();
+            long tacTot = g.stream().mapToLong(x -> x.tacticalActions).sum();
+            long navDecTot = Math.max(1L, navTot + tacTot);
+            long navInt = g.stream().mapToLong(x -> x.navInterrupts).sum();
+            long navBlk = g.stream().mapToLong(x -> x.navBlocked).sum();
+            sb.append(String.format("navigation (%s): nav %,d (%.1f%%), tactical %,d (%.1f%%), interrupts %,d, blocked %,d%n",
+                    navMode.cliName(), navTot, 100.0 * navTot / navDecTot,
+                    tacTot, 100.0 * tacTot / navDecTot, navInt, navBlk));
+            long[] skillTotals = new long[NavSkill.NUM_SKILLS];
+            for (Game x : g) {
+                for (int k = 0; k < NavSkill.NUM_SKILLS; k++) {
+                    skillTotals[k] += x.navSkillCounts[k];
+                }
+            }
+            StringBuilder skLine = new StringBuilder("  nav skills:");
+            boolean anySk = false;
+            for (NavSkill sk : NavSkill.values()) {
+                long cnt = skillTotals[sk.ordinal()];
+                if (cnt > 0) {
+                    skLine.append(String.format("%s %s %,d (%.1f%%)",
+                            anySk ? "," : "", sk.name(), cnt, 100.0 * cnt / Math.max(1L, navTot)));
+                    anySk = true;
+                }
+            }
+            if (anySk) {
+                sb.append(skLine).append('\n');
+            }
         }
         Map<String, Integer> causes = new HashMap<>();
         List<DeathInventoryDiag> starvDiags = new ArrayList<>();

@@ -1,0 +1,734 @@
+package angband.training.nav;
+
+import angband.training.Keys;
+import angband.training.Snapshot;
+import angband.training.bc.BcPlay;
+import angband.training.gear.GearCatalog.CharContext;
+import angband.training.items.ItemActions;
+import angband.training.store.StoreScreen;
+import angband.training.store.TownMemory;
+
+import java.util.Arrays;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Stateful per-game macro-skill executor with 1-tick deterministic panic interrupts and anti-stall
+ * guards.
+ *
+ * <p>Returns {@code null} whenever {@code BcPolicyV2} should handle the frame as {@code TACTICAL},
+ * or a {@link Decision} containing the chosen {@link NavSkill} and deterministic keypress sequence.
+ */
+public final class NavExecutor {
+
+    public static final int UNSTICK_BURST_STEPS = 12;
+    public static final int UNSEEN_THREAT_COOLDOWN = 3;
+    public static final int REPEAT_INTERRUPT_COOLDOWN = 4;
+    public static final int REPEAT_INTERRUPT_WINDOW = 12;
+    public static final int MAX_MOVE_FAILS = 2;
+    public static final int MAX_DOOR_FAILS = 6;
+    /** 15 player turns = 150 Angband game-turn units (10 units per normal-speed turn). */
+    public static final int REST_COOLDOWN_TURNS = 150;
+    public static final int REST_COOLDOWN_ACTIONS = 10;
+    public static final int MAX_SEARCHES_PER_TILE = 2;
+    public static final int MAX_SEARCHES_PER_FLOOR = 20;
+
+    /** Aggressive town enemies that trigger immediate 1-tick handoff when adjacent (Chebyshev <= 1). */
+    private static final String[] AGGRESSIVE_TOWN_ENEMIES = {
+            "fang",
+            "grip",
+            "cutpurse",
+            "soldier",
+            "acolyte",
+            "apprentice",
+            "squint-eyed rogue",
+            "filthy street urchin",
+            "battle-scarred veteran",
+            "mean-looking mercenar",
+            "wild cat",
+            "scrawny cat",
+            "scruffy little dog",
+            "bullroarer"
+    };
+
+    /** Row-0 combat / invisible-entity hit or bump messages that trigger unseen-threat interrupt. */
+    private static final String[] UNSEEN_THREAT_MESSAGES = {
+            "hits you",
+            "bites you",
+            "touches you",
+            "stings you",
+            "claws you",
+            "breathes",
+            "gazes",
+            "beneath your feet",
+            "feel something",
+            "misses you"
+    };
+
+    /** Matches Angband MONLIST single-monster location suffix: e.g. "1 N 0 E". */
+    private static final Pattern MONLIST_LOC = Pattern.compile("(\\d+)\\s+[NS]\\s+(\\d+)\\s+[EW]\\s*$");
+
+    /** Deterministic navigation decision returned when navigation handles the frame. */
+    public record Decision(NavSkill skill, int[] keys, NavStep step) {}
+
+    private final NavMode mode;
+    private final NavPlanner planner;
+
+    // Cross-step tracking
+    private boolean hasPrevState = false;
+    private int prevDepth = Integer.MIN_VALUE;
+    private int prevChartEpoch = -1;
+    private int prevTurn = Integer.MIN_VALUE;
+    private int prevChp = Integer.MIN_VALUE;
+    private GridPos prevPlayerPos = null;
+
+    // Active macro-skill & burst state
+    private NavSkill activeSkill = null;
+    private NavStep lastEmittedStep = null;
+    private GridPos lastEmittedAdjCell = null;
+    private GridPos activeLootTarget = null;
+    private GridPos activeExploreTarget = null;
+    private boolean storeEnteredSinceLastStep = false;
+    private int unstickBurstRemaining = 0;
+    private int tacticalCooldown = 0;
+
+    // Anti-stall guards (floor-scoped)
+    private GridPos failedMoveCell = null;
+    private int failedMoveAttempts = 0;
+    private GridPos failedDoorCell = null;
+    private int failedDoorAttempts = 0;
+    private int stairFailCount = 0;
+    private int lastRestTurn = Integer.MIN_VALUE;
+    private int lastRestAction = Integer.MIN_VALUE;
+    private GridPos lastInterruptPos = null;
+    private int lastInterruptAction = Integer.MIN_VALUE;
+
+    // Town shopping trip tracking (reset when depth > 0)
+    private int visitedStoresThisTripMask = 0;
+    private final int[] storeVisitsThisTrip = new int[StoreScreen.NUM_STORES];
+
+    // Per-game telemetry counters
+    private int interruptCount = 0;
+    private int blockedCount = 0;
+
+    public NavExecutor(NavMode mode) {
+        this(mode, new RuleNavPlanner(mode));
+    }
+
+    public NavExecutor(NavMode mode, NavPlanner planner) {
+        this.mode = mode;
+        this.planner = planner;
+    }
+
+    public void reset() {
+        hasPrevState = false;
+        prevDepth = Integer.MIN_VALUE;
+        prevChartEpoch = -1;
+        prevTurn = Integer.MIN_VALUE;
+        prevChp = Integer.MIN_VALUE;
+        prevPlayerPos = null;
+        clearFloorState();
+        visitedStoresThisTripMask = 0;
+        Arrays.fill(storeVisitsThisTrip, 0);
+        tacticalCooldown = 0;
+        interruptCount = 0;
+        blockedCount = 0;
+    }
+
+    private void clearFloorState() {
+        activeSkill = null;
+        lastEmittedStep = null;
+        lastEmittedAdjCell = null;
+        activeLootTarget = null;
+        activeExploreTarget = null;
+        storeEnteredSinceLastStep = false;
+        unstickBurstRemaining = 0;
+        failedMoveCell = null;
+        failedMoveAttempts = 0;
+        failedDoorCell = null;
+        failedDoorAttempts = 0;
+        stairFailCount = 0;
+        lastRestTurn = Integer.MIN_VALUE;
+        lastRestAction = Integer.MIN_VALUE;
+        lastInterruptPos = null;
+        lastInterruptAction = Integer.MIN_VALUE;
+    }
+
+    /** Called by {@code BcPlay.handleStore} when a store visit completes. */
+    public void onStoreVisited(int storeType, int goldBefore, int goldAfter, int actions) {
+        storeEnteredSinceLastStep = true;
+        if (storeType < 0 || storeType >= StoreScreen.NUM_STORES) return;
+        visitedStoresThisTripMask |= (1 << storeType);
+        storeVisitsThisTrip[storeType]++;
+        // Cancel active town-shop skill since we reached and finished the store.
+        if (activeSkill != null && activeSkill.townStoreType() == storeType) {
+            activeSkill = null;
+            unstickBurstRemaining = 0;
+        }
+        // If gold increased from selling, allow revisiting General / Bookseller / Alchemy / Magic once to spend proceeds.
+        if (goldAfter > goldBefore) {
+            int[] spendStores = {
+                    StoreScreen.STORE_GENERAL,
+                    StoreScreen.STORE_BOOK,
+                    StoreScreen.STORE_ALCHEMY,
+                    StoreScreen.STORE_MAGIC
+            };
+            for (int st : spendStores) {
+                if (st != storeType && storeVisitsThisTrip[st] < 2) {
+                    visitedStoresThisTripMask &= ~(1 << st);
+                }
+            }
+        }
+    }
+
+    public NavMode mode() { return mode; }
+    public NavSkill activeSkill() { return activeSkill; }
+    public int visitedStoresThisTripMask() { return visitedStoresThisTripMask; }
+    public int interruptCount() { return interruptCount; }
+    public int blockedCount() { return blockedCount; }
+
+    /**
+     * Evaluates 1-tick panic interrupts, anti-stall guards, and the {@link NavPlanner} for the
+     * current snapshot.
+     *
+     * @return a deterministic {@link Decision} to execute, or {@code null} to hand the frame to
+     *         {@code BcPolicyV2} as {@code TACTICAL}
+     */
+    public Decision decide(
+            Snapshot sc,
+            FloorMemory floor,
+            TownMemory townMemory,
+            CharContext charContext,
+            int actions,
+            int townActions,
+            int frozen,
+            boolean oscillating,
+            boolean autoInvenEnabled,
+            boolean blockTownDive,
+            int blockedStoresMask) {
+        if (mode == NavMode.OFF || sc == null || floor == null) {
+            return null;
+        }
+
+        int depth = sc.stat(Snapshot.DEPTH);
+        int turn = sc.stat(Snapshot.TURN);
+        int chp = sc.stat(Snapshot.CHP);
+        int mhp = sc.stat(Snapshot.MHP);
+        int chartEpoch = floor.chartEpoch();
+
+        if (depth > 0 && visitedStoresThisTripMask != 0) {
+            visitedStoresThisTripMask = 0;
+            Arrays.fill(storeVisitsThisTrip, 0);
+        }
+
+        boolean floorChanged = !hasPrevState || depth != prevDepth || chartEpoch != prevChartEpoch || turn < prevTurn;
+        boolean hpDropped = hasPrevState && chp < prevChp;
+        boolean unseenMsg = hasUnseenThreatMessage(sc);
+
+        if (floorChanged) {
+            clearFloorState();
+        }
+
+        // Guard 1: Non-map / prompt / store / dead screens
+        if (sc.isDead()
+                || !ItemActions.waitsForCommand(sc)
+                || StoreScreen.isRealStore(sc)
+                || ItemActions.inStore(sc)
+                || BcPlay.isHome(sc)
+                || BcPlay.isFloorListOverlay(sc)
+                || !floor.isMapVisible()
+                || !floor.hasPlayerPos()) {
+            cancelForInterrupt(false);
+            recordFrameState(depth, chartEpoch, turn, chp, floor.playerPos());
+            return null;
+        }
+
+        GridPos playerPos = floor.playerPos();
+
+        // Guard 2: Damage / unseen-threat interrupt (depth >= 0) with 3-action cooldown
+        if (hpDropped || unseenMsg) {
+            tacticalCooldown = UNSEEN_THREAT_COOLDOWN;
+            cancelForInterrupt(true);
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return null;
+        }
+        if (tacticalCooldown > 0) {
+            tacticalCooldown--;
+            cancelForInterrupt(false);
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return null;
+        }
+
+        // Evaluate outcomes of the previous navigation step (anti-stall & arrival guards) before BFS queries.
+        if (!floorChanged) {
+            reconcilePreviousStep(floor, playerPos, turn);
+        }
+
+        FloorSummary summary = floor.summary(true);
+
+        // Guard 3: Dungeon Monster Interrupt (depth > 0) — 100% of visible-monster frames go to BcPolicyV2
+        if (depth > 0 && (BcPlay.hasVisibleMonsters(sc) || summary.visibleMonsters() > 0)) {
+            handleThreatInterrupt(floor, playerPos, actions);
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return null;
+        }
+
+        PackInfo pack = PackInfo.fromSnapshot(sc);
+
+        // Guard 4: Town Threat Interrupt (depth == 0)
+        if (depth == 0) {
+            boolean townLowHp = mhp > 0 && chp * 2 < mhp;
+            if (townLowHp || pack.anyBadStatus() || hasAdjacentAggressiveTownEnemy(sc, floor, playerPos)) {
+                handleThreatInterrupt(floor, playerPos, actions);
+                recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+                return null;
+            }
+        }
+
+        // Guard 5: Acute Self-Care Handoff (depth > 0)
+        if (depth > 0 && needsAcuteSelfCareHandoff(sc, pack)) {
+            cancelForInterrupt(true);
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return null;
+        }
+
+        // Build legal-skill mask and NavContext
+        boolean restOnCooldown = (lastRestTurn != Integer.MIN_VALUE && (turn - lastRestTurn) < REST_COOLDOWN_TURNS)
+                || (lastRestAction != Integer.MIN_VALUE && (actions - lastRestAction) < REST_COOLDOWN_ACTIONS);
+        boolean restEligible = isRestEligible(sc, pack);
+        int searchesThisFloor = floor.totalSearchesOnFloor();
+
+        NavStep exploreStep = floor.routeToExplore(true);
+        NavStep downStep = (depth == 0 && blockTownDive) ? NavStep.NONE : floor.routeToDownStairs(true);
+        NavStep upStep = depth > 0 ? floor.routeToUpStairs(true) : NavStep.NONE;
+        NavStep lootStep = depth > 0 ? floor.routeToNearestLoot() : NavStep.NONE;
+        NavStep searchStep = (depth > 0 && searchesThisFloor < MAX_SEARCHES_PER_FLOOR)
+                ? floor.routeToDeadEndSearch(MAX_SEARCHES_PER_TILE, true)
+                : NavStep.NONE;
+
+        boolean[] legal = new boolean[NavSkill.NUM_SKILLS];
+        legal[NavSkill.TACTICAL.ordinal()] = true;
+        legal[NavSkill.EXPLORE.ordinal()] = exploreStep.isFound();
+        legal[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = downStep.isFound();
+        legal[NavSkill.GOTO_UP_STAIRS.ordinal()] = upStep.isFound();
+        legal[NavSkill.STAGE_AT_UP_STAIRS.ordinal()] = upStep.isFound()
+                && upStep.kind() != NavStep.ActionKind.ASCEND;
+        legal[NavSkill.FETCH_LOOT.ordinal()] = lootStep.isFound();
+        legal[NavSkill.SAFE_REST.ordinal()] = depth > 0 && restEligible && !restOnCooldown;
+        legal[NavSkill.SEARCH_DEAD_END.ordinal()] = searchStep.isFound();
+        if (depth == 0) {
+            for (int st = 0; st < StoreScreen.NUM_STORES; st++) {
+                boolean blocked = ((blockedStoresMask >>> st) & 1) != 0;
+                legal[NavSkill.townShop(st).ordinal()] = !blocked && floor.routeToTownStore(st, true).isFound();
+            }
+        }
+
+        NavContext ctx = new NavContext(
+                sc,
+                floor,
+                summary,
+                townMemory,
+                charContext,
+                pack,
+                legal,
+                actions,
+                townActions,
+                frozen,
+                oscillating,
+                autoInvenEnabled,
+                blockTownDive,
+                visitedStoresThisTripMask,
+                blockedStoresMask,
+                searchesThisFloor,
+                restEligible,
+                restOnCooldown,
+                lootStep.isFound() ? lootStep.distance() : -1);
+
+        NavSkill chosen;
+        if (mode == NavMode.UNSTICK && unstickBurstRemaining > 0 && activeSkill != null && activeSkill.isNavigation()) {
+            if (ctx.isLegal(activeSkill)) {
+                chosen = activeSkill;
+            } else {
+                // Active unstick skill completed or became illegal; end burst cleanly.
+                activeSkill = null;
+                unstickBurstRemaining = 0;
+                chosen = NavSkill.TACTICAL;
+            }
+        } else {
+            chosen = planner.choose(ctx);
+            if (chosen == null || !ctx.isLegal(chosen)) {
+                chosen = NavSkill.TACTICAL;
+            }
+            if (mode == NavMode.UNSTICK) {
+                if (chosen.isNavigation()) {
+                    unstickBurstRemaining = UNSTICK_BURST_STEPS;
+                } else {
+                    unstickBurstRemaining = 0;
+                }
+            }
+        }
+
+        if (chosen == NavSkill.TACTICAL) {
+            activeSkill = null;
+            lastEmittedStep = null;
+            lastEmittedAdjCell = null;
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return null;
+        }
+
+        Decision decision = executeSkill(chosen, floor, playerPos, turn, actions,
+                exploreStep, downStep, upStep, lootStep, searchStep);
+        if (decision == null) {
+            activeSkill = null;
+            unstickBurstRemaining = 0;
+            lastEmittedStep = null;
+            lastEmittedAdjCell = null;
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return null;
+        }
+
+        if (mode == NavMode.UNSTICK && unstickBurstRemaining > 0) {
+            unstickBurstRemaining--;
+        }
+        recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+        return decision;
+    }
+
+    private Decision executeSkill(
+            NavSkill skill,
+            FloorMemory floor,
+            GridPos playerPos,
+            int turn,
+            int actions,
+            NavStep exploreStep,
+            NavStep downStep,
+            NavStep upStep,
+            NavStep lootStep,
+            NavStep searchStep) {
+        if (skill == NavSkill.SAFE_REST) {
+            lastRestTurn = turn;
+            lastRestAction = actions;
+            activeSkill = null; // 1-shot skill
+            lastEmittedStep = null;
+            lastEmittedAdjCell = null;
+            activeLootTarget = null;
+            activeExploreTarget = null;
+            return new Decision(NavSkill.SAFE_REST, new int[] {'R', Keys.ENTER}, NavStep.NONE);
+        }
+
+        NavStep step;
+        if (skill == NavSkill.EXPLORE) {
+            step = exploreStep;
+        } else if (skill == NavSkill.GOTO_DOWN_STAIRS) {
+            step = downStep;
+        } else if (skill == NavSkill.GOTO_UP_STAIRS) {
+            step = upStep;
+        } else if (skill == NavSkill.STAGE_AT_UP_STAIRS) {
+            step = (upStep.isFound() && upStep.kind() != NavStep.ActionKind.ASCEND) ? upStep : NavStep.NONE;
+        } else if (skill == NavSkill.FETCH_LOOT) {
+            step = lootStep;
+        } else if (skill == NavSkill.SEARCH_DEAD_END) {
+            step = searchStep;
+        } else if (skill.isTownShop()) {
+            step = floor.routeToTownStore(skill.townStoreType(), true);
+        } else {
+            return null;
+        }
+
+        if (!step.isFound()) {
+            return null;
+        }
+
+        int[] keys = step.toKeys();
+        if (keys.length == 0) {
+            return null;
+        }
+
+        if (skill == NavSkill.SEARCH_DEAD_END && step.kind() == NavStep.ActionKind.SEARCH) {
+            floor.recordSearch(playerPos);
+        }
+
+        activeSkill = skill;
+        lastEmittedStep = step;
+        lastEmittedAdjCell = (step.kind() == NavStep.ActionKind.MOVE || step.kind() == NavStep.ActionKind.OPEN_DOOR)
+                ? new GridPos(playerPos.x() + FloorMemory.DIR_DX[step.dir()],
+                              playerPos.y() + FloorMemory.DIR_DY[step.dir()])
+                : null;
+        activeLootTarget = (skill == NavSkill.FETCH_LOOT) ? step.target() : null;
+        activeExploreTarget = (skill == NavSkill.EXPLORE && step.target() != null
+                && floor.terrainAt(step.target().x(), step.target().y()) != FloorTile.DOOR_CLOSED)
+                ? step.target()
+                : null;
+        storeEnteredSinceLastStep = false;
+
+        return new Decision(skill, keys, step);
+    }
+
+    private void reconcilePreviousStep(FloorMemory floor, GridPos playerPos, int turn) {
+        if (lastEmittedStep == null || prevPlayerPos == null) {
+            storeEnteredSinceLastStep = false;
+            return;
+        }
+
+        NavStep.ActionKind prevKind = lastEmittedStep.kind();
+        boolean moved = !playerPos.equals(prevPlayerPos);
+
+        // Arrival at FETCH_LOOT target: ignore coordinate so unwanted / full-pack items never loop.
+        if (activeLootTarget != null && playerPos.equals(activeLootTarget)) {
+            floor.ignoreLoot(activeLootTarget);
+            activeLootTarget = null;
+            if (activeSkill == NavSkill.FETCH_LOOT) {
+                activeSkill = null;
+                unstickBurstRemaining = 0;
+            }
+        }
+
+        // Arrival at EXPLORE frontier target: mark exhausted so dark corners never ping-pong.
+        if (activeExploreTarget != null && playerPos.equals(activeExploreTarget)) {
+            if (floor.terrainAt(activeExploreTarget.x(), activeExploreTarget.y()) != FloorTile.DOOR_CLOSED) {
+                floor.markFrontierExhausted(activeExploreTarget.x(), activeExploreTarget.y());
+            }
+            activeExploreTarget = null;
+            if (mode == NavMode.UNSTICK && activeSkill == NavSkill.EXPLORE) {
+                // Keep burst going if steps remain (explore toward next frontier)
+            }
+        }
+
+        if (prevKind == NavStep.ActionKind.MOVE) {
+            if (moved || storeEnteredSinceLastStep) {
+                failedMoveCell = null;
+                failedMoveAttempts = 0;
+            } else if (lastEmittedAdjCell != null) {
+                if (lastEmittedAdjCell.equals(failedMoveCell)) {
+                    failedMoveAttempts++;
+                } else {
+                    failedMoveCell = lastEmittedAdjCell;
+                    failedMoveAttempts = 1;
+                }
+                if (failedMoveAttempts >= MAX_MOVE_FAILS) {
+                    floor.markBlocked(lastEmittedAdjCell);
+                    blockedCount++;
+                    failedMoveCell = null;
+                    failedMoveAttempts = 0;
+                    activeSkill = null;
+                    unstickBurstRemaining = 0;
+                }
+            }
+        } else if (prevKind == NavStep.ActionKind.OPEN_DOOR && lastEmittedAdjCell != null) {
+            byte curTerrain = floor.terrainAt(lastEmittedAdjCell.x(), lastEmittedAdjCell.y());
+            if (curTerrain != FloorTile.DOOR_CLOSED) {
+                failedDoorCell = null;
+                failedDoorAttempts = 0;
+            } else if (turn == prevTurn) {
+                // Turnless no-op on OPEN_DOOR: mark blocked immediately.
+                floor.markBlocked(lastEmittedAdjCell);
+                blockedCount++;
+                failedDoorCell = null;
+                failedDoorAttempts = 0;
+                activeSkill = null;
+                unstickBurstRemaining = 0;
+            } else {
+                // Locked door: turn advanced ("appears to be stuck"); allow up to MAX_DOOR_FAILS attempts.
+                if (lastEmittedAdjCell.equals(failedDoorCell)) {
+                    failedDoorAttempts++;
+                } else {
+                    failedDoorCell = lastEmittedAdjCell;
+                    failedDoorAttempts = 1;
+                }
+                if (failedDoorAttempts >= MAX_DOOR_FAILS) {
+                    floor.markBlocked(lastEmittedAdjCell);
+                    blockedCount++;
+                    failedDoorCell = null;
+                    failedDoorAttempts = 0;
+                    activeSkill = null;
+                    unstickBurstRemaining = 0;
+                }
+            }
+        } else if ((prevKind == NavStep.ActionKind.ASCEND || prevKind == NavStep.ActionKind.DESCEND)
+                && turn == prevTurn) {
+            stairFailCount++;
+            if (stairFailCount >= 2) {
+                floor.markBlocked(playerPos);
+                blockedCount++;
+                stairFailCount = 0;
+                activeSkill = null;
+                unstickBurstRemaining = 0;
+            }
+        } else {
+            stairFailCount = 0;
+        }
+
+        storeEnteredSinceLastStep = false;
+        lastEmittedStep = null;
+        lastEmittedAdjCell = null;
+    }
+
+    /**
+     * Cancels an active navigation skill on monster/town-threat interrupt and breaks corner
+     * peek-a-boo oscillation (where nav steps into LOS, {@code BcPolicyV2} retreats 1 tile out of
+     * LOS, and nav immediately steps back onto the same tile).
+     */
+    private void handleThreatInterrupt(FloorMemory floor, GridPos playerPos, int actions) {
+        boolean wasNav = activeSkill != null && activeSkill.isNavigation();
+        if (wasNav && playerPos != null) {
+            if (playerPos.equals(lastInterruptPos)
+                    && lastInterruptAction != Integer.MIN_VALUE
+                    && (actions - lastInterruptAction) <= REPEAT_INTERRUPT_WINDOW) {
+                if (activeSkill == NavSkill.FETCH_LOOT && activeLootTarget != null) {
+                    floor.ignoreLoot(activeLootTarget);
+                }
+                tacticalCooldown = Math.max(tacticalCooldown, REPEAT_INTERRUPT_COOLDOWN);
+            }
+            lastInterruptPos = playerPos;
+            lastInterruptAction = actions;
+        }
+        cancelForInterrupt(true);
+    }
+
+    private void cancelForInterrupt(boolean countIfActive) {
+        if (countIfActive && activeSkill != null && activeSkill.isNavigation()) {
+            interruptCount++;
+        }
+        activeSkill = null;
+        lastEmittedStep = null;
+        lastEmittedAdjCell = null;
+        activeLootTarget = null;
+        activeExploreTarget = null;
+        unstickBurstRemaining = 0;
+    }
+
+    private void recordFrameState(int depth, int chartEpoch, int turn, int chp, GridPos playerPos) {
+        hasPrevState = true;
+        prevDepth = depth;
+        prevChartEpoch = chartEpoch;
+        prevTurn = turn;
+        prevChp = chp;
+        prevPlayerPos = playerPos;
+    }
+
+    // =========================================================================
+    // Interrupt Predicates (package-private / public static for unit testing)
+    // =========================================================================
+
+    static boolean hasUnseenThreatMessage(Snapshot sc) {
+        String r0 = sc.row(0).toLowerCase(Locale.ROOT);
+        if (r0.isBlank()) return false;
+        for (String pat : UNSEEN_THREAT_MESSAGES) {
+            if (r0.contains(pat)) return true;
+        }
+        return false;
+    }
+
+    static boolean needsAcuteSelfCareHandoff(Snapshot sc, PackInfo pack) {
+        // 1. Hunger: yield ONLY if carrying food or able to cast Remove Hunger right now.
+        if (pack.hungryOrWorse() && (pack.foodItems() > 0 || pack.canCastFoodSpellNow())) {
+            return true;
+        }
+        // 2. Curable status effects
+        if (pack.blind() && pack.hasCureBlindItem()) return true;
+        if (pack.confused() && pack.hasCureConfItem()) return true;
+        if (pack.poisoned() && (pack.hasCurePoisonItem() || pack.canCastCurePoisonNow())) return true;
+        if (pack.afraid() && pack.hasCureFearItem()) return true;
+        if (pack.halluc() && pack.hasCureHallucItem()) return true;
+        if (pack.cut() && pack.hasCureCutItem()) return true;
+
+        // 3. Low HP (< 55%) with heal potion or castable heal spell
+        int mhp = sc.stat(Snapshot.MHP);
+        int chp = sc.stat(Snapshot.CHP);
+        if (mhp > 0 && chp * 100 < mhp * 55 && (pack.hasHealItem() || pack.canCastHealSpellNow())) {
+            return true;
+        }
+
+        // 4. Zero-fuel equipped light with matching fuel in pack
+        if (!pack.isNecromancer() && !pack.permLight() && pack.equippedLightTurns() <= 0
+                && pack.hasMatchingFuelInPack()) {
+            return true;
+        }
+        return false;
+    }
+
+    static boolean isRestEligible(Snapshot sc, PackInfo pack) {
+        int food = sc.stat(Snapshot.FOOD);
+        if ((food > 0 && food < 2500) || pack.hungryOrWorse()) return false;
+        if (pack.poisoned() || pack.cut()) return false;
+        int chp = sc.stat(Snapshot.CHP);
+        int mhp = sc.stat(Snapshot.MHP);
+        int csp = sc.stat(Snapshot.CSP);
+        int msp = sc.stat(Snapshot.MSP);
+        boolean needHp = mhp > 0 && chp < mhp;
+        boolean needMp = msp > 0 && csp < msp;
+        return needHp || needMp;
+    }
+
+    /**
+     * Checks whether any aggressive town enemy is adjacent (Chebyshev distance {@code <= 1}) to
+     * {@code @}. Uses exact {@code MONLIST} offsets when available (single-monster rows) and falls
+     * back to checking adjacent map glyphs for multi-monster stacks or synthetic snapshots.
+     */
+    static boolean hasAdjacentAggressiveTownEnemy(Snapshot sc, FloorMemory floor, GridPos playerPos) {
+        if (playerPos == null) return false;
+        int px = playerPos.x();
+        int py = playerPos.y();
+        int pvx = px - floor.panelX();
+        int pvy = py - floor.panelY();
+
+        for (int y = 0; y < Snapshot.ROWS; y++) {
+            String row = sc.panelRow(Snapshot.MONLIST, y);
+            if (row.isBlank()) {
+                if (y > 1) break;
+                continue;
+            }
+            String trimmed = row.strip();
+            if (trimmed.startsWith("You can see") || trimmed.startsWith("You can sense")) {
+                continue;
+            }
+            String low = trimmed.toLowerCase(Locale.ROOT);
+            if (!matchesAggressiveTownEnemy(low)) {
+                continue;
+            }
+
+            // Case A: Single-monster MONLIST entry with exact "dy N/S dx E/W" coordinates
+            Matcher m = MONLIST_LOC.matcher(trimmed);
+            if (m.find()) {
+                int dy = Integer.parseInt(m.group(1));
+                int dx = Integer.parseInt(m.group(2));
+                if (Math.max(dy, dx) <= 1) {
+                    return true;
+                }
+                continue;
+            }
+
+            // Case B: Multi-monster stack (no location suffix) or synthetic entry: check 8 adjacent cells.
+            char expectedGlyph = 0;
+            if (trimmed.length() >= 3 && Character.isLetter(trimmed.charAt(0)) && trimmed.charAt(1) == ' ') {
+                expectedGlyph = trimmed.charAt(0);
+            }
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -1; dx <= 1; dx++) {
+                    if (dx == 0 && dy == 0) continue;
+                    int gx = px + dx;
+                    int gy = py + dy;
+                    if (expectedGlyph != 0) {
+                        int vx = pvx + dx;
+                        int vy = pvy + dy;
+                        if (vx >= 0 && vx < FloorMemory.VIEW_WID && vy >= 0 && vy < FloorMemory.VIEW_HGT) {
+                            char mapCh = sc.charAt(FloorMemory.COL_MAP + vx, FloorMemory.ROW_MAP + vy);
+                            if (mapCh == expectedGlyph) return true;
+                        }
+                    } else if (floor.visibleMonsterAt(gx, gy)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesAggressiveTownEnemy(String lowerRow) {
+        for (String name : AGGRESSIVE_TOWN_ENEMIES) {
+            if (lowerRow.contains(name)) return true;
+        }
+        return false;
+    }
+}

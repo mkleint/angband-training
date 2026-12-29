@@ -243,6 +243,13 @@ public final class StoreScreen {
         return ok;
     }
 
+    /** True if {@code storeType} (0..6) accepts items of Angband tval {@code type}. */
+    public static boolean storeBuysType(int storeType, String type) {
+        if (storeType < 0 || storeType >= NUM_STORES || type == null) return false;
+        if (storeType == STORE_BLACK) return true;
+        return STORE_BUY_TYPES.get(storeType).contains(type);
+    }
+
     /** Resolves an item's Angband tval string from ItemCatalog or GearCatalog (covers artifact jewelry). */
     public static String itemType(int itemId, GearItem gear, ItemCatalog ic) {
         if (itemId >= 0) return ic.type(itemId);

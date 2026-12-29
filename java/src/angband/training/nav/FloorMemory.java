@@ -83,8 +83,10 @@ public final class FloorMemory {
     private final boolean[] rememberedItem = new boolean[CANVAS_SIZE];
     private final boolean[] ignoredLoot = new boolean[CANVAS_SIZE];
     private final boolean[] exhaustedFrontier = new boolean[CANVAS_SIZE];
+    private final boolean[] blocked = new boolean[CANVAS_SIZE];
     private final int[] monsterSeenStamp = new int[CANVAS_SIZE];
     private final int[] viewportStamp = new int[CANVAS_SIZE];
+    private int totalSearchesOnFloor = 0;
 
     // Reusable viewport buffer for stitcher
     private final byte[] viewStatic = new byte[VIEW_WID * VIEW_HGT];
@@ -329,8 +331,10 @@ public final class FloorMemory {
         Arrays.fill(rememberedItem, false);
         Arrays.fill(ignoredLoot, false);
         Arrays.fill(exhaustedFrontier, false);
+        Arrays.fill(blocked, false);
         Arrays.fill(monsterSeenStamp, 0);
         Arrays.fill(viewportStamp, 0);
+        totalSearchesOnFloor = 0;
         minKnownX = CANVAS_WID;
         maxKnownX = -1;
         minKnownY = CANVAS_HGT;
@@ -1024,6 +1028,7 @@ public final class FloorMemory {
                 int ny = uy + DIR_DY[dir];
                 if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
                 int v = ny * CANVAS_WID + nx;
+                if (blocked[v]) continue;
                 byte vt = terrain[v];
 
                 int edgeCost;
@@ -1111,6 +1116,7 @@ public final class FloorMemory {
                 int ny = uy + DIR_DY[dir];
                 if (nx < minX || nx > maxX || ny < minY || ny > maxY) continue;
                 int v = ny * CANVAS_WID + nx;
+                if (blocked[v]) continue;
                 byte vt = terrain[v];
                 if (!FloorTile.isTraversable(vt) && vt != FloorTile.DOOR_CLOSED) continue;
                 if (avoidMonsters && monsterSeenStamp[v] == updateStamp) continue;
@@ -1362,6 +1368,7 @@ public final class FloorMemory {
      * traversable tile 8-adjacent to an unpinched {@link FloorTile#UNKNOWN} tile within valid bounds.
      */
     private boolean isFrontierCell(int x, int y, int id) {
+        if (blocked[id]) return false;
         byte t = terrain[id];
         if (t == FloorTile.DOOR_CLOSED) return true;
         if (!FloorTile.isTraversable(t)) return false;
@@ -1484,8 +1491,35 @@ public final class FloorMemory {
         }
     }
 
+    public void ignoreLoot(GridPos pos) {
+        if (pos != null) {
+            ignoreLoot(pos.x(), pos.y());
+        }
+    }
+
     public boolean isLootIgnored(int gx, int gy) {
         return inCanvas(gx, gy) && ignoredLoot[idx(gx, gy)];
+    }
+
+    public void markBlocked(int gx, int gy) {
+        if (inCanvas(gx, gy)) {
+            blocked[idx(gx, gy)] = true;
+            invalidateBfsCache();
+        }
+    }
+
+    public void markBlocked(GridPos pos) {
+        if (pos != null) {
+            markBlocked(pos.x(), pos.y());
+        }
+    }
+
+    public boolean isBlocked(int gx, int gy) {
+        return inCanvas(gx, gy) && blocked[idx(gx, gy)];
+    }
+
+    public boolean isBlocked(GridPos pos) {
+        return pos != null && isBlocked(pos.x(), pos.y());
     }
 
     public void markFrontierExhausted(int gx, int gy) {
@@ -1501,6 +1535,13 @@ public final class FloorMemory {
     public void recordSearchAt(int gx, int gy) {
         if (inCanvas(gx, gy)) {
             searchCount[idx(gx, gy)]++;
+            totalSearchesOnFloor++;
+        }
+    }
+
+    public void recordSearch(GridPos pos) {
+        if (pos != null) {
+            recordSearchAt(pos.x(), pos.y());
         }
     }
 
@@ -1508,6 +1549,10 @@ public final class FloorMemory {
         if (hasPlayerPos) {
             recordSearchAt(playerX, playerY);
         }
+    }
+
+    public int totalSearchesOnFloor() {
+        return totalSearchesOnFloor;
     }
 
     public byte terrainAt(int gx, int gy) {
@@ -1540,6 +1585,20 @@ public final class FloorMemory {
 
     public boolean visibleMonsterAt(int gx, int gy) {
         return inCanvas(gx, gy) && updateStamp > 0 && monsterSeenStamp[idx(gx, gy)] == updateStamp;
+    }
+
+    public GridPos findTownStorePos(int storeType) {
+        if (storeType < 0 || storeType >= StoreScreen.NUM_STORES || minKnownX > maxKnownX) return null;
+        byte target = FloorTile.shopTerrain(storeType);
+        for (int y = minKnownY; y <= maxKnownY; y++) {
+            int row = y * CANVAS_WID;
+            for (int x = minKnownX; x <= maxKnownX; x++) {
+                if (terrain[row + x] == target) {
+                    return new GridPos(x, y);
+                }
+            }
+        }
+        return null;
     }
 
     public boolean isMapVisible() { return mapVisible; }
