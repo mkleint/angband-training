@@ -18,9 +18,8 @@ Last updated: 2026-12-30 (keep under 50 lines; overwrite as focus shifts — per
 
 ## Immediate Next Milestones
 
-1. **Phase 3.1 Guardrail Tightening (3 surgical leaks found in `sweep-nav-phase3-100` forensics):**
-   - Widen Town threat interrupt radius in `NavExecutor` (`<= 4` for fast predators `Fang`/`Grip`/`wild cat` — `Fang` jumped `2% → 9%` to #1 killer; `<= 2` for armed town thugs).
-   - Enforce `SAFE_REST` on safe dungeon tiles when `CHP < 85% MHP` or (`MSP > 0 && CSP < 60% MSP`) with food (`SAFE_REST` currently only `0.6%` of nav actions).
-   - Condition positive `downBias` on `clvl >= depth` (or `frontierTiles == 0`) and hold `clvl < depth` characters on L1–L4 while `EXPLORE`/`FETCH_LOOT` are legal.
-   - Validate via paired `n=200, seed=1` sweep (~38 min/config) vs `full-t0.8` & `learned-dive-t0.8`.
+1. **Phase 3.1 Non-Linear `DiveReadiness` & `SAFE_REST` Retraining (Option 1A — Agreed 2026-12-30):**
+   - *Forensic correction:* All 49 `Fang`/`Grip` deaths in `learned-dive-t0.8` were on Dungeon Depth 1–2 (`depth:2` uniques) at `clvl 1–2`, confirming premature diving rather than a Town interrupt issue (`town% = 0.7%`). Unique-kill tracking deferred (only informative at `d >= 20–30`).
+   - Implement `DiveReadiness` (non-linear class-aware early `clvl` curve decaying via $1/(1+(d/18)^2)$ + deep compression above `d=25` + MHP vs $14+8.5d^{0.85}$ + `SpellPanel` attack/escape/detect/heal unlocks + `CombatCalc`/AC/resist milestones + cached live `GearEvaluator` kit-surplus + `lfDanger`, with anti-stall escape valve when `frontierTiles == 0 && reachableLoot == 0`).
+   - Add smooth HP/MP deficit & `DiveReadiness` features to `SkillFeatureEncoder` (keeping 98-dim v1 checkpoint compatibility), add stride-balanced `SAFE_REST` weighting in `SkillTrain`, re-extract `runs/skill-data-v2`, train `SkillPolicy` v2, and validate via paired `n=200, seed=1` sweep vs `full-t0.8` & `learned-dive-t0.8`.
 2. **Phase 4 Short-Horizon Skill & Tactical RL:** Use the `~3×` faster rollout speed and compressed `~30–80` decisions/floor horizon to train strategic RL over `SkillPolicy` and bounded `5–25`-turn tactical combat RL over `BcPolicyV2`.

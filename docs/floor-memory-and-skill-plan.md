@@ -141,10 +141,26 @@ Every phase below is self-contained, keeps existing champions runnable, and has 
    - Paired `n=100, seed=1` `angband-sweep` (`r1a` with `--nav-mode off` vs `unstick` vs `rule-hybrid`).
    - **Why do this before Phase 3?** It validates every single edge case of BFS pathing, door opening, rubble, traps, town doors, and 1-tick combat interrupts in live Angband *without confounding executor bugs with neural `SkillPolicy` predictions*—and will likely deliver an immediate jump in `d_mean`, `stuck% → ~0%`, and `starv%`.
 
-### Phase 3: Borg-Agnostic Hindsight Segmenter & Learned `SkillPolicy` *(Data-Driven Strategic Control — 2–3 Days)*
-1. Build `SkillExampleExtractor` streaming `data/20261119-213357` (`LifeIndex` quality-gated lives) through `FloorMemory` to emit `(floor_and_char_features, hindsight_skill_label)` pairs.
-2. Train CPU-portable `SkillPolicy` (`angband.training.skill.SkillTrain`), auditing held-out accuracy per skill class (`EXPLORE` vs `GOTO_DOWN_STAIRS` vs `GOTO_UP_STAIRS` vs `SAFE_REST` vs `TOWN_SHOP`) and checking sanity probes (e.g., *0 food at depth 4 with known `<` → `GOTO_UP_STAIRS`*; *healthy Warrior in town after shopping → `GOTO_DOWN_STAIRS`*).
-3. Integrate `--skill-model PATH` into `BcPlay` and run paired `n=100..200, seed=1` `angband-sweep` against Phase 0 and Phase 2 baselines.
+### Phase 3: Borg-Agnostic Hindsight Segmenter & Learned `SkillPolicy` *(Data-Driven Strategic Control — Completed 2026-12-30)*
+1. Built `SkillExampleExtractor` streaming `data/20261119-213357` (`LifeIndex` quality-gated lives) through `FloorMemory` to emit `14.06M` train / `1.09M` val `(floor_and_char_features, hindsight_skill_label)` pairs (`runs/skill-data-v1`).
+2. Trained CPU-portable `SkillPolicy` (`runs/skill-20261229-201308`, `val_acc = 83.10%`, `val_loss = 0.4174`).
+3. Integrated `--nav-mode learned --skill-model PATH` into `BcPlay` and ran `n=300, seed=1` `runs/sweep-nav-phase3-100` (`2.82×` wall speedup, `4.6×` depth/1k actions, `0%` 50k-action limit games, `2.74` depth on `learned-dive-t0.8`).
+
+### Phase 3.1: Non-Linear `DiveReadiness` & Stride-Balanced `SAFE_REST` (`skill-data-v2` — Agreed 2026-12-30)
+Forensics on `sweep-nav-phase3-100` (`games.csv` + `monster.txt`) confirmed that the 49 `Fang` / `Grip` deaths were **not** Town deaths (`town% = 0.7%`)—in Angband 4.2.6 `Fang` and `Grip` are **`depth:2` dungeon uniques**, and nearly all 49 deaths occurred on Depth 1–2 while the character was still **`clvl 1–2`** after premature diving. Meanwhile, `SAFE_REST` fired on only `0.6%` of nav steps due to 6:1 chain-stride dilution against 1-record `R&<Enter>` rests and binary HP/MP rest cues.
+
+Recorded Phase 3.1 design decisions (**Option 1A — Train + Runtime, Unique-Kill Tracking Deferred**):
+1. **Skip unique-monster kill tracking for now** (only materially informative at deeper levels `20–30+`; revisit when average depth reaches mid-game).
+2. **Continuous Multi-Factor `DiveReadiness` Formula (`DiveReadiness.java`, shared by `SkillFeatureEncoder` & `LearnedNavPlanner`):**
+   - **Non-linear early level + class fragility target** $L_{\text{req}}(d, \text{cls}) = \min\!\big(50,\; d_{\text{comp}}(d) + B_{\text{cls}} \cdot e^{-(d - 1)/8}\big)$ with class buffer $B_{\text{cls}}$ (`Warrior +1.0`, `Paladin/Blackguard/Ranger +2.0`, `Rogue +2.5`, `Priest/Druid +3.0`, `Mage/Necromancer +3.8`), deep compression above `d = 25`, and decaying level weight $w_{\text{lvl}}(d) = \frac{1}{1 + (d / 18)^2}$ so early `clvl` dominates on `L1–L12` while dungeon danger & kit dominate by `clvl 35–45`.
+   - **Survivability MHP & Caster Spell-Kit readiness:** Smooth burst-damage MHP curve $\text{MHP}_{\text{req}}(d) = 14 + 8.5\,d^{0.85}$ (capturing low-CON HP gains per level) + `SpellPanel` capability unlocks for book classes (`hasAttackSpell`, `hasEscapeSpell`, `hasDetectSpell`, `hasHealOrCureSpell`, `log1p(MSP)`).
+   - **Wield / Wear Equipment & Resist Readiness:** Deterministic `CombatCalc` melee/ranged power + AC + depth-ramped resistance/flag milestones (`FREE_ACT` across `d = 12..20`, `SEE_INVIS` `15..25`, `rPois` & `rBase4` `18..35`) inside `SkillFeatureEncoder`, plus optional cached live `GearEvaluator` kit-surplus over `EMPTY` slots (`sum_s max(0, V(eq[s]) - V(EMPTY_s))`) in `BcPlay` / `LearnedNavPlanner`.
+   - **Dungeon Danger Feeling (`lfDanger`):** Increasing weight at `d >= 15` alongside resistances and escape/heal stocks.
+   - **Runtime stair-bias modulation + anti-stall escape valve:** Replace flat `--skill-down-bias 1.0` with readiness-modulated dynamic stair bias (`DiveReadiness` suppresses premature `GOTO_DOWN_STAIRS` while `EXPLORE` or `FETCH_LOOT` remain on the floor, but **never** traps the agent once `frontierTiles == 0 && reachableLoot == 0`).
+3. **Fix `SAFE_REST` via Model Training (`skill-data-v2` + `SkillTrain`):**
+   - Add smooth HP/MP deficit features (`1 - chp/mhp`, `(1 - chp/mhp)^2`, `1 - csp/msp`, `wounded_and_stocked`) and `DiveReadiness` sub-scores to `SkillFeatureEncoder` (keeping backward-compatible loading for 98-dim v1 checkpoints in `SkillEvaluator`).
+   - Compensate 1-shot `SAFE_REST` examples in `SkillTrain` (stride-compensation weight `--rest-weight`, e.g. `3.5..4.0×`, so 1-record `R&` rests aren't drowned out by strided movement chains) and split Sanity Probe #3 into stocked (`35/65 HP` + heals → `SAFE_REST`) vs depleted (`18/65 HP`, `0` heals → `GOTO_UP_STAIRS` or `SAFE_REST`).
+   - Re-extract `runs/skill-data-v2`, train `SkillPolicy` v2, verify sanity probes (`5/5 PASS`), and validate with a paired `n=200, seed=1` `angband-sweep` against `runs/sweep-20261228-212708/full-t0.8` and `runs/sweep-nav-phase3-100/learned-dive-t0.8`.
 
 ### Phase 4: Tactical Combat Specialization & Short-Horizon Skill/Tactical RL *(Closing the Gap Toward & Beyond Borg — Next Milestone)*
 Once `FloorMemory + SkillPolicy` removes the 85% corridor-walking noise:
