@@ -14,6 +14,7 @@ import ai.djl.training.ParameterStore;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -74,9 +75,12 @@ public final class SkillEvaluator implements AutoCloseable {
 
     /** Returns masked logits {@code float[NavSkill.NUM_SKILLS]} for a single encoded decision. */
     public synchronized float[] predictLogits(float[] feats, int raceId, int classId, boolean[] legalMask) {
-        if (feats == null || feats.length != SkillFeatureEncoder.FEAT_DIM) {
-            throw new IllegalArgumentException("expected feats length " + SkillFeatureEncoder.FEAT_DIM);
+        int expectedDim = policy.featDim();
+        if (feats == null || feats.length < expectedDim) {
+            throw new IllegalArgumentException("expected feats length >= " + expectedDim
+                    + ", got " + (feats == null ? "null" : feats.length));
         }
+        float[] inputFeats = (feats.length == expectedDim) ? feats : Arrays.copyOf(feats, expectedDim);
         float[] maskF = new float[NavSkill.NUM_SKILLS];
         if (legalMask != null) {
             for (int i = 0; i < NavSkill.NUM_SKILLS && i < legalMask.length; i++) {
@@ -86,7 +90,7 @@ public final class SkillEvaluator implements AutoCloseable {
         try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
              NDManager sub = model.getNDManager().newSubManager(dev)) {
             NDList in = new NDList(
-                    sub.create(feats, new Shape(1, SkillFeatureEncoder.FEAT_DIM)),
+                    sub.create(inputFeats, new Shape(1, expectedDim)),
                     sub.create(new long[] {SkillFeatureEncoder.clampRace(raceId)}, new Shape(1)),
                     sub.create(new long[] {SkillFeatureEncoder.clampClass(classId)}, new Shape(1)),
                     sub.create(maskF, new Shape(1, NavSkill.NUM_SKILLS)));

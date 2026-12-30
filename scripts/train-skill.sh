@@ -17,6 +17,7 @@
 #   --lr X                  initial learning rate (default 1e-3)
 #   --class-weight-power P  dampened inverse-frequency class weight power (default 0.0)
 #   --class-weight-cap C    max per-class weight multiplier (default 4.0)
+#   --rest-weight W         multiplier for 1-shot SAFE_REST loss weight (default 3.5)
 #   --seed S                RNG seed (default 1)
 #   --device mps|cpu        training device (default mps)
 set -euo pipefail
@@ -39,7 +40,7 @@ while [[ $# -gt 0 ]]; do
         --reextract) reextract=1; shift ;;
         --min-life-depth|--death-tail|--horizon|--stride|--files|--threads|--val-percent)
             extract_args+=("$1" "$2"); shift 2 ;;
-        --device|--epochs|--batch|--lr|--class-weight-power|--class-weight-cap|--seed)
+        --device|--epochs|--batch|--lr|--class-weight-power|--class-weight-cap|--rest-weight|--seed)
             train_args+=("$1" "$2"); shift 2 ;;
         -h|--help) head -21 "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) roots+=("$1"); shift ;;

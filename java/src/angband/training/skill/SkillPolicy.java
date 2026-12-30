@@ -3,6 +3,7 @@ package angband.training.skill;
 import angband.training.bc.IdEmbedding;
 import angband.training.nav.NavSkill;
 
+import ai.djl.MalformedModelException;
 import ai.djl.ndarray.NDArray;
 import ai.djl.ndarray.NDArrays;
 import ai.djl.ndarray.NDList;
@@ -12,12 +13,16 @@ import ai.djl.ndarray.types.Shape;
 import ai.djl.nn.AbstractBlock;
 import ai.djl.nn.Activation;
 import ai.djl.nn.Block;
+import ai.djl.nn.Parameter;
 import ai.djl.nn.SequentialBlock;
 import ai.djl.nn.core.Linear;
 import ai.djl.nn.norm.Dropout;
 import ai.djl.nn.norm.LayerNorm;
 import ai.djl.training.ParameterStore;
 import ai.djl.util.PairList;
+
+import java.io.DataInputStream;
+import java.io.IOException;
 
 /**
  * Lightweight, CPU-portable strategic navigation skill selector ({@code SkillPolicy}) trained via
@@ -40,6 +45,7 @@ public final class SkillPolicy extends AbstractBlock {
     public static final float DROPOUT = 0.10f;
     public static final float MASK_NEG = -1e4f;
 
+    private int featDim;
     private final IdEmbedding raceEmb;
     private final IdEmbedding classEmb;
     private final Block inProj;
@@ -50,6 +56,14 @@ public final class SkillPolicy extends AbstractBlock {
     private final Block head;
 
     public SkillPolicy() {
+        this(SkillFeatureEncoder.FEAT_DIM);
+    }
+
+    public SkillPolicy(int featDim) {
+        if (featDim <= 0) {
+            throw new IllegalArgumentException("featDim must be positive: " + featDim);
+        }
+        this.featDim = featDim;
         raceEmb = addChildBlock("raceEmb", new IdEmbedding(SkillFeatureEncoder.RACE_VOCAB, CAT_DIM));
         classEmb = addChildBlock("classEmb", new IdEmbedding(SkillFeatureEncoder.CLASS_VOCAB, CAT_DIM));
 
@@ -65,6 +79,11 @@ public final class SkillPolicy extends AbstractBlock {
         res2Norm = addChildBlock("res2Norm", LayerNorm.builder().build());
 
         head = addChildBlock("head", Linear.builder().setUnits(NavSkill.NUM_SKILLS).build());
+    }
+
+    /** Expected input feature width (e.g. 98 for v1 checkpoints, {@value SkillFeatureEncoder#FEAT_DIM} for v2). */
+    public int featDim() {
+        return featDim;
     }
 
     private static SequentialBlock resSubBlock() {
@@ -111,11 +130,28 @@ public final class SkillPolicy extends AbstractBlock {
     protected void initializeChildBlocks(NDManager m, DataType dt, Shape... inputShapes) {
         raceEmb.initialize(m, dt, new Shape(1));
         classEmb.initialize(m, dt, new Shape(1));
-        inProj.initialize(m, dt, new Shape(1, SkillFeatureEncoder.FEAT_DIM + 2 * CAT_DIM));
+        inProj.initialize(m, dt, new Shape(1, featDim + 2 * CAT_DIM));
         res1.initialize(m, dt, new Shape(1, HIDDEN));
         res1Norm.initialize(m, dt, new Shape(1, HIDDEN));
         res2.initialize(m, dt, new Shape(1, HIDDEN));
         res2Norm.initialize(m, dt, new Shape(1, HIDDEN));
         head.initialize(m, dt, new Shape(1, HIDDEN));
+    }
+
+    @Override
+    public void loadParameters(NDManager manager, DataInputStream is)
+            throws IOException, MalformedModelException {
+        super.loadParameters(manager, is);
+        Block firstLinear = inProj.getChildren().valueAt(0);
+        Parameter weightParam = firstLinear.getDirectParameters().get("weight");
+        if (weightParam != null && weightParam.isInitialized()) {
+            Shape shape = weightParam.getArray().getShape();
+            if (shape.dimension() == 2) {
+                int inferred = Math.toIntExact(shape.get(1)) - 2 * CAT_DIM;
+                if (inferred > 0) {
+                    this.featDim = inferred;
+                }
+            }
+        }
     }
 }

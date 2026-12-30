@@ -137,6 +137,7 @@ public final class BcPlay {
                   --skill-temp T     sampling temperature for --skill-model (default 0.0 = argmax)
                   --skill-down-bias X optional dungeon logit bias for GOTO_DOWN_STAIRS (default 0.0)
                   --skill-up-bias X  optional dungeon logit bias for GOTO_UP_STAIRS (default 0.0)
+                  --skill-readiness-scale S DiveReadiness stair-modulation scale (default 1.0, 0.0 = off)
                   --seed S           (default 1)
                 """);
         System.exit(2);
@@ -148,7 +149,7 @@ public final class BcPlay {
         int games = 24, parallel = 12, maxActions = 50_000, stuck = 300, escapeAfter = 20, record = 4, recordScreens = 300;
         double temperature = 1.0, skillTemp = 0.0;
         float wieldMargin = 0.75f, leaveBias = 0.0f, pickupMargin = 0.75f,
-                skillDownBias = 0.0f, skillUpBias = 0.0f;
+                skillDownBias = 0.0f, skillUpBias = 0.0f, skillReadinessScale = 1.0f;
         String device = "mps";
         boolean fixed = false, autoStudy = true, autoWield = false, autoInven = false, rawWeights = false;
         boolean navModeExplicit = false;
@@ -171,6 +172,7 @@ public final class BcPlay {
                 case "--skill-temp" -> skillTemp = Double.parseDouble(args[++i]);
                 case "--skill-down-bias" -> skillDownBias = Float.parseFloat(args[++i]);
                 case "--skill-up-bias" -> skillUpBias = Float.parseFloat(args[++i]);
+                case "--skill-readiness-scale" -> skillReadinessScale = Float.parseFloat(args[++i]);
                 case "--games" -> games = Integer.parseInt(args[++i]);
                 case "--parallel" -> parallel = Integer.parseInt(args[++i]);
                 case "--max-actions" -> maxActions = Integer.parseInt(args[++i].replace("_", ""));
@@ -217,15 +219,16 @@ public final class BcPlay {
                     storeModelPath, storeCtrl.device(), leaveBias,
                     storeCtrl.policy().wasWidenedFromLegacyV1() ? ", widened legacy v1" : "");
             if (skill != null) {
-                System.out.printf("skill model %s on %s (nav-mode=%s, skill-temp=%.2f, down-bias=%.2f, up-bias=%.2f)%n",
-                        skillModelPath, skill.device(), navMode.cliName(), skillTemp, skillDownBias, skillUpBias);
+                System.out.printf("skill model %s on %s (featDim=%d, nav-mode=%s, skill-temp=%.2f, down-bias=%.2f, up-bias=%.2f, readiness-scale=%.2f)%n",
+                        skillModelPath, skill.device(), skill.policy().featDim(), navMode.cliName(),
+                        skillTemp, skillDownBias, skillUpBias, skillReadinessScale);
             } else if (navMode != NavMode.OFF) {
                 System.out.printf("nav mode %s%n", navMode.cliName());
             }
             new BcPlay(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
                     angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
                     recordScreens, fixed, autoStudy, seed, null, navMode, skill, skillTemp,
-                    skillDownBias, skillUpBias).run();
+                    skillDownBias, skillUpBias, skillReadinessScale).run();
         }
     }
 
@@ -317,6 +320,7 @@ public final class BcPlay {
     private final double skillTemp;
     private final float skillDownBias;
     private final float skillUpBias;
+    private final float skillReadinessScale;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
     private int started;
@@ -328,7 +332,7 @@ public final class BcPlay {
             int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger) {
         this(model, gear, autoWield, wieldMargin, inven, autoInven, pickupMargin, storeCtrl, leaveBias,
                 angband, out, games, parallel, maxActions, stuck, escapeAfter, temperature, record,
-                recordScreens, fixed, autoStudy, seed, dagger, NavMode.OFF, null, 0.0, 0.0f, 0.0f);
+                recordScreens, fixed, autoStudy, seed, dagger, NavMode.OFF, null, 0.0, 0.0f, 0.0f, 1.0f);
     }
 
     private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
@@ -336,7 +340,8 @@ public final class BcPlay {
             StoreController storeCtrl, float leaveBias, Path angband, Path out,
             int games, int parallel, int maxActions, int stuck, int escapeAfter, double temperature, int record,
             int recordScreens, boolean fixed, boolean autoStudy, long seed, DaggerConfig dagger, NavMode navMode,
-            SkillEvaluator skillEvaluator, double skillTemp, float skillDownBias, float skillUpBias) {
+            SkillEvaluator skillEvaluator, double skillTemp, float skillDownBias, float skillUpBias,
+            float skillReadinessScale) {
         this.model = model;
         this.policy = (BcPolicyV2) model.getBlock();
         this.gear = gear;
@@ -367,6 +372,7 @@ public final class BcPlay {
         this.skillTemp = Math.max(0.0, skillTemp);
         this.skillDownBias = skillDownBias;
         this.skillUpBias = skillUpBias;
+        this.skillReadinessScale = Math.max(0.0f, skillReadinessScale);
     }
 
     /** Deterministic per-game 64-bit seed (SplitMix64) so game N is paired across configs regardless of slot scheduling. */
@@ -420,7 +426,7 @@ public final class BcPlay {
             navExecutor = navMode == NavMode.OFF ? null
                     : (navMode == NavMode.LEARNED
                             ? new NavExecutor(navMode, new LearnedNavPlanner(skillEvaluator, skillTemp,
-                                    skillDownBias, skillUpBias, skillRng))
+                                    skillDownBias, skillUpBias, skillReadinessScale, skillRng))
                             : new NavExecutor(navMode));
         }
 
@@ -663,18 +669,23 @@ public final class BcPlay {
                     && depth == 0 && g.townActions < 80 && s.screen.stat(Snapshot.AU) >= 6
                     && needsTownSuppliesBeforeDive(s.screen);
             int blockedStoresMask = g.blockedTownStoresMask(s.screen, s.floorMemory, blockDive);
+            CharContext navCc = g.charContext(s.screen);
+            float gearKitSurplus = (navMode == NavMode.LEARNED && gear != null && depth > 0)
+                    ? g.cachedGearKitSurplus(s.screen, navCc)
+                    : Float.NaN;
             s.pendingNav = s.navExecutor.decide(
                     s.screen,
                     s.floorMemory,
                     g.townMemory,
-                    g.charContext(s.screen),
+                    navCc,
                     g.actions,
                     g.townActions,
                     g.frozen,
                     s.isOscillating(),
                     autoInven,
                     blockDive,
-                    blockedStoresMask);
+                    blockedStoresMask,
+                    gearKitSurplus);
         } catch (IOException e) {
             s.pendingNav = null;
             g.outcome = "crashed";
@@ -3391,6 +3402,8 @@ public final class BcPlay {
         int storeVisits, storeBuys, storeSells;
         int navActions, tacticalActions, navInterrupts, navBlocked;
         final int[] navSkillCounts = new int[NavSkill.NUM_SKILLS];
+        int cachedKitEqSig = 0, cachedKitClvl = -1;
+        float cachedKitSurplus = Float.NaN;
         boolean droppedOnCurrentTile;
         final float[] lastSidebarStats = new float[5];
         boolean hasSidebarStats;
@@ -3441,6 +3454,31 @@ public final class BcPlay {
         void recordSupplyEvent(int depth, String entry) {
             if (supplyLog.size() >= SUPPLY_LOG_MAX) supplyLog.removeFirst();
             supplyLog.addLast(String.format("  act=%d d=%d %s", actions, depth, entry));
+        }
+
+        /**
+         * Returns cached {@link GearEvaluator#evaluateKitSurplus} for the current equipment panel and
+         * {@code clvl}, recomputing in a single batched pass only when equipment or {@code clvl} changes.
+         */
+        float cachedGearKitSurplus(Snapshot sc, CharContext cc) {
+            if (gear == null || sc == null) return Float.NaN;
+            int clvl = sc.stat(Snapshot.LEV);
+            int eqSig = 1;
+            for (int y = 0; y < GearProps.NUM_EQUIP; y++) {
+                String r = sc.panelRow(Snapshot.EQUIP, y);
+                if (!r.isBlank()) {
+                    eqSig = 31 * eqSig + y;
+                    eqSig = 31 * eqSig + r.hashCode();
+                }
+            }
+            if (clvl == cachedKitClvl && eqSig == cachedKitEqSig && Float.isFinite(cachedKitSurplus)) {
+                return cachedKitSurplus;
+            }
+            GearItem[] eq = GearCatalog.get().parseEquipment(sc);
+            cachedKitSurplus = gear.evaluateKitSurplus(cc, eq);
+            cachedKitEqSig = eqSig;
+            cachedKitClvl = clvl;
+            return cachedKitSurplus;
         }
 
         void before(Snapshot s, String keys) {

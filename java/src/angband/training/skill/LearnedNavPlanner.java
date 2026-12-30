@@ -1,6 +1,8 @@
 package angband.training.skill;
 
 import angband.training.Snapshot;
+import angband.training.gear.GearCatalog;
+import angband.training.gear.GearCatalog.CharContext;
 import angband.training.nav.FloorSummary;
 import angband.training.nav.NavContext;
 import angband.training.nav.NavPlanner;
@@ -12,8 +14,8 @@ import angband.training.store.StoreScreen;
 import java.util.Random;
 
 /**
- * Learned {@link NavPlanner} backed by {@link SkillEvaluator} with hard town-safety and
- * anti-stair-scum guardrails:
+ * Learned {@link NavPlanner} backed by {@link SkillEvaluator} with hard town-safety,
+ * anti-stair-scum, and Phase 3.1 {@link DiveReadiness} guardrails:
  * <ul>
  *   <li>Masks {@link NavSkill#TACTICAL} out so {@code SkillPolicy} focuses strictly on the 14
  *       navigation macro-skills (combat/panic/self-care interrupts are handled upstream by
@@ -27,6 +29,11 @@ import java.util.Random;
  *       freshly entered floors ({@code turnsOnFloor < 600 && exploredTiles < 350}) when healthy,
  *       supplied, and holding free pack slots, while keeping {@code GOTO_UP_STAIRS} 100% legal for
  *       all genuine retreats (low food/light, low HP, full pack, or explored floor).</li>
+ *   <li>Modulates dungeon stair logits via continuous {@link DiveReadiness} (scaled by
+ *       {@code readinessScale}), suppresses premature early-floor diving when severely under-ready
+ *       and floor work remains, never descends below 65% HP when {@code SAFE_REST} is legal and
+ *       supplied, and preserves an anti-stall escape valve whenever a floor is exhausted
+ *       ({@code frontierTiles == 0 && reachableLoot == 0}).</li>
  * </ul>
  */
 public final class LearnedNavPlanner implements NavPlanner {
@@ -34,6 +41,10 @@ public final class LearnedNavPlanner implements NavPlanner {
     public static final int TOWN_CAP_ACTIONS = 100;
     public static final int MIN_FLOOR_TURNS_BEFORE_UP = 600;
     public static final int MIN_FLOOR_TILES_BEFORE_UP = 350;
+    /** Maximum dungeon depth for hard premature-dive suppression when floor work remains. */
+    public static final int EARLY_SUPPRESS_MAX_DEPTH = 4;
+    /** Composite readiness margin threshold below which early-floor diving is suppressed while work remains. */
+    public static final float EARLY_SUPPRESS_MARGIN = -0.90f;
 
     @FunctionalInterface
     public interface LogitScorer {
@@ -44,25 +55,36 @@ public final class LearnedNavPlanner implements NavPlanner {
     private final double temperature;
     private final float downBias;
     private final float upBias;
+    private final float readinessScale;
     private final Random rng;
 
     public LearnedNavPlanner(SkillEvaluator evaluator) {
-        this(evaluator, 0.0, 0.0f, 0.0f, new Random(1L));
+        this(evaluator, 0.0, 0.0f, 0.0f, 1.0f, new Random(1L));
     }
 
     public LearnedNavPlanner(SkillEvaluator evaluator, double temperature, Random rng) {
-        this(evaluator::predictLogits, temperature, 0.0f, 0.0f, rng);
+        this(evaluator::predictLogits, temperature, 0.0f, 0.0f, 1.0f, rng);
     }
 
     public LearnedNavPlanner(SkillEvaluator evaluator, double temperature, float downBias, float upBias, Random rng) {
-        this(evaluator::predictLogits, temperature, downBias, upBias, rng);
+        this(evaluator::predictLogits, temperature, downBias, upBias, 1.0f, rng);
+    }
+
+    public LearnedNavPlanner(SkillEvaluator evaluator, double temperature, float downBias, float upBias,
+            float readinessScale, Random rng) {
+        this(evaluator::predictLogits, temperature, downBias, upBias, readinessScale, rng);
     }
 
     public LearnedNavPlanner(LogitScorer scorer, double temperature, Random rng) {
-        this(scorer, temperature, 0.0f, 0.0f, rng);
+        this(scorer, temperature, 0.0f, 0.0f, 1.0f, rng);
     }
 
     public LearnedNavPlanner(LogitScorer scorer, double temperature, float downBias, float upBias, Random rng) {
+        this(scorer, temperature, downBias, upBias, 1.0f, rng);
+    }
+
+    public LearnedNavPlanner(LogitScorer scorer, double temperature, float downBias, float upBias,
+            float readinessScale, Random rng) {
         if (scorer == null) {
             throw new IllegalArgumentException("scorer must not be null");
         }
@@ -70,6 +92,7 @@ public final class LearnedNavPlanner implements NavPlanner {
         this.temperature = Math.max(0.0, temperature);
         this.downBias = downBias;
         this.upBias = upBias;
+        this.readinessScale = Math.max(0.0f, readinessScale);
         this.rng = rng != null ? rng : new Random(1L);
     }
 
@@ -85,10 +108,15 @@ public final class LearnedNavPlanner implements NavPlanner {
         return upBias;
     }
 
+    public float readinessScale() {
+        return readinessScale;
+    }
+
     /**
      * Computes the effective navigation legal-skill mask after applying hard safety guardrails
      * (disabling {@code TACTICAL}, enforcing {@code blockTownDive}, deduplicating visited or
-     * cooldown-blocked Town stores, and preventing fresh-floor healthy stair-scumming).
+     * cooldown-blocked Town stores, preventing fresh-floor healthy stair-scumming, and blocking
+     * wounded {@code >} descent when {@code SAFE_REST} is immediately legal and supplied).
      */
     public static boolean[] effectiveLegalMask(NavContext ctx) {
         boolean[] mask = new boolean[NavSkill.NUM_SKILLS];
@@ -106,20 +134,24 @@ public final class LearnedNavPlanner implements NavPlanner {
                 // Only allow wall-searching when no unexplored frontiers remain (matches §4.1 contract & extraction).
                 mask[NavSkill.SEARCH_DEAD_END.ordinal()] = false;
             }
+            // Narrow descent-only guard: never descend onto depth+1 below 65% HP when SAFE_REST is legal & supplied.
+            if (mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] && mask[NavSkill.SAFE_REST.ordinal()]) {
+                int chp = sc.stat(Snapshot.CHP);
+                int mhp = sc.stat(Snapshot.MHP);
+                int food = sc.stat(Snapshot.FOOD);
+                boolean ampleSupplies = !RuleNavPlanner.isOutOfFood(sc, pack)
+                        && !RuleNavPlanner.isOutOfLight(pack)
+                        && (food <= 0 || food >= 3000);
+                if (mhp > 0 && chp * 100 < mhp * 65 && ampleSupplies) {
+                    mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
+                }
+            }
             // Anti-munchkin guard: block immediate '<' bounce on freshly entered floors when healthy & supplied.
             if (mask[NavSkill.GOTO_UP_STAIRS.ordinal()]
                     && mask[NavSkill.EXPLORE.ordinal()]
                     && sum.turnsOnFloor() < MIN_FLOOR_TURNS_BEFORE_UP
                     && sum.exploredTiles() < MIN_FLOOR_TILES_BEFORE_UP) {
-                int chp = sc.stat(Snapshot.CHP);
-                int mhp = sc.stat(Snapshot.MHP);
-                boolean lowHp = mhp > 0 && chp * 100 < mhp * 60;
-                boolean needRetreat = lowHp
-                        || RuleNavPlanner.isOutOfFood(sc, pack)
-                        || RuleNavPlanner.isOutOfLight(pack)
-                        || pack.freePackSlots() < 4
-                        || pack.isRecalling();
-                if (!needRetreat) {
+                if (!needsDungeonRetreat(sc, pack)) {
                     mask[NavSkill.GOTO_UP_STAIRS.ordinal()] = false;
                 }
             }
@@ -137,9 +169,23 @@ public final class LearnedNavPlanner implements NavPlanner {
         return mask;
     }
 
+    private static boolean needsDungeonRetreat(Snapshot sc, PackInfo pack) {
+        int chp = sc.stat(Snapshot.CHP);
+        int mhp = sc.stat(Snapshot.MHP);
+        boolean lowHp = mhp > 0 && chp * 100 < mhp * 60;
+        return lowHp
+                || RuleNavPlanner.isOutOfFood(sc, pack)
+                || RuleNavPlanner.isOutOfLight(pack)
+                || pack.freePackSlots() < 4
+                || pack.isRecalling();
+    }
+
     @Override
     public NavSkill choose(NavContext ctx) {
-        int depth = ctx.snapshot().stat(Snapshot.DEPTH);
+        Snapshot sc = ctx.snapshot();
+        FloorSummary sum = ctx.summary();
+        PackInfo pack = ctx.pack();
+        int depth = sc.stat(Snapshot.DEPTH);
 
         // Hard Town exit cap so learned navigation can never wander indefinitely in Town.
         if (depth == 0 && ctx.townActions() >= TOWN_CAP_ACTIONS) {
@@ -149,6 +195,28 @@ public final class LearnedNavPlanner implements NavPlanner {
         }
 
         boolean[] mask = effectiveLegalMask(ctx);
+        boolean floorHasWork = sum.frontierTiles() > 0 || sum.reachableLoot() > 0;
+        SkillFeatureEncoder.EquipCombatStats eqStats = null;
+        DiveReadiness.Assessment nextReady = null;
+
+        if (depth > 0 && readinessScale > 0f) {
+            CharContext cc = ctx.charContext() != null ? ctx.charContext() : GearCatalog.parseCharContext(sc);
+            eqStats = SkillFeatureEncoder.EquipCombatStats.fromSnapshot(sc, cc);
+            nextReady = DiveReadiness.assess(sc, cc, pack, eqStats, depth + 1, ctx.gearKitSurplus());
+
+            // Early-floor premature-dive suppression (NEVER active once floor is exhausted: anti-stall valve).
+            if (depth <= EARLY_SUPPRESS_MAX_DEPTH
+                    && floorHasWork
+                    && mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]
+                    && (mask[NavSkill.EXPLORE.ordinal()] || mask[NavSkill.FETCH_LOOT.ordinal()])
+                    && nextReady.compositeMargin() <= EARLY_SUPPRESS_MARGIN
+                    && !RuleNavPlanner.isOutOfFood(sc, pack)
+                    && !RuleNavPlanner.isOutOfLight(pack)
+                    && pack.freePackSlots() >= 2) {
+                mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
+            }
+        }
+
         int legalCount = 0;
         int onlyLegal = -1;
         for (int i = 1; i < NavSkill.NUM_SKILLS; i++) {
@@ -169,15 +237,36 @@ public final class LearnedNavPlanner implements NavPlanner {
             return NavSkill.values()[onlyLegal];
         }
 
-        SkillFeatureEncoder.EncodedInput encoded = SkillFeatureEncoder.encode(ctx, mask);
+        SkillFeatureEncoder.EncodedInput encoded = SkillFeatureEncoder.encode(ctx, mask, eqStats);
         float[] logits = scorer.score(encoded.feats(), encoded.raceId(), encoded.classId(), mask);
-        if (depth > 0 && (downBias != 0f || upBias != 0f)) {
-            logits = logits.clone();
-            if (downBias != 0f && mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]) {
-                logits[NavSkill.GOTO_DOWN_STAIRS.ordinal()] += downBias;
+        if (depth > 0) {
+            float totalDownBias = downBias;
+            float totalUpBias = upBias;
+            if (readinessScale > 0f && nextReady != null) {
+                float r = nextReady.compositeMargin();
+                boolean needRetreat = needsDungeonRetreat(sc, pack);
+                if (r < 0f) {
+                    if (floorHasWork) {
+                        totalDownBias += Math.max(-2.5f, r * 1.15f) * readinessScale;
+                    } else if (depth == 1 && !needRetreat) {
+                        // Exhausted L1 escape valve: nudge decisively down rather than bouncing back to Town.
+                        totalDownBias += 0.50f * readinessScale;
+                    }
+                } else if (r > 0f) {
+                    totalDownBias += Math.min(1.5f, r * 0.85f) * readinessScale;
+                    if (!needRetreat) {
+                        totalUpBias -= Math.min(0.60f, r * 0.35f) * readinessScale;
+                    }
+                }
             }
-            if (upBias != 0f && mask[NavSkill.GOTO_UP_STAIRS.ordinal()]) {
-                logits[NavSkill.GOTO_UP_STAIRS.ordinal()] += upBias;
+            if (totalDownBias != 0f || totalUpBias != 0f) {
+                logits = logits.clone();
+                if (totalDownBias != 0f && mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]) {
+                    logits[NavSkill.GOTO_DOWN_STAIRS.ordinal()] += totalDownBias;
+                }
+                if (totalUpBias != 0f && mask[NavSkill.GOTO_UP_STAIRS.ordinal()]) {
+                    logits[NavSkill.GOTO_UP_STAIRS.ordinal()] += totalUpBias;
+                }
             }
         }
         int picked = selectIndex(logits, mask);

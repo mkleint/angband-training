@@ -216,6 +216,27 @@ public final class NavExecutor {
             boolean autoInvenEnabled,
             boolean blockTownDive,
             int blockedStoresMask) {
+        return decide(sc, floor, townMemory, charContext, actions, townActions, frozen, oscillating,
+                autoInvenEnabled, blockTownDive, blockedStoresMask, Float.NaN);
+    }
+
+    /**
+     * Evaluates 1-tick panic interrupts, anti-stall guards, and the {@link NavPlanner} for the
+     * current snapshot, optionally supplying a cached live {@code GearEvaluator} kit surplus.
+     */
+    public Decision decide(
+            Snapshot sc,
+            FloorMemory floor,
+            TownMemory townMemory,
+            CharContext charContext,
+            int actions,
+            int townActions,
+            int frozen,
+            boolean oscillating,
+            boolean autoInvenEnabled,
+            boolean blockTownDive,
+            int blockedStoresMask,
+            float gearKitSurplus) {
         if (mode == NavMode.OFF || sc == null || floor == null) {
             return null;
         }
@@ -352,7 +373,8 @@ public final class NavExecutor {
                 searchesThisFloor,
                 restEligible,
                 restOnCooldown,
-                lootStep.isFound() ? lootStep.distance() : -1);
+                lootStep.isFound() ? lootStep.distance() : -1,
+                gearKitSurplus);
 
         NavSkill chosen;
         int navLegalBits = navLegalMaskBits(legal);
@@ -651,9 +673,15 @@ public final class NavExecutor {
         if (active == NavSkill.FETCH_LOOT) {
             return activeSkillSteps < LEARNED_LOOT_MAX_STEPS;
         }
-        if (active == NavSkill.GOTO_DOWN_STAIRS && depth > 0
-                && (RuleNavPlanner.isOutOfFood(ctx.snapshot(), ctx.pack()) || RuleNavPlanner.isOutOfLight(ctx.pack()))) {
-            return false;
+        if (active == NavSkill.GOTO_DOWN_STAIRS && depth > 0) {
+            int chp = ctx.snapshot().stat(Snapshot.CHP);
+            int mhp = ctx.snapshot().stat(Snapshot.MHP);
+            boolean lowHpCanRest = ctx.isLegal(NavSkill.SAFE_REST) && mhp > 0 && chp * 100 < mhp * 65;
+            if (lowHpCanRest
+                    || RuleNavPlanner.isOutOfFood(ctx.snapshot(), ctx.pack())
+                    || RuleNavPlanner.isOutOfLight(ctx.pack())) {
+                return false;
+            }
         }
         return activeSkillSteps < LEARNED_GOAL_MAX_STEPS;
     }

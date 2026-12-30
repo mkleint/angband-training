@@ -71,6 +71,50 @@ public final class SpellPanel {
         return panelName.equals(cut);
     }
 
+    /** Offensive damage spell names across all Angband 4.2.6 book classes (class.txt). */
+    private static final String[] ATTACK_SPELLS = {
+            // Mage
+            "Magic Missile", "Electric Arc", "Fire Ball", "Frost Bolt", "Acid Spray",
+            "Mana Bolt", "Thrust Away", "Shock Wave", "Explosion", "Mana Storm",
+            // Druid
+            "Stinking Cloud", "Lightning Strike", "Earth Rising", "Tremor", "Meteor Swarm",
+            "Rift", "Ice Storm", "Volcanic Eruption", "River of Lightning",
+            // Priest & Paladin
+            "Orb of Draining", "Spear of Light", "Dispel Undead", "Dispel Evil",
+            "Smite Evil", "Demon Bane", "Holy Word", "Spear of Oromë", "Light of Varda",
+            // Necromancer
+            "Nether Bolt", "Crush", "Vampire Strike", "Dispel Life", "Dark Spear",
+            "Annihilate", "Grond's Blow", "Unleash Chaos", "Fume of Mordor", "Storm of Darkness",
+            // Blackguard
+            "Whirlwind Attack", "Maim Foe", "Forceful Blow", "Quake"
+    };
+
+    /** Monster/trap/stair/mapping detection spell names across all Angband 4.2.6 book classes. */
+    private static final String[] DETECT_SPELLS = {
+            "Find Traps, Doors & Stairs", "Detect Monsters", "Treasure Detection",
+            "Reveal Monsters", "Detection", "Detect Life", "Sense Surroundings",
+            "Detect Evil", "Sense Invisible", "Clairvoyance", "Read Minds",
+            "Object Detection", "Detect Stairs", "Seek Battle"
+    };
+
+    /** True if {@code panelName} matches an offensive combat spell from {@code class.txt}. */
+    public static boolean isAttackSpell(String panelName) {
+        if (panelName == null || panelName.isEmpty()) return false;
+        for (String full : ATTACK_SPELLS) {
+            if (sameName(panelName, full)) return true;
+        }
+        return false;
+    }
+
+    /** True if {@code panelName} matches a detection/mapping/sense spell from {@code class.txt}. */
+    public static boolean isDetectSpell(String panelName) {
+        if (panelName == null || panelName.isEmpty()) return false;
+        for (String full : DETECT_SPELLS) {
+            if (sameName(panelName, full)) return true;
+        }
+        return false;
+    }
+
     /** The spells of one snapshot, with what the player can cast right now. */
     public static final class Spells {
         private final List<Spell> list;

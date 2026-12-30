@@ -146,7 +146,7 @@ Every phase below is self-contained, keeps existing champions runnable, and has 
 2. Trained CPU-portable `SkillPolicy` (`runs/skill-20261229-201308`, `val_acc = 83.10%`, `val_loss = 0.4174`).
 3. Integrated `--nav-mode learned --skill-model PATH` into `BcPlay` and ran `n=300, seed=1` `runs/sweep-nav-phase3-100` (`2.82×` wall speedup, `4.6×` depth/1k actions, `0%` 50k-action limit games, `2.74` depth on `learned-dive-t0.8`).
 
-### Phase 3.1: Non-Linear `DiveReadiness` & Stride-Balanced `SAFE_REST` (`skill-data-v2` — Agreed 2026-12-30)
+### Phase 3.1: Non-Linear `DiveReadiness` & Stride-Balanced `SAFE_REST` (`skill-data-v2` — Completed 2026-12-30)
 Forensics on `sweep-nav-phase3-100` (`games.csv` + `monster.txt`) confirmed that the 49 `Fang` / `Grip` deaths were **not** Town deaths (`town% = 0.7%`)—in Angband 4.2.6 `Fang` and `Grip` are **`depth:2` dungeon uniques**, and nearly all 49 deaths occurred on Depth 1–2 while the character was still **`clvl 1–2`** after premature diving. Meanwhile, `SAFE_REST` fired on only `0.6%` of nav steps due to 6:1 chain-stride dilution against 1-record `R&<Enter>` rests and binary HP/MP rest cues.
 
 Recorded Phase 3.1 design decisions (**Option 1A — Train + Runtime, Unique-Kill Tracking Deferred**):

@@ -58,7 +58,17 @@ source = "data/20261119-213357 (minLifeDepth=5, deathTail=50, horizon=200, strid
 size_mb = 458
 train_examples = 14_064_727
 val_examples = 1_094_115
-notes = "Borg-agnostic hindsight navigation skill supervision dataset extracted by SkillExampleExtractor."
+notes = "Phase 3 v1 Borg-agnostic hindsight navigation skill dataset extracted by SkillExampleExtractor."
+
+[datasets.skill_hindsight_v2]
+path = "runs/skill-data-v2"
+status = "derived-readonly"
+format = "SKIL v1 (.skil.gz, 118-dim SkillFeatureEncoder v2 with DiveReadiness + smooth rest deficits)"
+source = "data/20261119-213357 (minLifeDepth=5, deathTail=50, horizon=200, stride=8)"
+size_mb = 673
+train_examples = 19_918_813
+val_examples = 1_557_425
+notes = "Phase 3.1 hindsight navigation skill dataset with DiveReadiness sub-scores, spell portfolio, and smooth HP/MP rest cues."
 
 # ==============================================================================
 # 2. CHAMPION CHECKPOINTS (symlinked under `runs/champions/`)
@@ -104,6 +114,15 @@ symlink = "runs/champions/store"
 run_dir = "runs/store-20261219-091824"
 role = "Verified Production StorePolicy (Module B)"
 metrics = "val_acc=86.93% (buy=84.8%, sell=91.9%, leave=83.8%)"
+
+[models.skill_champion]
+symlink = "runs/champions/skill"
+run_dir = "runs/skill-v2-rw3.5"
+dataset = "runs/skill-data-v2"
+role = "Phase 3.1 Learned Navigation SkillPolicy v2 (304k ResMLP, 118-dim, CPU inference in BcPlay)"
+recipe = "12 ep, batch=4096, lr=2e-3, --rest-weight 3.5"
+metrics = "val_loss=0.4265, val_acc=82.52%, SAFE_REST_recall=93.74%, 8/8 sanity probes PASS"
+benchmark = "n=200 seed=1 t=0.8 (sweep-nav-phase31-200): v2-ready1.0-dive=2.94 (d>=5%=18.5%, stuck=1.0%, starv=0.5%, limit=0%, 39m39s = 2.53x faster); v2-pure=3.04 (d>=10%=8.0%)"
 
 # ==============================================================================
 # 3. ACTIVE CANDIDATES UNDER EVALUATION (2026-12-28 .. 2026-12-30)

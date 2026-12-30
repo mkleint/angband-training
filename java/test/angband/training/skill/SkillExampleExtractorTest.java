@@ -262,6 +262,17 @@ class SkillExampleExtractorTest {
                 "Walking into General Store must emit TOWN_SHOP_0");
         assertTrue(exs.stream().anyMatch(e -> e.label() == NavSkill.SAFE_REST.ordinal()),
                 "Pressing R& when wounded on safe tile must emit SAFE_REST");
+        SkillExample restEx = exs.stream()
+                .filter(e -> e.label() == NavSkill.SAFE_REST.ordinal())
+                .findFirst().orElseThrow();
+        assertEquals(SkillFeatureEncoder.FEAT_DIM, restEx.feats().length);
+        // 28/40 HP -> hpDeficit = 0.30, hpDeficitSq = 0.09, woundedAndStocked = 1.0
+        assertEquals(0.30f, restEx.feats()[SkillFeatureEncoder.OFF_PHASE31], 1e-3f);
+        assertEquals(0.09f, restEx.feats()[SkillFeatureEncoder.OFF_PHASE31 + 1], 1e-3f);
+        assertEquals(1.0f, restEx.feats()[SkillFeatureEncoder.OFF_PHASE31 + 3], 1e-3f);
+        for (float v : restEx.feats()) {
+            assertTrue(Float.isFinite(v), "Every encoded Phase 3.1 feature must be finite");
+        }
 
         // Verify .skil.gz write -> read binary round-trip
         Path file = tmp.resolve("test.skil.gz");

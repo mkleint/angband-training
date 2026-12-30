@@ -28,7 +28,35 @@ public record NavContext(
         int searchesThisFloor,
         boolean restEligible,
         boolean restOnCooldown,
-        int nearestLootDist) {
+        int nearestLootDist,
+        float gearKitSurplus) {
+
+    /** Backward-compatible constructor when neural {@code GearEvaluator} kit surplus is unavailable. */
+    public NavContext(
+            Snapshot snapshot,
+            FloorMemory floor,
+            FloorSummary summary,
+            TownMemory townMemory,
+            CharContext charContext,
+            PackInfo pack,
+            boolean[] legalMask,
+            int actions,
+            int townActions,
+            int frozen,
+            boolean oscillating,
+            boolean autoInvenEnabled,
+            boolean blockTownDive,
+            int visitedStoresThisTripMask,
+            int blockedStoresMask,
+            int searchesThisFloor,
+            boolean restEligible,
+            boolean restOnCooldown,
+            int nearestLootDist) {
+        this(snapshot, floor, summary, townMemory, charContext, pack, legalMask,
+                actions, townActions, frozen, oscillating, autoInvenEnabled, blockTownDive,
+                visitedStoresThisTripMask, blockedStoresMask, searchesThisFloor,
+                restEligible, restOnCooldown, nearestLootDist, Float.NaN);
+    }
 
     public boolean isLegal(NavSkill skill) {
         return skill != null && legalMask != null && skill.ordinal() < legalMask.length && legalMask[skill.ordinal()];

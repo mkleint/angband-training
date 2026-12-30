@@ -2,6 +2,7 @@ package angband.training.skill;
 
 import angband.training.AngbandEnv.PanelOffset;
 import angband.training.Snapshot;
+import angband.training.gear.CombatCalc;
 import angband.training.gear.GearCatalog;
 import angband.training.nav.FloorMemory;
 import angband.training.nav.FloorSummary;
@@ -253,6 +254,193 @@ class LearnedNavPlannerTest {
         boolean[] effHungry = LearnedNavPlanner.effectiveLegalMask(ctxHungry);
         assertTrue(effHungry[NavSkill.GOTO_UP_STAIRS.ordinal()],
                 "Out-of-food retreat must always keep GOTO_UP_STAIRS legal");
+    }
+
+    @Test
+    void diveReadinessSuppressesEarlyFragileDiveAndPreservesAntiStallEscapeValve() {
+        // Fragile clvl 1 High-Elf Mage on L1 with frontiers remaining & '>' known
+        Snapshot mageWithFrontier = makeCustomDungeonSnap(
+                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE, 1, 1, 10, 10, 8, 8, 8000,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Dagger (1d4) (+0,+0)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "############",
+                "#<..@..>..  ",
+                "############");
+        FloorMemory f1 = new FloorMemory();
+        f1.update(mageWithFrontier, new PanelOffset(true, 10, 10));
+        FloorSummary s1 = f1.summary(true);
+        boolean[] legal1 = new boolean[NavSkill.NUM_SKILLS];
+        legal1[NavSkill.EXPLORE.ordinal()] = true;
+        legal1[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        legal1[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
+        NavContext ctxFrontier = new NavContext(mageWithFrontier, f1, s1, new TownMemory(),
+                GearCatalog.parseCharContext(mageWithFrontier), PackInfo.fromSnapshot(mageWithFrontier),
+                legal1, 20, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+
+        // Even if raw model logits strongly prefer GOTO_DOWN_STAIRS (+5 vs +1), readiness suppresses premature dive
+        LearnedNavPlanner.LogitScorer preferDown = (feats, race, cls, mask) -> {
+            float[] logits = new float[NavSkill.NUM_SKILLS];
+            logits[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = 5.0f;
+            logits[NavSkill.EXPLORE.ordinal()] = 1.0f;
+            logits[NavSkill.GOTO_UP_STAIRS.ordinal()] = 0.0f;
+            return logits;
+        };
+        LearnedNavPlanner plannerOn = new LearnedNavPlanner(preferDown, 0.0, 0.0f, 0.0f, 1.0f, new Random(1));
+        assertEquals(NavSkill.EXPLORE, plannerOn.choose(ctxFrontier),
+                "Fragile clvl 1 Mage on L1 with frontiers must explore instead of diving prematurely");
+
+        // With readinessScale=0.0, raw logits win cleanly
+        LearnedNavPlanner plannerOff = new LearnedNavPlanner(preferDown, 0.0, 0.0f, 0.0f, 0.0f, new Random(1));
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, plannerOff.choose(ctxFrontier),
+                "readinessScale=0.0 must disable DiveReadiness suppression");
+
+        // Anti-stall escape valve: same clvl 1 Mage on EXHAUSTED L1 (0 frontiers, 0 loot) -> GOTO_DOWN_STAIRS MUST stay legal!
+        Snapshot mageExhausted = makeCustomDungeonSnap(
+                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE, 1, 1, 10, 10, 8, 8, 8000,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Dagger (1d4) (+0,+0)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "############",
+                "#<..@..>...#",
+                "############");
+        FloorMemory f2 = new FloorMemory();
+        f2.update(mageExhausted, new PanelOffset(true, 10, 10));
+        FloorSummary s2 = f2.summary(true);
+        assertEquals(0, s2.frontierTiles());
+        assertEquals(0, s2.reachableLoot());
+        boolean[] legal2 = new boolean[NavSkill.NUM_SKILLS];
+        legal2[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        legal2[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
+        NavContext ctxExhausted = new NavContext(mageExhausted, f2, s2, new TownMemory(),
+                GearCatalog.parseCharContext(mageExhausted), PackInfo.fromSnapshot(mageExhausted),
+                legal2, 200, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, plannerOn.choose(ctxExhausted),
+                "Exhausted floor anti-stall valve must keep GOTO_DOWN_STAIRS legal and never trap the agent");
+    }
+
+    @Test
+    void readyWarriorGetsPositiveDownBiasAndWoundedDescentGuardPrefersSafeRest() {
+        // Ready clvl 6 stocked Warrior on L1 with tied logits -> readiness breaks tie toward GOTO_DOWN_STAIRS
+        Snapshot readyWarr = makeCustomDungeonSnap(
+                CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, 1, 6, 75, 75, 0, 0, 8500,
+                new String[] {
+                        "a) 5 Rations of Food   4.0 lb",
+                        "b) 5 Potions of Cure Light Wounds   2.0 lb",
+                        "c) 4 Scrolls of Phase Door   2.0 lb"
+                },
+                new String[] {
+                        "a) Wielding      a Long Sword (2d5) (+3,+4)",
+                        "f) Light source  a Wooden Torch (4500 turns)",
+                        "g) On body       Soft Leather Armour [8,+2]"
+                },
+                "############",
+                "#<..@..>..  ",
+                "############");
+        FloorMemory fw = new FloorMemory();
+        fw.update(readyWarr, new PanelOffset(true, 10, 10));
+        boolean[] legal = new boolean[NavSkill.NUM_SKILLS];
+        legal[NavSkill.EXPLORE.ordinal()] = true;
+        legal[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        legal[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
+        NavContext ctxWarr = new NavContext(readyWarr, fw, fw.summary(true), new TownMemory(),
+                GearCatalog.parseCharContext(readyWarr), PackInfo.fromSnapshot(readyWarr),
+                legal, 50, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        LearnedNavPlanner.LogitScorer tiedLogits = (feats, race, cls, mask) -> new float[NavSkill.NUM_SKILLS];
+        LearnedNavPlanner planner = new LearnedNavPlanner(tiedLogits, 0.0, 0.0f, 0.0f, 1.0f, new Random(1));
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, planner.choose(ctxWarr),
+                "Ready clvl 6 Warrior should get positive readiness bias toward GOTO_DOWN_STAIRS");
+
+        // Wounded Warrior (40/75 HP = 53% < 65%) with SAFE_REST legal -> GOTO_DOWN_STAIRS masked out!
+        Snapshot woundedWarr = makeCustomDungeonSnap(
+                CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, 2, 6, 40, 75, 0, 0, 8500,
+                new String[] {"a) 5 Rations of Food   4.0 lb"},
+                new String[] {
+                        "a) Wielding      a Long Sword (2d5) (+3,+4)",
+                        "f) Light source  a Wooden Torch (4500 turns)"
+                },
+                "############",
+                "#<..@..>...#",
+                "############");
+        FloorMemory fw2 = new FloorMemory();
+        fw2.update(woundedWarr, new PanelOffset(true, 10, 10));
+        boolean[] legalRest = new boolean[NavSkill.NUM_SKILLS];
+        legalRest[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        legalRest[NavSkill.SAFE_REST.ordinal()] = true;
+        NavContext ctxWounded = new NavContext(woundedWarr, fw2, fw2.summary(true), new TownMemory(),
+                GearCatalog.parseCharContext(woundedWarr), PackInfo.fromSnapshot(woundedWarr),
+                legalRest, 50, 0, 0, false, true, false, 0, 0, 0, true, false, -1);
+        boolean[] effWounded = LearnedNavPlanner.effectiveLegalMask(ctxWounded);
+        assertFalse(effWounded[NavSkill.GOTO_DOWN_STAIRS.ordinal()],
+                "Below 65% HP with SAFE_REST legal & supplied must guard against descending wounded");
+        assertTrue(effWounded[NavSkill.SAFE_REST.ordinal()]);
+    }
+
+    private static Snapshot makeCustomDungeonSnap(int race, int cls, int depth, int clvl,
+            int chp, int mhp, int csp, int msp, int food, String[] invenRows, String[] equipRows, String... mapLines) {
+        int[] stats = new int[Snapshot.NSTATS];
+        stats[Snapshot.DEPTH] = depth;
+        stats[Snapshot.MAX_DEPTH] = depth;
+        stats[Snapshot.LEV] = clvl;
+        stats[Snapshot.MAX_LEV] = clvl;
+        stats[Snapshot.CHP] = chp;
+        stats[Snapshot.MHP] = mhp;
+        stats[Snapshot.CSP] = csp;
+        stats[Snapshot.MSP] = msp;
+        stats[Snapshot.AU] = 80;
+        stats[Snapshot.TURN] = 100;
+        stats[Snapshot.FOOD] = food;
+        stats[Snapshot.RACE] = race;
+        stats[Snapshot.CLASS] = cls;
+        char[] chars = new char[Snapshot.CELLS];
+        byte[] attrs = new byte[Snapshot.CELLS];
+        char[] pchars = new char[Snapshot.PANELS * Snapshot.CELLS];
+        byte[] pattrs = new byte[Snapshot.PANELS * Snapshot.CELLS];
+        Arrays.fill(chars, ' ');
+        Arrays.fill(attrs, (byte) 1);
+        Arrays.fill(pchars, ' ');
+        Arrays.fill(pattrs, (byte) 1);
+        putRow(chars, 1, "Human       ");
+        putRow(chars, 3, "Adventurer  ");
+        putRow(chars, 4, String.format("LEVEL     %2d", clvl));
+        putPanelRow(pchars, Snapshot.MONLIST, 0, "You can see no monsters.");
+        for (int i = 0; i < invenRows.length; i++) {
+            putPanelRow(pchars, Snapshot.INVEN, i + 1, invenRows[i]);
+        }
+        for (String eq : equipRows) {
+            if (eq.length() < 2) continue;
+            int row = switch (eq.charAt(0)) {
+                case 'a' -> 0; case 'b' -> 1; case 'c' -> 2; case 'd' -> 3;
+                case 'e' -> 4; case 'f' -> 5; case 'g' -> 6; case 'h' -> 7;
+                case 'i' -> 8; case 'j' -> 9; case 'k' -> 10; case 'l' -> 11;
+                default -> -1;
+            };
+            if (row >= 0) putPanelRow(pchars, Snapshot.EQUIP, row, eq);
+        }
+        int cx = 0, cy = 0;
+        for (int vy = 0; vy < mapLines.length; vy++) {
+            for (int vx = 0; vx < mapLines[vy].length(); vx++) {
+                char c = mapLines[vy].charAt(vx);
+                int sx = FloorMemory.COL_MAP + vx;
+                int sy = FloorMemory.ROW_MAP + vy;
+                chars[sy * Snapshot.COLS + sx] = c;
+                if (c == '@') { cx = sx; cy = sy; }
+            }
+        }
+        ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int s : stats) b.putInt(s);
+        b.putShort((short) cx);
+        b.putShort((short) cy);
+        for (char c : chars) b.putChar(c);
+        b.put(attrs);
+        for (char c : pchars) b.putChar(c);
+        b.put(pattrs);
+        b.flip();
+        return Snapshot.read(b);
     }
 
     private static Snapshot makeDungeonSnap(int depth, int chp, int mhp, int food, int foodItems, String... mapLines) {

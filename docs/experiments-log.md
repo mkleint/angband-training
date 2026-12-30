@@ -321,12 +321,33 @@ Following [`floor-memory-and-skill-plan.md`](floor-memory-and-skill-plan.md), we
    - **Premature L1→L2/L3 diving into Depth-2 uniques (`Fang` deaths `2% → 9%`, #1 killer; `Fang + Grip` `16%` of all deaths):** Cross-checking `angband/lib/gamedata/monster.txt` (`Fang` and `Grip` are `depth:2` dungeon uniques, **not** Town monsters; `town% = 0.7%`) against `learned-dive-t0.8/games.csv` confirmed all 49 `Fang`/`Grip` deaths occurred in the dungeon (overwhelmingly at `max_depth = 2` while still `clvl 1–2` with `10–22` MHP). Applying flat `--skill-down-bias 1.0` unconditionally pushed fragile `clvl 1–2` Casters/Hybrids down L1–L3 stairs before gaining their early HP and spell-tier levels.
    - **`SAFE_REST` under-firing (`0.5%–0.6%` of nav actions):** Due to 6:1 chain-stride sampling dilution against 1-record `R&<Enter>` rests and coarse binary rest features (`chp < mhp`), `SkillPolicy` under-predicted `SAFE_REST` (`8.5%` on Sanity Probe #3); once `--skill-up-bias -0.5` suppressed `<`, wounded/low-MP characters (`55%–85%` HP) pushed into fresh rooms/stairs without resting.
 
+### 9.4 Phase 3.1: Non-Linear `DiveReadiness` & Stride-Balanced `SAFE_REST` (`skill-v2-rw3.5`, Completed 2026-12-30)
+
+Implemented **Option 1A** (`DiveReadiness.java`, `SpellPanel` attack/detect classifiers, cached live `GearEvaluator.evaluateKitSurplus`, backward-compatible `118`-dim `SkillFeatureEncoder` v2 / `SkillPolicy(featDim)` / `SkillEvaluator`, `--rest-weight 3.5` stride compensation in `SkillTrain`, and `--skill-readiness-scale` modulation with anti-stall escape valve in `LearnedNavPlanner`; unique-monster kill tracking deferred to deeper play):
+- **Dataset (`runs/skill-data-v2`, `673 MB`, `featDim=118`):** `19,918,813` train examples (`SAFE_REST: 942,455` / `4.73%`), `1,557,425` val examples (`SAFE_REST: 81,361` / `5.22%`).
+- **Checkpoint (`runs/skill-v2-rw3.5`, `304k` params, 12 ep, `batch 4096, lr 2e-3, --rest-weight 3.5`, `724.6s` on MPS):** Best epoch 12 hit `val_loss = 0.4265`, `val_acc = 82.52%`, `macro_acc = 50.35%`, lifting held-out **`SAFE_REST` recall from `81.0% → 93.74%`**. Passed **`8/8` CPU sanity probes** (including Probe 3a wounded & stocked `SAFE_REST = 82.0%` vs `12.8%` in v1, Probe 4b `GOTO_DOWN_STAIRS = 98.4%`, and Probe 5a/5b early-floor readiness).
+
+#### Paired `n=200, seed=1` Evaluation (`runs/sweep-nav-phase31-200`, `r1a` + Dec 28 Helpers, `t=0.8`)
+
+| Config (`n=200, seed=1`) | `d_mean ± sd` | `p90` / `Max` | `d>=5%` / `d>=10%` | W / H / C (`23/82/95`) | `clvl` | `Stuck%` | `Limit%` | `Starv%` | `Fang` (`Fang+Grip`) | `SAFE_REST/g` | `Wall` |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| `full-t0.8` (`nav-off` anchor) | `2.90 ± 3.17` | `7.0` / `21` | `15.5%` / `4.0%` | `7.09 / 2.94 / 1.86` | `4.08` | `6.0%` | `4.5%` | `2.0%` | `2.0%` (`9.5%`) | — | `1:28:22` |
+| `learned-dive-t0.8` (Phase 3, 200p/300g) | `2.77` *(2.74)* | `6.0` / `15` | `16.0%` / `3.0%` | `6.94 / 2.74 / 1.74` | `3.52` | `2.0%` | `0.0%` | `3.5%` | `9.3%` (`16.3%`) | `7.75` | `0:54:18` *(300g)* |
+| **`v2-pure-t0.8`** (`r=0.0`) | **`3.04 ± 3.48`** | `7.0` / **`23`** | `16.5%` / **`8.0%`** | **`7.09`** / `3.49` / **`1.68`** | `4.05` | `6.5%` | `0.5%` | `0.5%` | `8.5%` (`14.0%`) | `12.22` (`+58%`) | `0:57:58` |
+| **`v2-ready1.0-t0.8`** (`r=1.0`) | `2.88 ± 3.20` | `6.0` / `20` | `18.0%` / `5.5%` | `6.35 / 3.50 / 1.51` | **`4.16`** | `5.5%` | `0.0%` | **`0.0%`** | `4.5%` (`9.0%`) | `11.21` (`+45%`) | `1:10:49` |
+| **`v2-ready1.0-dive-t0.8`** (`r=1.0, +0.5/-0.25`) | **`2.94 ± 3.07`** | **`8.0`** / `18` | **`18.5%`** / `5.5%` | `5.39` / **`3.78`** / `1.62` | **`3.94`** | **`1.0%`** | **`0.0%`** | **`0.5%`** | **`2.0%` (`8.0%`)** | **`12.28` (`+58%`)** | **`0:39:39`** |
+
+#### Key Paired Statistical Verdicts (`angband-sweep compare`, `n=200, seed=1`)
+- **`v2-ready1.0-dive-t0.8` vs `full-t0.8` (`nav-off`):** Depth `2.90 → 2.94` (`p=0.873`, `d>=5% +3.0pp`), **`Stuck% 6.0% → 1.0%`** (`p_holm=0.0063`), **`Limit% 4.5% → 0.0%`** (`p_holm=0.0039`), **`Frozen% -1.61pp`** (`p_holm<0.0001`), **`sec/g 471 → 186s` (`2.53×` faster, `p_holm<0.0001`)**, **`Studied +0.41/g`** (`p_holm=0.0002`), `clvl` recovered (`4.08 → 3.94`, n.s.), `Town% = 0.0%`, `0` auto-wield oscillations.
+- **`v2-ready1.0-dive-t0.8` vs `learned-dive-t0.8` (Phase 3):** **`clvl +0.42`** (`3.52 → 3.94`, `p=0.0304`), **`Fang` deaths slashed `9.3% → 2.0%`** (`Fang + Grip` halved `16.3% → 8.0%`), `Starv% 3.5% → 0.5%` (`p=0.070`), `SAFE_REST/g +58%` (`7.75 → 12.28`), and `Stuck%` cut `-5.50pp` vs `v2-pure-t0.8` (`p_holm=0.0068`).
+- **`v2-pure-t0.8` vs `learned-dive-t0.8`:** Highest `d_mean = 3.04` and **`d>=10% = 8.0%`** (`+5.0pp`, `p=0.0414`), **`clvl +0.53`** (`p=0.0217`), `Warrior = 7.09`, proving `SkillPolicy` v2 absorbed the readiness & rest cues directly, while runtime `DiveReadiness` + mild stair bias in `v2-ready1.0-dive-t0.8` adds the `Stuck%` (`6.5% → 1.0%`), `Fang` (`8.5% → 2.0%`), and speed (`58m → 39m39s`) wins (at a mild conservatism trade-off for Warriors `7.09 → 5.39`).
+
 ---
 
-## 10. Next Planned Steps (Phase 3.1 `DiveReadiness` + `SAFE_REST` Retrain → Phase 4 Short-Horizon RL)
+## 10. Next Planned Steps (Phase 4 Short-Horizon Skill & Tactical RL)
 
-1. **Phase 3.1 `DiveReadiness` & `SAFE_REST` Retraining (Option 1A — Train + Runtime; Unique-Kill Tracking Deferred to Deep Play):**
-   - Implement continuous `DiveReadiness` combining: (a) non-linear class-fragility early level target $L_{\text{req}}(d, \text{cls})$ with decaying level weight $w_{\text{lvl}}(d) = 1/(1+(d/18)^2)$ + deep compression above `d = 25`, (b) MHP vs $\text{MHP}_{\text{req}}(d) = 14 + 8.5\,d^{0.85}$ + `SpellPanel` attack/escape/detect/heal unlocks, (c) `CombatCalc` + AC + depth-gated `FREE_ACT`/`SEE_INVIS`/`rPois`/`rBase4` milestones (plus cached live `GearEvaluator` kit-surplus over `EMPTY` slots), and (d) `lfDanger` at `d >= 15`, with an anti-stall escape valve once `frontierTiles == 0 && reachableLoot == 0`.
-   - Add smooth HP/MP deficit + `DiveReadiness` features to `SkillFeatureEncoder` (preserving backward-compatible loading for 98-dim v1 checkpoints), compensate 1-shot `SAFE_REST` stride imbalance in `SkillTrain`, re-extract `runs/skill-data-v2`, retrain `SkillPolicy` v2, and validate via paired `n=200, seed=1` sweep against `sweep-20261228-212708/full-t0.8` and `sweep-nav-phase3-100/learned-dive-t0.8`.
+1. **(Optional Quick Follow-Up) Warrior `DiveReadiness` Calibration:** Inspect why `v2-ready1.0-dive-t0.8` boosted Hybrids (`2.94 → 3.78`) while holding Warriors (`5.39` vs `7.09` in `v2-pure-t0.8`), e.g. softening `B_WARRIOR` or `readinessScale` for melee classes.
 2. **Phase 4 Short-Horizon Self-Play RL (Replaces Flat Primitive-Action RL):**
-   - Leverage the `~3×` faster rollout throughput and compressed `~30–80` decision/floor horizon for strategic RL over `SkillPolicy` and bounded `5–25`-turn tactical combat RL over `BcPolicyV2` (especially L1–3 fragile Casters and `HAD_FOOD`/`HAD_POISON_CURE` survival).
+   - With `FloorMemory + SkillPolicy v2` running **`2.5×–3×` faster** (`39m39s` per 200 games), `1.0%` stuck, `0.0%` limit timeouts, `0.5%` starvation, and a compressed `~30–80` decisions/floor horizon:
+     - **Strategic RL over `SkillPolicy` (`runs/champions/skill`):** Optimize floor-progression / survival returns directly over macro-skill choices (PPO / ReST / AWR).
+     - **Short-Horizon Tactical RL over `BcPolicyV2`:** Bounded `5–25`-turn combat encounter windows targeting L1–3 fragile Casters (`1.62–1.86` depth) and `HAD_FOOD`/`HAD_POISON_CURE` execution without 10,000-step corridor variance.

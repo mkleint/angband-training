@@ -70,7 +70,10 @@ public record PackInfo(
         boolean lfKnown,
         float lfDanger,
         float lfStuff,
-        float sidebarAc) {
+        float sidebarAc,
+        int learnedSpellCount,
+        boolean hasAttackSpell,
+        boolean hasDetectSpell) {
 
     private static final long NO_FUEL_MASK = 1L << GearProps.flagIndex("NO_FUEL");
 
@@ -117,6 +120,26 @@ public record PackInfo(
                 || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_TELEPORT)
                 || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_TELEPORT_LEVEL);
         boolean hasRecallSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_RECALL);
+        int maxManaForSp = Math.max(1, s.stat(Snapshot.MSP));
+        int learnedSpellCount = 0;
+        boolean hasAttackSpell = false;
+        boolean hasDetectSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_DETECT_MON)
+                || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_DETECT_TRAP_DOOR)
+                || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_MAPPING)
+                || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_SEE_INVIS);
+        for (SpellPanel.Spell sp : spells) {
+            if (!sp.learned() || !sp.bookCarried()) continue;
+            learnedSpellCount++;
+            if (sp.mana() <= maxManaForSp) {
+                if (!hasAttackSpell && sp.fail() <= 45 && SpellPanel.isAttackSpell(sp.name())) {
+                    hasAttackSpell = true;
+                }
+                if (!hasDetectSpell && sp.fail() <= SpellPanel.MAX_SUBSTITUTE_FAIL
+                        && SpellPanel.isDetectSpell(sp.name())) {
+                    hasDetectSpell = true;
+                }
+            }
+        }
 
         GearItem[] eq = gc.parseEquipment(s);
         GearItem light = eq[GearProps.EQ_LIGHT];
@@ -322,6 +345,9 @@ public record PackInfo(
                 st[StatusParser.IDX_LF_KNOWN] > 0f,
                 st[StatusParser.IDX_LF_DANGER],
                 st[StatusParser.IDX_LF_STUFF],
-                st[StatusParser.IDX_AC] * 100f);
+                st[StatusParser.IDX_AC] * 100f,
+                learnedSpellCount,
+                hasAttackSpell,
+                hasDetectSpell);
     }
 }

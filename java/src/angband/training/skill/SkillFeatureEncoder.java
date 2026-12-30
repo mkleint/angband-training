@@ -36,9 +36,14 @@ public final class SkillFeatureEncoder {
     public static final int OFF_COMBAT = 40;        // 10 floats: equip, AC, melee DPS, resists/flags
     public static final int OFF_FLOOR = 50;         // 18 floats: FloorSummary, level feeling, rest cue
     public static final int OFF_TOWN = 68;          // 30 floats: 7*4 per-store + townActions + needsSupplies
-    public static final int FEAT_DIM = 98;
+    /** Legacy v1 feature count (indices 0..97 preserved bit-identically). */
+    public static final int FEAT_DIM_V1 = 98;
+    public static final int OFF_PHASE31 = 98;       // 20 floats: smooth rest cues, spell portfolio, DiveReadiness
+    public static final int FEAT_DIM = 118;
 
     private static final int MOD_BLOWS = GearProps.modIndex("BLOWS");
+    private static final int MOD_SHOTS = GearProps.modIndex("SHOTS");
+    private static final int MOD_MIGHT = GearProps.modIndex("MIGHT");
     private static final long FLAG_FREE_ACT = 1L << GearProps.flagIndex("FREE_ACT");
     private static final long FLAG_SEE_INVIS = 1L << GearProps.flagIndex("SEE_INVIS");
     private static final long FLAG_PROT_CONF = 1L << GearProps.flagIndex("PROT_CONF");
@@ -64,9 +69,12 @@ public final class SkillFeatureEncoder {
             int equipWeightTenths,
             int offWeaponToDam,
             int extraBlows,
+            int extraShots,
+            int extraMight,
             long resMask,
             long flagMask,
-            GearItem weapon) {
+            GearItem weapon,
+            GearItem bow) {
 
         public static EquipCombatStats fromSnapshot(Snapshot sc, CharContext cc) {
             GearItem[] eq = GearCatalog.get().parseEquipment(sc);
@@ -76,6 +84,8 @@ public final class SkillFeatureEncoder {
             int equipWeightTenths = 0;
             int offWeaponToDam = 0;
             int extraBlows = 0;
+            int extraShots = 0;
+            int extraMight = 0;
             for (int i = 0; i < GearProps.NUM_EQUIP; i++) {
                 GearItem g = eq[i];
                 if (g == null || !g.present) continue;
@@ -88,9 +98,16 @@ public final class SkillFeatureEncoder {
                 if (MOD_BLOWS >= 0) {
                     extraBlows += Math.round(g.mods[MOD_BLOWS]);
                 }
+                if (MOD_SHOTS >= 0) {
+                    extraShots += Math.round(g.mods[MOD_SHOTS]);
+                }
+                if (MOD_MIGHT >= 0) {
+                    extraMight += Math.round(g.mods[MOD_MIGHT]);
+                }
             }
             return new EquipCombatStats(filledEquipSlots, equipAc, equipWeightTenths,
-                    offWeaponToDam, extraBlows, eqSum.resMask(), eqSum.flagMask(), eq[GearProps.EQ_WEAPON]);
+                    offWeaponToDam, extraBlows, extraShots, extraMight,
+                    eqSum.resMask(), eqSum.flagMask(), eq[GearProps.EQ_WEAPON], eq[GearProps.EQ_BOW]);
         }
     }
 
@@ -264,6 +281,45 @@ public final class SkillFeatureEncoder {
             }
         }
         out[p++] = pack.needsTownSupplies() ? 1f : 0f;
+
+        // --- Group H: Phase 3.1 Smooth Rest, Spell Portfolio & DiveReadiness (20 floats, indices 98..117) ---
+        p = off + OFF_PHASE31;
+        float hpDeficit = mhp > 0 ? clamp(1f - (float) chp / mhp, 0f, 1f) : 0f;
+        float mpDeficit = msp > 0 ? clamp(1f - (float) csp / msp, 0f, 1f) : 0f;
+        boolean woundedAndStocked = mhp > 0 && chp < 0.80f * mhp && ctx.restEligible();
+        boolean lowMpAndStocked = msp > 0 && csp < 0.60f * msp && ctx.restEligible();
+        out[p++] = hpDeficit;
+        out[p++] = hpDeficit * hpDeficit;
+        out[p++] = mpDeficit;
+        out[p++] = woundedAndStocked ? 1f : 0f;
+        out[p++] = lowMpAndStocked ? 1f : 0f;
+
+        out[p++] = clamp(pack.learnedSpellCount() / 10f, 0f, 2f);
+        out[p++] = pack.hasAttackSpell() ? 1f : 0f;
+        out[p++] = pack.hasDetectSpell() ? 1f : 0f;
+
+        // Deterministic DiveReadiness (gearKitSurplus = NaN) keeps offline train and live serve features bit-identical.
+        DiveReadiness.Assessment nextReady = DiveReadiness.assess(sc, cc, pack, eqStats, depth + 1, Float.NaN);
+        out[p++] = nextReady.levelDeficit();
+        out[p++] = nextReady.levelWeight();
+        out[p++] = nextReady.mhpRatioVsReq();
+        out[p++] = nextReady.spellKitScore();
+        out[p++] = nextReady.equipPowerScore();
+        out[p++] = nextReady.resistReadyScore();
+        out[p++] = nextReady.supplyReadyScore();
+        out[p++] = nextReady.dangerPenalty();
+        out[p++] = nextReady.compositeMargin();
+
+        if (depth > 0) {
+            DiveReadiness.Assessment curReady = DiveReadiness.assess(sc, cc, pack, eqStats, depth, Float.NaN);
+            out[p++] = curReady.compositeMargin();
+            out[p++] = curReady.levelDeficit();
+            out[p++] = (sum.frontierTiles() == 0 && sum.reachableLoot() == 0) ? 1f : 0f;
+        } else {
+            out[p++] = 0f;
+            out[p++] = 0f;
+            out[p++] = 0f;
+        }
     }
 
     public static int clampRace(int race) {

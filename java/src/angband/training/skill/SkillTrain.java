@@ -64,6 +64,7 @@ public final class SkillTrain {
                   --lr X                    initial Adam learning rate (default 1e-3)
                   --class-weight-power P    dampened inverse-frequency power 0..0.5 (default 0.0 = uniform)
                   --class-weight-cap C      max per-class weight multiplier (default 4.0)
+                  --rest-weight W           multiplier for 1-shot SAFE_REST loss weight (default 3.5)
                   --seed S                  RNG seed (default 1)
                 """);
         System.exit(2);
@@ -158,6 +159,7 @@ public final class SkillTrain {
         float lr = 1e-3f;
         float classWeightPower = 0.0f;
         float classWeightCap = 4.0f;
+        float restWeight = 3.5f;
         long seed = 1L;
 
         for (int i = 0; i < args.length; i++) {
@@ -171,6 +173,7 @@ public final class SkillTrain {
                 case "--lr" -> lr = Float.parseFloat(args[++i]);
                 case "--class-weight-power" -> classWeightPower = Float.parseFloat(args[++i]);
                 case "--class-weight-cap" -> classWeightCap = Float.parseFloat(args[++i]);
+                case "--rest-weight" -> restWeight = Float.parseFloat(args[++i]);
                 case "--seed" -> seed = Long.parseLong(args[++i]);
                 case "-h", "--help" -> usage();
                 default -> usage();
@@ -202,8 +205,12 @@ public final class SkillTrain {
         }
 
         float[] classWeights = computeClassWeights(train.classCounts, train.n, classWeightPower, classWeightCap);
-        if (classWeightPower > 0f) {
-            System.out.printf("class weights (power=%.2f, cap=%.1f):%n", classWeightPower, classWeightCap);
+        if (restWeight != 1.0f) {
+            classWeights[NavSkill.SAFE_REST.ordinal()] *= restWeight;
+        }
+        if (classWeightPower > 0f || restWeight != 1.0f) {
+            System.out.printf("class weights (power=%.2f, cap=%.1f, restWeight=%.2f):%n",
+                    classWeightPower, classWeightCap, restWeight);
             for (NavSkill sk : NavSkill.values()) {
                 if (train.classCounts[sk.ordinal()] > 0) {
                     System.out.printf("  %-20s count=%,9d  weight=%.3f%n",
@@ -286,6 +293,7 @@ public final class SkillTrain {
                         bestEval = ev;
                         bestEpoch = ep;
                         model.setProperty("Epoch", String.valueOf(ep));
+                        model.setProperty("FeatDim", String.valueOf(policy.featDim()));
                         model.save(out, "skill");
                         marker = " *";
                     }
@@ -515,8 +523,27 @@ public final class SkillTrain {
         System.out.println("2. Out-of-food at Depth 4 (0 food, FOOD=1800, <, >, frontier reachable): " + r2);
         check(tally, "Out-of-food Depth 4 -> GOTO_UP_STAIRS", r2.best == NavSkill.GOTO_UP_STAIRS);
 
-        // Probe 3: Wounded character (18/65 HP, safe tile, 4 rations, frontier & SAFE_REST legal) -> SAFE_REST
-        ProbeCase wounded = buildDungeonProbe(
+        // Probe 3a: Wounded & stocked mid-floor (35/65 HP, 3 CLW, 4 rations, safe tile, SAFE_REST + EXPLORE + < legal) -> SAFE_REST
+        ProbeCase woundedStocked = buildDungeonProbe(
+                CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                3, 3, 6, 35, 65, 0, 0, 80, 7500, 450, 600,
+                new String[] {
+                        "a) 4 Rations of Food   3.2 lb",
+                        "b) 3 Potions of Cure Light Wounds   1.2 lb"
+                },
+                new String[] {
+                        "a) Wielding      a Long Sword (2d5) (+2,+2)",
+                        "f) Light source  a Wooden Torch (4000 turns)"
+                },
+                "############################################",
+                "#<............................@...........  ",
+                "############################################");
+        ProbeResult r3a = scoreProbe(eval, woundedStocked);
+        System.out.println("3a. Wounded & stocked (35/65 HP, 3 CLW, 4 rations, SAFE_REST + EXPLORE + < legal): " + r3a);
+        check(tally, "Wounded & stocked safe tile -> SAFE_REST", r3a.best == NavSkill.SAFE_REST);
+
+        // Probe 3b: Critically wounded & 0 heals (18/65 HP, 0 CLW, 4 rations, < + EXPLORE + SAFE_REST legal) -> < or SAFE_REST
+        ProbeCase woundedDepleted = buildDungeonProbe(
                 CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
                 3, 3, 6, 18, 65, 0, 0, 80, 7500, 450, 600,
                 new String[] {"a) 4 Rations of Food   3.2 lb"},
@@ -527,9 +554,10 @@ public final class SkillTrain {
                 "################",
                 "#<.....@......  ",
                 "################");
-        ProbeResult r3 = scoreProbe(eval, wounded);
-        System.out.println("3. Wounded (18/65 HP, safe tile, 4 rations, frontier & SAFE_REST legal): " + r3);
-        check(tally, "Wounded safe tile -> SAFE_REST", r3.best == NavSkill.SAFE_REST);
+        ProbeResult r3b = scoreProbe(eval, woundedDepleted);
+        System.out.println("3b. Critically wounded & 0 heals (18/65 HP, 0 CLW, 4 rations, < legal): " + r3b);
+        check(tally, "Critically wounded & 0 heals -> GOTO_UP_STAIRS or SAFE_REST",
+                r3b.best == NavSkill.GOTO_UP_STAIRS || r3b.best == NavSkill.SAFE_REST);
 
         // Probe 4A: Town character with 0 food and 80 AU (TOWN_SHOP_0 & GOTO_DOWN_STAIRS known) -> TOWN_SHOP_0
         ProbeCase townHungry = buildTownProbe(
@@ -545,11 +573,16 @@ public final class SkillTrain {
         System.out.println("4a. Town (0 food, 80 AU, TOWN_SHOP_0 & > known): " + r4a);
         check(tally, "Town 0 food + 80 AU -> TOWN_SHOP_0", r4a.best == NavSkill.TOWN_SHOP_0);
 
-        // Probe 4B: Town character fully stocked with all relevant stores visited -> GOTO_DOWN_STAIRS
-        int allVisited = (1 << StoreScreen.NUM_STORES) - 1;
-        ProbeCase townStocked = buildTownProbe(
+        // Probe 4B: Town character fully stocked with stores 0..5 visited (reflecting runtime effectiveLegalMask)
+        int mainStoresVisited = (1 << StoreScreen.STORE_GENERAL)
+                | (1 << StoreScreen.STORE_ARMOR)
+                | (1 << StoreScreen.STORE_WEAPON)
+                | (1 << StoreScreen.STORE_BOOK)
+                | (1 << StoreScreen.STORE_ALCHEMY)
+                | (1 << StoreScreen.STORE_MAGIC);
+        ProbeCase townStockedRaw = buildTownProbe(
                 CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
-                5, 3, 65, 65, 25, 9500, allVisited, 30,
+                5, 3, 65, 65, 25, 9500, mainStoresVisited, 30,
                 new String[] {
                         "a) 6 Rations of Food   4.8 lb",
                         "b) 3 Wooden Torches (5000 turns)   6.6 lb",
@@ -562,9 +595,36 @@ public final class SkillTrain {
                         "g) On body       Soft Leather Armour [8,+2]"
                 },
                 false);
-        ProbeResult r4b = scoreProbe(eval, townStocked);
-        System.out.println("4b. Town (fully stocked, all stores visited, > known): " + r4b);
-        check(tally, "Town stocked & visited -> GOTO_DOWN_STAIRS", r4b.best == NavSkill.GOTO_DOWN_STAIRS);
+        boolean[] effTownMask = LearnedNavPlanner.effectiveLegalMask(townStockedRaw.ctx);
+        ProbeResult r4bRaw = scoreProbe(eval, townStockedRaw);
+        ProbeResult r4bEff = scoreProbe(eval, new ProbeCase(townStockedRaw.ctx, effTownMask));
+        System.out.println("4b. Town (stocked, stores 0..5 visited, 25 AU) effMask=" + r4bEff + " | raw=" + r4bRaw);
+        check(tally, "Town stocked (effectiveLegalMask) -> GOTO_DOWN_STAIRS", r4bEff.best == NavSkill.GOTO_DOWN_STAIRS);
+
+        // Probe 5a vs 5b: Early-floor DiveReadiness (clvl 1 High-Elf Mage on L1 with frontiers -> EXPLORE;
+        // clvl 6 stocked Warrior on explored L1 -> GOTO_DOWN_STAIRS)
+        ProbeCase earlyMage = buildDungeonProbe(
+                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE,
+                1, 1, 1, 10, 10, 8, 8, 80, 7500, 180, 200,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Dagger (1d4) (+0,+0)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "################",
+                "#<.....@..>...  ",
+                "################");
+        ProbeResult r5a = scoreProbe(eval, earlyMage);
+        System.out.println("5a. Early clvl 1 High-Elf Mage on L1 (frontiers + > known): " + r5a);
+        float pExpMage = r5a.probs[NavSkill.EXPLORE.ordinal()];
+        float pDownEarlyMage = r5a.probs[NavSkill.GOTO_DOWN_STAIRS.ordinal()];
+        check(tally, String.format("clvl 1 High-Elf Mage on L1 prefers EXPLORE (%.3f) > DOWN (%.3f)",
+                pExpMage, pDownEarlyMage), pExpMage > pDownEarlyMage);
+
+        // 5b reuses prepWarrior on explored L1 (no frontiers, < and > known)
+        System.out.println("5b. Stocked clvl 6 Warrior on explored L1 (< and > known): " + r1b);
+        check(tally, "Stocked clvl 6 Warrior on explored L1 -> GOTO_DOWN_STAIRS",
+                r1b.best == NavSkill.GOTO_DOWN_STAIRS);
 
         System.out.printf("Sanity probes: %d/%d PASS%n", tally[0], tally[1]);
         return tally;

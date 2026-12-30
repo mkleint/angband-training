@@ -270,6 +270,92 @@ public final class GearEvaluator implements AutoCloseable {
         return out;
     }
 
+    /**
+     * Evaluates total neural equipment kit surplus over empty slots in a single batched forward
+     * pass: {@code sum_{s: eq[s] present} max(0, V_gear(eq[s]) - V_gear(EMPTY_s))}.
+     */
+    public synchronized float evaluateKitSurplus(CharContext ctx, GearItem[] eq) {
+        if (ctx == null || eq == null) return 0f;
+        int[] activeSlots = new int[GearProps.NUM_EQUIP];
+        int m = 0;
+        for (int s = 0; s < Math.min(eq.length, GearProps.NUM_EQUIP); s++) {
+            if (eq[s] != null && eq[s].present) {
+                activeSlots[m++] = s;
+            }
+        }
+        if (m == 0) return 0f;
+
+        int ID = GearFeatureEncoder.ITEM_DIM, IND = GearFeatureEncoder.INTERACT_DIM;
+        int KD = GearFeatureEncoder.KIT_AGG_DIM, CD = GearFeatureEncoder.CHAR_DIM;
+        int K = GearFeatureEncoder.NUM_OTHER;
+
+        float[] othF = new float[m * K * ID];
+        long[] othId = new long[m * K * 3];
+        float[] kitA = new float[m * KD];
+        float[] charF = new float[m * CD];
+        long[] race = new long[m], cls = new long[m];
+        long rVal = GearFeatureEncoder.clampRace(ctx.race()), cVal = GearFeatureEncoder.clampClass(ctx.cls());
+
+        float[] candF = new float[2 * m * ID];
+        long[] candId = new long[2 * m * 3];
+        float[] candInt = new float[2 * m * IND];
+        GearFeatureEncoder.KitState kitState = new GearFeatureEncoder.KitState();
+
+        for (int j = 0; j < m; j++) {
+            int eqSlot = activeSlots[j];
+            GearItem worn = eq[eqSlot];
+            GearItem[] other = GearFeatureEncoder.otherEquip(eq, eqSlot);
+            // Strip worn's stat/burden contribution from ctx so worn vs EMPTY share the exact same base context.
+            CharContext baseCtx = GearFeatureEncoder.stripWornFromContext(ctx, worn, 0f);
+            for (int k = 0; k < K; k++) {
+                GearFeatureEncoder.encodeItem(other[k], othF, (j * K + k) * ID);
+                GearFeatureEncoder.encodeItemIds(other[k], othId, (j * K + k) * 3);
+            }
+            GearFeatureEncoder.encodeKitAgg(other, eqSlot, baseCtx, kitA, j * KD, kitState);
+            GearFeatureEncoder.encodeChar(baseCtx, GearProps.EQUIP_TO_SLOT[eqSlot], charF, j * CD);
+            race[j] = rVal;
+            cls[j] = cVal;
+
+            int newIdx = j, oldIdx = m + j;
+            GearItem emptySlot = GearItem.empty(GearProps.EQUIP_TO_SLOT[eqSlot]);
+            GearFeatureEncoder.encodeItem(worn, candF, newIdx * ID);
+            GearFeatureEncoder.encodeItemIds(worn, candId, newIdx * 3);
+            GearFeatureEncoder.encodeInteract(worn, kitState, candInt, newIdx * IND);
+            GearFeatureEncoder.encodeItem(emptySlot, candF, oldIdx * ID);
+            GearFeatureEncoder.encodeItemIds(emptySlot, candId, oldIdx * 3);
+            GearFeatureEncoder.encodeInteract(emptySlot, kitState, candInt, oldIdx * IND);
+        }
+
+        float[] scores;
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
+             NDManager sub = model.getNDManager().newSubManager(dev)) {
+            NDArray ctxEmb = scorer.encodeContext(ps,
+                    sub.create(othF, new Shape(m, K, ID)),
+                    sub.create(othId, new Shape(m, K, 3)),
+                    sub.create(kitA, new Shape(m, KD)),
+                    sub.create(charF, new Shape(m, CD)),
+                    sub.create(race, new Shape(m)),
+                    sub.create(cls, new Shape(m)),
+                    false);
+            NDArray ctx2 = ai.djl.ndarray.NDArrays.concat(new ai.djl.ndarray.NDList(ctxEmb, ctxEmb), 0);
+            NDArray sc = scorer.scoreCandidates(ps,
+                    sub.create(candF, new Shape(2L * m, ID)),
+                    sub.create(candId, new Shape(2L * m, 3)),
+                    sub.create(candInt, new Shape(2L * m, IND)),
+                    ctx2, false);
+            scores = sc.toFloatArray();
+        }
+
+        float surplus = 0f;
+        for (int j = 0; j < m; j++) {
+            float delta = scores[j] - scores[m + j];
+            if (Float.isFinite(delta) && delta > 0f) {
+                surplus += delta;
+            }
+        }
+        return surplus;
+    }
+
     public record UpgradeResult(int eqSlot, float newScore, float oldScore, float delta) {}
 
     /**
