@@ -5,6 +5,7 @@ import angband.training.Snapshot;
 import angband.training.bc.BcPlay;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.items.ItemActions;
+import angband.training.skill.DiveReadiness;
 import angband.training.store.StoreScreen;
 import angband.training.store.TownMemory;
 
@@ -677,7 +678,12 @@ public final class NavExecutor {
             int chp = ctx.snapshot().stat(Snapshot.CHP);
             int mhp = ctx.snapshot().stat(Snapshot.MHP);
             boolean lowHpCanRest = ctx.isLegal(NavSkill.SAFE_REST) && mhp > 0 && chp * 100 < mhp * 65;
+            boolean underLeveled = DiveReadiness.isUnderLeveledForDescent(ctx.snapshot(), ctx.actions())
+                    && (ctx.isLegal(NavSkill.EXPLORE)
+                            || ctx.isLegal(NavSkill.FETCH_LOOT)
+                            || ctx.isLegal(NavSkill.GOTO_UP_STAIRS));
             if (lowHpCanRest
+                    || underLeveled
                     || RuleNavPlanner.isOutOfFood(ctx.snapshot(), ctx.pack())
                     || RuleNavPlanner.isOutOfLight(ctx.pack())) {
                 return false;

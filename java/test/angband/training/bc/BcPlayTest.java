@@ -637,4 +637,90 @@ class BcPlayTest {
         assertNull(BcPlay.selectAutoWieldCandidate(artSnap, ctx, 105, 0, lastWield, removed,
                 new String[GearProps.NUM_EQUIP], new HashSet<>(), 0.75f, new BcPlay.AutoWieldState(), noEval, null));
     }
+
+    private static Snapshot snapDepthTurnClvl(int depth, int turn, int clvl, boolean dead) {
+        ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        int[] stats = new int[Snapshot.NSTATS];
+        stats[Snapshot.DEPTH] = depth;
+        stats[Snapshot.TURN] = turn;
+        stats[Snapshot.LEV] = clvl;
+        stats[Snapshot.IS_DEAD] = dead ? 1 : 0;
+        for (int st : stats) b.putInt(st);
+        b.putShort((short) 20);
+        b.putShort((short) 5);
+        for (int i = 0; i < Snapshot.CELLS; i++) b.putChar(' ');
+        for (int i = 0; i < Snapshot.CELLS; i++) b.put((byte) 1);
+        for (int i = 0; i < Snapshot.PANELS * Snapshot.CELLS; i++) b.putChar(' ');
+        for (int i = 0; i < Snapshot.PANELS * Snapshot.CELLS; i++) b.put((byte) 1);
+        b.flip();
+        return Snapshot.read(b);
+    }
+
+    @Test
+    void levelTransitionLogsDescendAscendAndIgnoresSameDepthOrDead() {
+        Snapshot d0 = snapDepthTurnClvl(0, 100, 1, false);
+        Snapshot d1 = snapDepthTurnClvl(1, 110, 1, false);
+        Snapshot d1Later = snapDepthTurnClvl(1, 250, 3, false);
+        Snapshot d2 = snapDepthTurnClvl(2, 260, 3, false);
+        Snapshot d1Up = snapDepthTurnClvl(1, 500, 4, false);
+        Snapshot d0Dead = snapDepthTurnClvl(0, 510, 4, true);
+
+        // Same depth -> null
+        assertNull(BcPlay.formatLevelTransition(1, 50, d1, d1Later, "High-Elf", "Ranger", "EXPLORE", "6"));
+        // Dead after screen -> null
+        assertNull(BcPlay.formatLevelTransition(1, 90, d1Up, d0Dead, "High-Elf", "Ranger", "GOTO_UP_STAIRS", "<"));
+        // Descend 0 -> 1 via GOTO_DOWN_STAIRS
+        assertEquals("1\t10\t110\tDESCEND\t0\t1\tHigh-Elf\tRanger\t1\tGOTO_DOWN_STAIRS\t>",
+                BcPlay.formatLevelTransition(1, 10, d0, d1, "High-Elf", "Ranger", "GOTO_DOWN_STAIRS", ">"));
+        // Descend 1 -> 2 at clvl 3
+        assertEquals("2\t42\t260\tDESCEND\t1\t2\tDwarf\tWarrior\t3\tGOTO_DOWN_STAIRS\t>",
+                BcPlay.formatLevelTransition(2, 42, d1Later, d2, "Dwarf", "Warrior", "GOTO_DOWN_STAIRS", ">"));
+        // Ascend 2 -> 1 at clvl 4 via GOTO_UP_STAIRS
+        assertEquals("2\t88\t500\tASCEND\t2\t1\tDwarf\tWarrior\t4\tGOTO_UP_STAIRS\t<",
+                BcPlay.formatLevelTransition(2, 88, d2, d1Up, "Dwarf", "Warrior", "GOTO_UP_STAIRS", "<"));
+    }
+
+    private static Snapshot snapForEarlyDive(int cls, int depth, int clvl) {
+        int[] stats = new int[Snapshot.NSTATS];
+        stats[Snapshot.CLASS] = cls;
+        stats[Snapshot.DEPTH] = depth;
+        stats[Snapshot.LEV] = clvl;
+        stats[Snapshot.CHP] = 20;
+        stats[Snapshot.MHP] = 20;
+        char[] chars = new char[Snapshot.CELLS];
+        Arrays.fill(chars, ' ');
+        putRow(chars, 0, 4, String.format("LEVEL     %2d", clvl));
+        chars[5 * Snapshot.COLS + 20] = '@';
+        ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int st : stats) b.putInt(st);
+        b.putShort((short) 20);
+        b.putShort((short) 5);
+        for (char c : chars) b.putChar(c);
+        for (int i = 0; i < Snapshot.CELLS; i++) b.put((byte) 1);
+        for (int i = 0; i < Snapshot.PANELS * Snapshot.CELLS; i++) b.putChar(' ');
+        for (int i = 0; i < Snapshot.PANELS * Snapshot.CELLS; i++) b.put((byte) 1);
+        b.flip();
+        return Snapshot.read(b);
+    }
+
+    @Test
+    void underLeveledDescentGuardFollowsSmoothDepthCurve() {
+        // Mage: requires 5@d2, 7@d5, 10@d9
+        assertTrue(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 1, 2), 100, 0));
+        assertTrue(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 1, 4), 100, 0));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 1, 5), 100, 0));
+        assertTrue(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 4, 6), 500, 0));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 4, 7), 500, 0));
+        assertTrue(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 8, 9), 1000, 0));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 8, 10), 1000, 0));
+        // Rogue: requires 4@d2; Warrior: requires 2@d2; Town (d=0) never blocked
+        assertTrue(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_ROGUE, 1, 3), 100, 0));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_ROGUE, 1, 4), 100, 0));
+        assertTrue(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_WARRIOR, 1, 1), 100, 0));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_WARRIOR, 1, 2), 100, 0));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 0, 1), 100, 0));
+        // Frozen / action-cap escape valves
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 1, 2), 100, 5));
+        assertFalse(BcPlay.shouldBlockUnderLeveledDescent(snapForEarlyDive(CombatCalc.CLASS_MAGE, 1, 2), 8000, 0));
+    }
 }

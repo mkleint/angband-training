@@ -258,9 +258,10 @@ class LearnedNavPlannerTest {
 
     @Test
     void diveReadinessSuppressesEarlyFragileDiveAndPreservesAntiStallEscapeValve() {
-        // Fragile clvl 1 High-Elf Mage on L1 with frontiers remaining & '>' known
-        Snapshot mageWithFrontier = makeCustomDungeonSnap(
-                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE, 1, 1, 10, 10, 8, 8, 8000,
+        // clvl 5 High-Elf Mage on L2 (depth=2 -> targetDepth=3: meets minDescentLevel=5, but naked/no-spells
+        // compositeMargin=-1.51 <= -0.90) with frontiers & '>' known
+        Snapshot mageL2WithFrontier = makeCustomDungeonSnap(
+                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE, 2, 5, 22, 22, 12, 12, 8000,
                 new String[] {"a) 2 Rations of Food   1.6 lb"},
                 new String[] {
                         "a) Wielding      a Dagger (1d4) (+0,+0)",
@@ -270,14 +271,14 @@ class LearnedNavPlannerTest {
                 "#<..@..>..  ",
                 "############");
         FloorMemory f1 = new FloorMemory();
-        f1.update(mageWithFrontier, new PanelOffset(true, 10, 10));
+        f1.update(mageL2WithFrontier, new PanelOffset(true, 10, 10));
         FloorSummary s1 = f1.summary(true);
         boolean[] legal1 = new boolean[NavSkill.NUM_SKILLS];
         legal1[NavSkill.EXPLORE.ordinal()] = true;
         legal1[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
         legal1[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
-        NavContext ctxFrontier = new NavContext(mageWithFrontier, f1, s1, new TownMemory(),
-                GearCatalog.parseCharContext(mageWithFrontier), PackInfo.fromSnapshot(mageWithFrontier),
+        NavContext ctxFrontier = new NavContext(mageL2WithFrontier, f1, s1, new TownMemory(),
+                GearCatalog.parseCharContext(mageL2WithFrontier), PackInfo.fromSnapshot(mageL2WithFrontier),
                 legal1, 20, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
 
         // Even if raw model logits strongly prefer GOTO_DOWN_STAIRS (+5 vs +1), readiness suppresses premature dive
@@ -290,16 +291,16 @@ class LearnedNavPlannerTest {
         };
         LearnedNavPlanner plannerOn = new LearnedNavPlanner(preferDown, 0.0, 0.0f, 0.0f, 1.0f, new Random(1));
         assertEquals(NavSkill.EXPLORE, plannerOn.choose(ctxFrontier),
-                "Fragile clvl 1 Mage on L1 with frontiers must explore instead of diving prematurely");
+                "Unready clvl 5 Mage on L2 with frontiers must explore instead of diving prematurely");
 
-        // With readinessScale=0.0, raw logits win cleanly
+        // With readinessScale=0.0 (and clvl >= minDescentLevel), raw logits win cleanly
         LearnedNavPlanner plannerOff = new LearnedNavPlanner(preferDown, 0.0, 0.0f, 0.0f, 0.0f, new Random(1));
         assertEquals(NavSkill.GOTO_DOWN_STAIRS, plannerOff.choose(ctxFrontier),
-                "readinessScale=0.0 must disable DiveReadiness suppression");
+                "readinessScale=0.0 must disable DiveReadiness suppression once minDescentLevel is met");
 
-        // Anti-stall escape valve: same clvl 1 Mage on EXHAUSTED L1 (0 frontiers, 0 loot) -> GOTO_DOWN_STAIRS MUST stay legal!
-        Snapshot mageExhausted = makeCustomDungeonSnap(
-                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE, 1, 1, 10, 10, 8, 8, 8000,
+        // Anti-stall escape valve: same clvl 5 Mage on EXHAUSTED L2 (0 frontiers, 0 loot) -> GOTO_DOWN_STAIRS stays legal
+        Snapshot mageL2Exhausted = makeCustomDungeonSnap(
+                CombatCalc.RACE_HIGH_ELF, CombatCalc.CLASS_MAGE, 2, 5, 22, 22, 12, 12, 8000,
                 new String[] {"a) 2 Rations of Food   1.6 lb"},
                 new String[] {
                         "a) Wielding      a Dagger (1d4) (+0,+0)",
@@ -309,18 +310,108 @@ class LearnedNavPlannerTest {
                 "#<..@..>...#",
                 "############");
         FloorMemory f2 = new FloorMemory();
-        f2.update(mageExhausted, new PanelOffset(true, 10, 10));
+        f2.update(mageL2Exhausted, new PanelOffset(true, 10, 10));
         FloorSummary s2 = f2.summary(true);
         assertEquals(0, s2.frontierTiles());
         assertEquals(0, s2.reachableLoot());
         boolean[] legal2 = new boolean[NavSkill.NUM_SKILLS];
         legal2[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
         legal2[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
-        NavContext ctxExhausted = new NavContext(mageExhausted, f2, s2, new TownMemory(),
-                GearCatalog.parseCharContext(mageExhausted), PackInfo.fromSnapshot(mageExhausted),
+        NavContext ctxExhausted = new NavContext(mageL2Exhausted, f2, s2, new TownMemory(),
+                GearCatalog.parseCharContext(mageL2Exhausted), PackInfo.fromSnapshot(mageL2Exhausted),
                 legal2, 200, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
         assertEquals(NavSkill.GOTO_DOWN_STAIRS, plannerOn.choose(ctxExhausted),
-                "Exhausted floor anti-stall valve must keep GOTO_DOWN_STAIRS legal and never trap the agent");
+                "Exhausted L2 anti-stall valve must keep GOTO_DOWN_STAIRS legal and never trap the agent");
+    }
+
+    @Test
+    void smoothDescentLevelCurveBlocksUnderLeveledDiveAcrossDepthsAndResetsViaUpStairs() {
+        LearnedNavPlanner.LogitScorer preferDown = (feats, race, cls, mask) -> {
+            float[] logits = new float[NavSkill.NUM_SKILLS];
+            logits[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = 10.0f;
+            logits[NavSkill.EXPLORE.ordinal()] = 1.0f;
+            logits[NavSkill.GOTO_UP_STAIRS.ordinal()] = 0.0f;
+            return logits;
+        };
+        LearnedNavPlanner plannerPure = new LearnedNavPlanner(preferDown, 0.0, 0.0f, 0.0f, 0.0f, new Random(1));
+        LearnedNavPlanner plannerReady = new LearnedNavPlanner(preferDown, 0.0, 0.5f, -0.25f, 1.0f, new Random(1));
+
+        // 1. clvl 4 Half-Elf Mage on L1 (needs clvl 5 for d=2) with frontiers -> MUST explore even at readinessScale=0.0
+        Snapshot mageL1Frontier = makeCustomDungeonSnap(
+                CombatCalc.RACE_HALF_ELF, CombatCalc.CLASS_MAGE, 1, 4, 24, 24, 16, 16, 8000,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Dagger (1d4) (+0,+0)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "############",
+                "#<..@..>..  ",
+                "############");
+        FloorMemory fm1 = new FloorMemory();
+        fm1.update(mageL1Frontier, new PanelOffset(true, 10, 10));
+        boolean[] legalBoth = new boolean[NavSkill.NUM_SKILLS];
+        legalBoth[NavSkill.EXPLORE.ordinal()] = true;
+        legalBoth[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        legalBoth[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
+        NavContext ctx1 = new NavContext(mageL1Frontier, fm1, fm1.summary(true), new TownMemory(),
+                GearCatalog.parseCharContext(mageL1Frontier), PackInfo.fromSnapshot(mageL1Frontier),
+                legalBoth, 100, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        assertEquals(NavSkill.EXPLORE, plannerPure.choose(ctx1),
+                "clvl 4 Mage on L1 (< minDescentLevel 5) must explore instead of diving to L2");
+        assertEquals(NavSkill.EXPLORE, plannerReady.choose(ctx1),
+                "clvl 4 Mage on L1 (< minDescentLevel 5) must not dive even with downBias=+0.5");
+
+        // 2. clvl 6 Mage on EXHAUSTED L4 (needs clvl 7 for d=5) with '<' legal -> MUST ascend '<' instead of diving to L5
+        Snapshot mageL4Exhausted = makeCustomDungeonSnap(
+                CombatCalc.RACE_HALF_TROLL, CombatCalc.CLASS_NECROMANCER, 4, 6, 48, 48, 20, 20, 8000,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Dagger (1d4) (+0,+0)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "############",
+                "#<..@..>...#",
+                "############");
+        FloorMemory fm2 = new FloorMemory();
+        fm2.update(mageL4Exhausted, new PanelOffset(true, 10, 10));
+        boolean[] legalStairsOnly = new boolean[NavSkill.NUM_SKILLS];
+        legalStairsOnly[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        legalStairsOnly[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
+        NavContext ctx2 = new NavContext(mageL4Exhausted, fm2, fm2.summary(true), new TownMemory(),
+                GearCatalog.parseCharContext(mageL4Exhausted), PackInfo.fromSnapshot(mageL4Exhausted),
+                legalStairsOnly, 800, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        assertEquals(NavSkill.GOTO_UP_STAIRS, plannerPure.choose(ctx2),
+                "Exhausted L4 clvl 6 Necromancer (< minDescentLevel 7 for d=5) must ascend '<' instead of diving");
+        assertEquals(NavSkill.GOTO_UP_STAIRS, plannerReady.choose(ctx2),
+                "Exhausted L4 clvl 6 Necromancer with downBias=+0.5 must still ascend '<' instead of diving");
+
+        // 3. Anti-stall valve: if '<' is NOT legal on exhausted floor, GOTO_DOWN_STAIRS stays legal so agent never stalls
+        boolean[] legalDownOnly = new boolean[NavSkill.NUM_SKILLS];
+        legalDownOnly[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        NavContext ctxNoUp = new NavContext(mageL4Exhausted, fm2, fm2.summary(true), new TownMemory(),
+                GearCatalog.parseCharContext(mageL4Exhausted), PackInfo.fromSnapshot(mageL4Exhausted),
+                legalDownOnly, 800, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, plannerReady.choose(ctxNoUp),
+                "Without '<' or other legal skills on exhausted floor, GOTO_DOWN_STAIRS must remain an escape valve");
+
+        // 4. clvl 2 Warrior on L1 meets minDescentLevel(2, Warrior)=2 -> NOT blocked
+        Snapshot warrL1 = makeCustomDungeonSnap(
+                CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, 1, 2, 32, 32, 0, 0, 8000,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Long Sword (2d5) (+1,+1)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "############",
+                "#<..@..>..  ",
+                "############");
+        FloorMemory fm3 = new FloorMemory();
+        fm3.update(warrL1, new PanelOffset(true, 10, 10));
+        NavContext ctxWarr = new NavContext(warrL1, fm3, fm3.summary(true), new TownMemory(),
+                GearCatalog.parseCharContext(warrL1), PackInfo.fromSnapshot(warrL1),
+                legalBoth, 100, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, plannerPure.choose(ctxWarr),
+                "clvl 2 Warrior meets minDescentLevel(2, Warrior)=2 and must NOT be blocked");
     }
 
     @Test

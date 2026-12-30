@@ -4,12 +4,12 @@
 #
 # usage: scripts/eval-sweep.sh [options]
 #
-# Model selection (auto-discovers newest runs/{bc,gear,inven,store}-[0-9]* checkpoint by default):
+# Model selection (auto-discovers newest runs/{bc,gear,inven,store,skill}-* checkpoint by default):
 #   --model PATH          BC run dir or bc-NNNN.params
 #   --gear-model PATH     GearScorer run dir, gear-NNNN.params, or 'none'
 #   --inven-model PATH    InvenScorer run dir, inven-NNNN.params, or 'none'
 #   --store-model PATH    StorePolicy run dir, store-NNNN.params, or 'none'
-#   --skill-model PATH    SkillPolicy run dir, skill-NNNN.params, 'auto', or 'none' (default: none)
+#   --skill-model PATH    SkillPolicy run dir, skill-NNNN.params, 'auto', or 'none' (default: auto)
 #
 # Sweep definition:
 #   --preset NAME         built-in grid: default | quick | temps | switches (default: default)
@@ -37,23 +37,22 @@
 #   --dry-run             print resolved models and commands without running games
 #
 # examples:
-#   # Full 9-config module + temperature ablation (60 games each, shared seed):
+#   # Full 8-config navigation mode & readiness/dive grid (60 games each, shared seed):
 #   scripts/eval-sweep.sh --preset default --games 60
 #
-#   # Fast 4-config sanity check (~15-25 min):
+#   # Fast 4-config navigation mode check (off, unstick, rule-hybrid, learned):
 #   scripts/eval-sweep.sh --preset quick --games 30
 #
 #   # Low-variance temperature curve using Human Warriors only (--fixed):
 #   scripts/eval-sweep.sh --preset temps --fixed --games 50
 #
-#   # Sweep auto-study, --wield-margin and --leave-bias thresholds:
+#   # Sweep learned navigation readiness scale, stair biases, and skill temperature:
 #   scripts/eval-sweep.sh --preset switches --games 50
 #
-#   # Custom comparison specs (@GEAR@ and @STORE@ expand to auto-discovered models):
+#   # Custom comparison specs (@GEAR@, @INVEN@, @STORE@, @SKILL@ expand to model paths):
 #   scripts/eval-sweep.sh --games 40 \
-#     --spec "bc-only:--temperature 1.0" \
-#     --spec "full-eager-wield:--gear-model @GEAR@ --auto-wield --wield-margin 0.4 --store-model @STORE@" \
-#     --spec "full-eager-leave:--gear-model @GEAR@ --auto-wield --store-model @STORE@ --leave-bias 0.75"
+#     --spec "nav-off:--gear-model @GEAR@ --auto-wield --inven-model @INVEN@ --auto-inven --store-model @STORE@ --nav-mode off --temperature 0.8" \
+#     --spec "nav-learned:--gear-model @GEAR@ --auto-wield --inven-model @INVEN@ --auto-inven --store-model @STORE@ --nav-mode learned --skill-model @SKILL@ --temperature 0.8"
 #
 #   # Resume an interrupted sweep (completed <out>/<label> dirs are skipped unless --force):
 #   scripts/eval-sweep.sh --out runs/sweep-20261203-220000 --preset default --games 60
@@ -74,8 +73,8 @@ usage() {
 
 latest_model_dir() {
     local prefix=$1 newest=""
-    # Prefer timestamped runs/<prefix>-YYYYMMDD-* over smoke dirs; fall back to any runs/<prefix>-*.
-    newest=$(ls -t runs/"${prefix}"-[0-9]*/"${prefix}"-*.params 2>/dev/null | head -1 || true)
+    # Prefer non-smoke runs/<prefix>-* checkpoints by mtime; fall back to any runs/<prefix>-*.
+    newest=$(ls -t runs/"${prefix}"-*/"${prefix}"-*.params 2>/dev/null | grep -vE "/${prefix}-[^/]*smoke" | head -1 || true)
     if [[ -z "$newest" ]]; then
         newest=$(ls -t runs/"${prefix}"-*/"${prefix}"-*.params 2>/dev/null | head -1 || true)
     fi
@@ -88,7 +87,7 @@ model=""
 gear_model="auto"
 inven_model="auto"
 store_model="auto"
-skill_model="none"
+skill_model="auto"
 preset="default"
 custom_specs=()
 games=50
@@ -390,9 +389,16 @@ if [[ "$skill_model" == "auto" ]]; then
     [[ -z "$skill_model" ]] && skill_model="none"
 fi
 
-inven_full_flags=""
-if [[ "$inven_model" != "none" ]]; then
-    inven_full_flags=" --inven-model @INVEN@ --auto-inven"
+helper_stack=""
+[[ "$gear_model" != "none" ]] && helper_stack+=" --gear-model @GEAR@ --auto-wield"
+[[ "$inven_model" != "none" ]] && helper_stack+=" --inven-model @INVEN@ --auto-inven"
+[[ "$store_model" != "none" ]] && helper_stack+=" --store-model @STORE@"
+helper_stack="${helper_stack# }"
+helper_prefix="${helper_stack:+${helper_stack} }"
+
+skill_full_flags="--nav-mode off"
+if [[ "$skill_model" != "none" ]]; then
+    skill_full_flags="--nav-mode learned --skill-model @SKILL@"
 fi
 
 # Build spec list: each entry is "label:extra args"
@@ -403,47 +409,41 @@ else
     case "$preset" in
         quick)
             specs=(
-                "bc-only:--temperature 1.0"
-                "gear-autowield:--gear-model @GEAR@ --auto-wield --temperature 1.0"
-                "full-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 1.0"
-                "full-t0.7:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.7"
+                "nav-off:${helper_prefix}--nav-mode off --temperature 0.8"
+                "nav-unstick:${helper_prefix}--nav-mode unstick --temperature 0.8"
+                "nav-rule:${helper_prefix}--nav-mode rule-hybrid --temperature 0.8"
+                "nav-learned:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --temperature 0.8"
             )
             ;;
         default)
             specs=(
-                "bc-only:--temperature 1.0"
-                "gear-passive:--gear-model @GEAR@ --temperature 1.0"
-                "gear-autowield:--gear-model @GEAR@ --auto-wield --temperature 1.0"
-                "store-only:--store-model @STORE@ --temperature 1.0"
-                "full-t1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 1.0"
-                "full-t0.8:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.8"
-                "full-t0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.5"
-                "full-t0.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 0.0"
-                "full-leave+0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias 0.5 --temperature 1.0"
+                "nav-off-t0.8:${helper_prefix}--nav-mode off --temperature 0.8"
+                "nav-unstick-t0.8:${helper_prefix}--nav-mode unstick --temperature 0.8"
+                "nav-rule-t0.8:${helper_prefix}--nav-mode rule-hybrid --temperature 0.8"
+                "learned-pure-t0.8:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 0.0 --temperature 0.8"
+                "learned-ready-t0.8:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --temperature 0.8"
+                "learned-dive-t0.8:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --skill-down-bias 0.5 --skill-up-bias -0.25 --temperature 0.8"
+                "learned-t1.0:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --temperature 1.0"
+                "learned-dive-t1.0:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --skill-down-bias 0.5 --skill-up-bias -0.25 --temperature 1.0"
             )
             ;;
         temps)
-            base_stack=""
-            [[ "$gear_model" != "none" ]] && base_stack+=" --gear-model @GEAR@ --auto-wield"
-            [[ "$inven_model" != "none" ]] && base_stack+=" --inven-model @INVEN@ --auto-inven"
-            [[ "$store_model" != "none" ]] && base_stack+=" --store-model @STORE@"
             for t in 0.0 0.3 0.6 0.8 1.0 1.2; do
-                specs+=("t${t}:${base_stack} --temperature ${t}")
+                specs+=("t${t}:${helper_prefix}${skill_full_flags} --temperature ${t}")
             done
             ;;
         switches)
             specs=(
-                "bc-only:--temperature 1.0"
-                "bc-no-study:--no-auto-study --temperature 1.0"
-                "gear-passive:--gear-model @GEAR@ --temperature 1.0"
-                "gear-margin0.4:--gear-model @GEAR@ --auto-wield --wield-margin 0.4 --temperature 1.0"
-                "gear-margin0.75:--gear-model @GEAR@ --auto-wield --wield-margin 0.75 --temperature 1.0"
-                "gear-margin1.25:--gear-model @GEAR@ --auto-wield --wield-margin 1.25 --temperature 1.0"
-                "store-only:--store-model @STORE@ --temperature 1.0"
-                "full-default:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --temperature 1.0"
-                "full-leave-0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias -0.5 --temperature 1.0"
-                "full-leave+0.5:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias 0.5 --temperature 1.0"
-                "full-leave+1.0:--gear-model @GEAR@ --auto-wield --store-model @STORE@${inven_full_flags} --leave-bias 1.0 --temperature 1.0"
+                "nav-off:${helper_prefix}--nav-mode off --temperature 0.8"
+                "nav-rule:${helper_prefix}--nav-mode rule-hybrid --temperature 0.8"
+                "learned-r0.0:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 0.0 --temperature 0.8"
+                "learned-r0.5:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 0.5 --temperature 0.8"
+                "learned-r1.0:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --temperature 0.8"
+                "learned-r1.5:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.5 --temperature 0.8"
+                "learned-dive-mild:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --skill-down-bias 0.5 --skill-up-bias -0.25 --temperature 0.8"
+                "learned-dive-strong:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --skill-down-bias 1.0 --skill-up-bias -0.5 --temperature 0.8"
+                "learned-stemp0.5:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --skill-temp 0.5 --temperature 0.8"
+                "learned-stemp1.0:${helper_prefix}--nav-mode learned --skill-model @SKILL@ --skill-readiness-scale 1.0 --skill-temp 1.0 --temperature 0.8"
             )
             ;;
         *)
@@ -495,10 +495,6 @@ for entry in "${specs[@]}"; do
     if [[ "$raw_extra" == *"@STORE@"* && "$store_model" == "none" ]]; then
         echo "skipping $label (requires --store-model, none available)"
         continue
-    fi
-    if [[ "$raw_extra" == *"@SKILL@"* && "$skill_model" == "none" ]]; then
-        skill_model=$(latest_model_dir skill)
-        [[ -z "$skill_model" ]] && skill_model="none"
     fi
     if [[ "$raw_extra" == *"@SKILL@"* && "$skill_model" == "none" ]]; then
         echo "skipping $label (requires --skill-model, none available)"

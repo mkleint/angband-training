@@ -25,6 +25,7 @@ import angband.training.nav.GridPos;
 import angband.training.nav.NavExecutor;
 import angband.training.nav.NavMode;
 import angband.training.nav.NavSkill;
+import angband.training.skill.DiveReadiness;
 import angband.training.skill.LearnedNavPlanner;
 import angband.training.skill.SkillEvaluator;
 import angband.training.spells.SpellPanel;
@@ -99,7 +100,8 @@ import java.util.regex.Pattern;
  * sampled.
  *
  * <p>Usage: BcPlay --model DIR|FILE [options] (see {@link #usage()}). Writes games.csv,
- * summary.txt and, for the first --record games, a key log and the last screens of the game.
+ * summary.txt, level-transitions.txt and, for the first --record games, a key log and the last
+ * screens of the game.
  */
 public final class BcPlay {
 
@@ -323,6 +325,7 @@ public final class BcPlay {
     private final float skillReadinessScale;
     private final Map<String, Integer> actionCounts = new HashMap<>();
     private final List<Game> finished = new ArrayList<>();
+    private PrintWriter levelLog;
     private int started;
 
     private BcPlay(Model model, GearEvaluator gear, boolean autoWield, float wieldMargin,
@@ -488,8 +491,11 @@ public final class BcPlay {
         Slot[] slots = new Slot[parallel];
         long start = System.nanoTime(), lastReport = start;
         try (PrintWriter csv = new PrintWriter(Files.newBufferedWriter(out.resolve("games.csv")));
+             PrintWriter lvlLog = new PrintWriter(Files.newBufferedWriter(out.resolve("level-transitions.txt")));
              NDManager stateManager = model.getNDManager().newSubManager()) {
+            this.levelLog = lvlLog;
             csv.println(Game.CSV_HEADER);
+            lvlLog.println(LEVEL_LOG_HEADER);
             for (int i = 0; i < parallel; i++) slots[i] = new Slot(i);
             parallelFor(pool, slots, s -> startGame(s));
 
@@ -585,6 +591,7 @@ public final class BcPlay {
                 }
             }
         } finally {
+            this.levelLog = null;
             pool.shutdownNow();
             for (Slot s : slots) {
                 if (s != null) {
@@ -728,6 +735,9 @@ public final class BcPlay {
                 if (k == 0 && (storeCtrl != null || inven != null)) {
                     blocked = slots[i].game.blockTownDive(slots[i].screen, blocked);
                 }
+                if (k == 0 && navMode != NavMode.OFF) {
+                    blocked = slots[i].game.blockUnderLeveledDescent(slots[i].screen, blocked);
+                }
                 if (gear != null) {
                     blocked = slots[i].game.blockTurnlessGearCmds(slots[i].screen, prefix[i], len[i], blocked);
                 }
@@ -837,9 +847,13 @@ public final class BcPlay {
                         AngbandEnv.OracleResult or = s.env.queryOracle(true);
                         if (or.isOk() || (or.status() == AngbandEnv.OracleStatus.PROMPT && or.keys().length > 0)) {
                             daggerStats.townUnsticks.incrementAndGet();
-                            g.before(s.screen, "[oracle-town-unstick] " + ActionCodec.describe(or.keys()));
+                            String describedOracle = ActionCodec.describe(or.keys());
+                            g.before(s.screen, "[oracle-town-unstick] " + describedOracle);
+                            int actionIdx = g.actions;
                             sendBorg(s, g, or.keys(), or.queuedDirection());
                             g.after(s.screen);
+                            maybeLogLevelTransition(g, actionIdx, preScreen, s.screen,
+                                    "oracle-town-unstick", describedOracle);
                             if (storeCtrl != null && !s.screen.isDead() && StoreScreen.isRealStore(s.screen)) handleStore(s);
                             if (autoStudy && !s.screen.isDead()) study(s);
                             if (autoWield && !s.screen.isDead()) autoWield(s);
@@ -934,10 +948,13 @@ public final class BcPlay {
                                 // Break sequence cleanly so an unrecorded executed action never causes a silent state jump.
                                 flushBurstRecords(s);
                             }
-                            String tag = "[oracle-" + s.burstTrigger.name().toLowerCase() + "] ";
-                            g.before(s.screen, tag + ActionCodec.describe(or.keys()));
+                            String oracleSource = "oracle-" + s.burstTrigger.name().toLowerCase();
+                            String describedOracle = ActionCodec.describe(or.keys());
+                            g.before(s.screen, "[" + oracleSource + "] " + describedOracle);
+                            int actionIdx = g.actions;
                             sendBorg(s, g, or.keys(), or.isOk() ? or.queuedDirection() : 0);
                             g.after(s.screen);
+                            maybeLogLevelTransition(g, actionIdx, preScreen, s.screen, oracleSource, describedOracle);
                             s.stepState.update(preScreen);
                             s.burstRemaining--;
                             s.burstMaxRemaining--;
@@ -994,8 +1011,10 @@ public final class BcPlay {
             s.clearRecentMoves();
             g.before(s.screen, "[nav:" + nav.skill().cliName() + "] " + describedNav);
             try {
+                int actionIdx = g.actions;
                 send(s, g, navKeys);
                 g.after(s.screen);
+                maybeLogLevelTransition(g, actionIdx, preScreen, s.screen, nav.skill().name(), describedNav);
                 if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
                     s.screen = s.env.step(Keys.ESCAPE);
                     g.escapes++;
@@ -1077,12 +1096,16 @@ public final class BcPlay {
         }
         try {
             int turnBefore = s.screen.stat(Snapshot.TURN);
+            int actionIdx = g.actions;
+            String keysDesc = ActionCodec.describe(keys);
             send(s, g, keys);
             if (isTunnelCommand(keys) && !s.screen.isDead() && s.screen.stat(Snapshot.TURN) == turnBefore) {
                 boolean permRock = s.screen.row(0).toLowerCase().contains("permanent rock");
                 g.recordTurnlessTunnel(turnBefore, permRock);
             }
             g.after(s.screen);
+            String source = navMode != NavMode.OFF ? NavSkill.TACTICAL.name() : "BC";
+            maybeLogLevelTransition(g, actionIdx, preScreen, s.screen, source, keysDesc);
             if (escapeAfter > 0 && g.unchanged >= escapeAfter && !s.screen.isDead()) {
                 s.screen = s.env.step(Keys.ESCAPE);
                 g.escapes++;
@@ -1114,6 +1137,41 @@ public final class BcPlay {
             g.outcome = "limit";
         } else if (dagger != null && dagger.maxRecordsPerGame() > 0 && s.gameDaggerRecords >= dagger.maxRecordsPerGame()) {
             g.outcome = "cap";
+        }
+    }
+
+    static boolean shouldBlockUnderLeveledDescent(Snapshot s, int actions, int frozen) {
+        if (s == null || frozen >= 5) return false;
+        if (!DiveReadiness.isUnderLeveledForDescent(s, actions)) return false;
+        return !ItemActions.inStore(s) && waitsForCommand(s);
+    }
+
+    static final String LEVEL_LOG_HEADER =
+            "game\taction\tturn\tevent\tfrom_depth\tto_depth\trace\tclass\tclvl\tskill\tkeys";
+
+    static String formatLevelTransition(int gameId, int action, Snapshot before, Snapshot after,
+            String race, String cls, String skill, String keys) {
+        if (before == null || after == null || after.isDead()) return null;
+        int fromDepth = before.stat(Snapshot.DEPTH);
+        int toDepth = after.stat(Snapshot.DEPTH);
+        if (fromDepth == toDepth) return null;
+        String event = toDepth > fromDepth ? "DESCEND" : "ASCEND";
+        return String.format("%d\t%d\t%d\t%s\t%d\t%d\t%s\t%s\t%d\t%s\t%s",
+                gameId, action, after.stat(Snapshot.TURN), event, fromDepth, toDepth,
+                race == null ? "" : race, cls == null ? "" : cls,
+                after.stat(Snapshot.LEV), skill == null ? "" : skill, keys == null ? "" : keys);
+    }
+
+    private void maybeLogLevelTransition(Game g, int actionIdx, Snapshot before, Snapshot after,
+            String skill, String keys) {
+        PrintWriter log = this.levelLog;
+        if (log == null) return;
+        String line = formatLevelTransition(g.id, actionIdx, before, after, g.race, g.cls, skill, keys);
+        if (line != null) {
+            synchronized (log) {
+                log.println(line);
+                log.flush();
+            }
         }
     }
 
@@ -3671,6 +3729,19 @@ public final class BcPlay {
             if (generalStoreVisitsThisTown < 2 && !recentStoreDoors.isEmpty()) {
                 recentStoreDoors.clear();
             }
+            return blocked;
+        }
+
+        /**
+         * Under-Leveled Descent Guard: prevents {@code TACTICAL} ({@code BcPolicyV2}) from
+         * pressing {@code >} when below {@link DiveReadiness#minDescentLevel(int, int)} for
+         * {@code depth + 1}, matching the {@link RuleNavPlanner} / {@link LearnedNavPlanner}
+         * depth-vs-clvl curve.
+         */
+        boolean[] blockUnderLeveledDescent(Snapshot s, boolean[] blocked) {
+            if (!shouldBlockUnderLeveledDescent(s, actions, frozen)) return blocked;
+            if (blocked == null) blocked = new boolean[128];
+            blocked['>'] = true;
             return blocked;
         }
 

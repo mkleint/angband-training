@@ -342,12 +342,33 @@ Implemented **Option 1A** (`DiveReadiness.java`, `SpellPanel` attack/detect clas
 - **`v2-ready1.0-dive-t0.8` vs `learned-dive-t0.8` (Phase 3):** **`clvl +0.42`** (`3.52 → 3.94`, `p=0.0304`), **`Fang` deaths slashed `9.3% → 2.0%`** (`Fang + Grip` halved `16.3% → 8.0%`), `Starv% 3.5% → 0.5%` (`p=0.070`), `SAFE_REST/g +58%` (`7.75 → 12.28`), and `Stuck%` cut `-5.50pp` vs `v2-pure-t0.8` (`p_holm=0.0068`).
 - **`v2-pure-t0.8` vs `learned-dive-t0.8`:** Highest `d_mean = 3.04` and **`d>=10% = 8.0%`** (`+5.0pp`, `p=0.0414`), **`clvl +0.53`** (`p=0.0217`), `Warrior = 7.09`, proving `SkillPolicy` v2 absorbed the readiness & rest cues directly, while runtime `DiveReadiness` + mild stair bias in `v2-ready1.0-dive-t0.8` adds the `Stuck%` (`6.5% → 1.0%`), `Fang` (`8.5% → 2.0%`), and speed (`58m → 39m39s`) wins (at a mild conservatism trade-off for Warriors `7.09 → 5.39`).
 
+### 9.5 Phase 3.2: Smooth `minDescentLevel` Guardrail & Level-Transition Forensics (`runs/sweep-nav-minclvl-200`, 2026-12-30)
+
+Added per-run `level-transitions.txt` logging in `BcPlay`, updated `scripts/eval-sweep.sh` presets to always enable the full auxiliary stack (`Gear + Inven + Store`) with navigation-only ablations, and enforced a smooth depth-generalized minimum character level derived from `DiveReadiness.requiredLevel(targetDepth, cls)` (`minDescentLevel(d, cls) = floor(requiredLevel(d, cls))`, e.g. Mage/Necro `5@d2, 7@d5, 10@d9, 12@d12, 28@d30`; Warrior `2@d2, 5@d5, 9@d9`) across `LearnedNavPlanner`, `NavExecutor`, `RuleNavPlanner`, and `BcPlay` (`TACTICAL` `>` guard when `navMode != OFF`, with per-level action cap `min(35_000, clvl * 4_000)` and anti-stall escape valve).
+
+#### Paired `n=200, seed=1` Evaluation (`runs/sweep-nav-minclvl-200`, `r1a` + Dec 28 Helpers + `skill-v2-rw3.5`, `t=0.8`)
+
+| Config (`n=200, seed=1`) | `d_mean ± sd` | `p90` / `Max` | `d>=5%` / `d>=10%` | W / H / C (`23/82/95`) | `clvl` | `Stuck%` | `Limit%` | `Starv%` | `Fang` (`Fang+Grip`) | `Wall` |
+|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| `learned-pure-t0.8` (`r=0.0`) | `2.83 ± 3.01` | `7.0` / `15` | `17.5%` / `6.5%` | `5.74 / 3.32 / 1.72` | `4.33` | `7.5%` | `0.5%` | `1.5%` | `3.0%` (`7.5%`) | `1:03:22` |
+| **`learned-ready-t0.8`** (`r=1.0`) | **`3.13 ± 3.52`** | **`8.0`** / `19` | **`23.0%`** / **`8.0%`** | **`6.48 / 3.98`** / `1.59` | **`4.53`** | `5.5%` | **`0.0%`** | `1.5%` | `3.0%` (`7.5%`) | `1:14:43` |
+| `learned-dive-t0.8` (`r=1.0, +0.5/-0.25`) | `2.98 ± 3.34` | `7.0` / **`25`** | `20.0%` / `4.5%` | `5.39 / 3.80 / 1.68` | `4.36` | **`2.5%`** | `1.5%` | `2.5%` | **`1.5%`** (`8.0%`) | `1:13:34` |
+
+#### Paired Statistical Verdicts vs `runs/sweep-nav-phase31-200` (`angband-sweep compare`, `n=200, seed=1`)
+- **`learned-ready-t0.8` vs `v2-ready1.0-t0.8`:** New `t=0.8` high-water mark at **`3.13` mean depth** (`+0.25`, `p=0.081`), **`d>=5%` `18.0% → 23.0%`** (`+5.0pp`, `p=0.076`), **`d>=10%` `5.5% → 8.0%`**, **`clvl` `4.16 → 4.53`** (`+0.37`, `p_holm=0.0336`), **`Max XP` `153 → 213`** (`p_holm=0.0289`), Hybrid **`3.50 → 3.98`**, `0` primary regressions (`sec/g` `+47s` due to longer L1–L4 leveling).
+- **`learned-dive-t0.8` vs `v2-ready1.0-dive-t0.8`:** Depth flat (`2.94 → 2.98`, `p=0.928`, `Max = 25`), **`clvl` `3.94 → 4.36`** (`+0.41`, `p_holm=0.0195`), **`Spells studied +0.15/g`** (`p_holm=0.0111`), but `Frozen% +0.76pp` (`p_holm=0.0032`), `DirDrop% +1.72pp` (`p_holm=0.0184`), `sec/g 186→326s` (`p_holm<0.0001`), `Starv% 0.5% → 2.5%` (`p=0.219`).
+- **`learned-pure-t0.8` vs `v2-pure-t0.8`:** Depth `3.04 → 2.83` (`p=0.242`), **`Fang` deaths cut `8.5% → 3.0%`** (`-5.5pp`), `Fang+Grip` `14.0% → 7.5%`.
+- **Recall & Starvation Forensics (`level-transitions.txt` + `starvation-poison-deaths.txt`):**
+  1. **Deep runs rarely reach Town and never Recall back down:** Across `40–46` games reaching `d >= 5`, only `6–8` ever returned to Town from `d >= 3` and **0** recalled from Town to `maxDepth` (all multi-depth downward jumps like `2→7`, `4→9`, `5→10` were random `Scroll of Deep Descent` / `Teleport Level`). `StoreController` only mandates 1 Recall scroll starting at `maxDepth >= 6`, and `NavExecutor` has no Recall execution or safe `pack.isRecalling()` wait.
+  2. **Starvation-tick paralysis in `NavExecutor` Guard 2:** Once `food < 100`, Angband drains HP every turn (`57→55→53...`), triggering `hpDropped` on every step and locking `NavExecutor` out permanently so `BcPolicyV2` oscillates `4 <-> 6` until death (`g40` d=5 w/ 1,731 AU, `g95` d=6 w/ 2,657 AU, `g169` d=4 w/ 6,031 AU, `g186` d=2 w/ 895 AU). Other starvation causes: `white worm mass` breeding loops (`g51`, `g60`) and `HAD_FOOD` (`g195`, 1 ration in pack).
+
 ---
 
-## 10. Next Planned Steps (Phase 4 Short-Horizon Skill & Tactical RL)
+## 10. Next Planned Steps
 
-1. **(Optional Quick Follow-Up) Warrior `DiveReadiness` Calibration:** Inspect why `v2-ready1.0-dive-t0.8` boosted Hybrids (`2.94 → 3.78`) while holding Warriors (`5.39` vs `7.09` in `v2-pure-t0.8`), e.g. softening `B_WARRIOR` or `readinessScale` for melee classes.
+1. **Phase 3.3 — Bidirectional Word of Recall Navigation & Starvation-Tick Fix (Zero Retraining, `docs/floor-memory-and-skill-plan.md`):**
+   - Stock up to 2 `Scroll of Word of Recall` starting at `maxDepth >= 4` (`StoreController` + `TownMemory` reserve + Town Alchemy visit), execute Recall in `NavExecutor` for deep Town return (`depth >= 4`) and Town → `maxDepth` return (when holding `>= 2` scrolls / ready Rod / Recall spell), wait 1 turn at a time (`'5'`) while `pack.isRecalling()`, and ignore pure starvation HP-drain ticks in `NavExecutor` Guard 2.
 2. **Phase 4 Short-Horizon Self-Play RL (Replaces Flat Primitive-Action RL):**
-   - With `FloorMemory + SkillPolicy v2` running **`2.5×–3×` faster** (`39m39s` per 200 games), `1.0%` stuck, `0.0%` limit timeouts, `0.5%` starvation, and a compressed `~30–80` decisions/floor horizon:
-     - **Strategic RL over `SkillPolicy` (`runs/champions/skill`):** Optimize floor-progression / survival returns directly over macro-skill choices (PPO / ReST / AWR).
-     - **Short-Horizon Tactical RL over `BcPolicyV2`:** Bounded `5–25`-turn combat encounter windows targeting L1–3 fragile Casters (`1.62–1.86` depth) and `HAD_FOOD`/`HAD_POISON_CURE` execution without 10,000-step corridor variance.
+   - With `FloorMemory + SkillPolicy v2` running **`2.5×–3×` faster**, low stuck/limit rates, and a compressed `~30–80` decisions/floor horizon:
+     - **Strategic RL over `SkillPolicy` (`runs/champions/skill`):** Optimize floor-progression / survival returns directly over macro-skill choices (PPO / ReST / AWR), learning optimal Warrior vs Hybrid/Caster dive pacing without manual `readinessScale` tuning.
+     - **Short-Horizon Tactical RL over `BcPolicyV2`:** Bounded `5–25`-turn combat encounter windows targeting L1–3 fragile Casters (`1.59–1.72` depth) and `HAD_FOOD`/`HAD_POISON_CURE` execution without 10,000-step corridor variance.

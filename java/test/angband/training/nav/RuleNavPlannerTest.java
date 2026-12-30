@@ -233,5 +233,22 @@ class RuleNavPlannerTest {
         NavExecutor.Decision dDescend = exec2.decide(sLate, mem2, new TownMemory(), GearCatalog.parseCharContext(sLate),
                 50, 0, 0, false, true, false, 0);
         assertEquals(NavSkill.GOTO_DOWN_STAIRS, dDescend.skill());
+
+        // Exhausted L1 clvl 2 Mage -> ascends '<' to reset L1 instead of descending to L2
+        FloorMemory mem3 = new FloorMemory();
+        NavExecutor exec3 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sMageL1 = new SnapBuilder(1, 200)
+                .stat(Snapshot.CLASS, 1) // Mage
+                .stat(Snapshot.LEV, 2)
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        mem3.update(sMageL1, off);
+        NavExecutor.Decision dMage = exec3.decide(sMageL1, mem3, new TownMemory(), GearCatalog.parseCharContext(sMageL1),
+                100, 0, 0, false, true, false, 0);
+        assertEquals(NavSkill.GOTO_UP_STAIRS, dMage.skill(),
+                "RuleHybrid must send clvl 2 Mage up '<' on exhausted L1 rather than diving to L2");
     }
 }

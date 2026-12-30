@@ -92,6 +92,46 @@ public final class DiveReadiness {
         return Math.min(50.0f, dComp + buf);
     }
 
+    /**
+     * Minimum integer character level required to intentionally descend into {@code targetDepth}
+     * ({@code targetDepth >= 2}), derived directly from the smooth non-linear
+     * {@link #requiredLevel(int, int)} curve:
+     * <ul>
+     *   <li>Town→L1 ({@code targetDepth <= 1}) always returns {@code 1}.</li>
+     *   <li>The class fragility buffer decays smoothly with depth (e.g. Mage/Necro: clvl 5 for d=2,
+     *       7 for d=5, 10 for d=9, 12 for d=12; Priest/Druid: 4/6/10; Rogue: 4/6/9;
+     *       Paladin/Ranger/Blackguard: 3/6/9; Warrior: 2/5/9).</li>
+     *   <li>Above {@code d = 25}, {@link #compressedDepth(int)} smoothly compresses the floor below
+     *       dungeon depth (d=30 → 28, d=40 → 32, d=50 → 35).</li>
+     * </ul>
+     */
+    public static int minDescentLevel(int targetDepth, int cls) {
+        if (targetDepth <= 1) return 1;
+        return Math.max(1, (int) Math.floor(requiredLevel(targetDepth, cls)));
+    }
+
+    /**
+     * Per-level action safety cap for the descent-level guardrail so a stalled character can never
+     * loop indefinitely without leveling up into {@code --max-actions}.
+     */
+    public static int descentGuardActionCap(int clvl) {
+        return Math.min(35_000, Math.max(1, clvl) * 4_000);
+    }
+
+    /**
+     * True when the character is in the dungeon ({@code depth >= 1}) and below
+     * {@link #minDescentLevel(int, int)} for {@code depth + 1}, within the action safety cap.
+     */
+    public static boolean isUnderLeveledForDescent(Snapshot sc, int actions) {
+        if (sc == null) return false;
+        int depth = sc.stat(Snapshot.DEPTH);
+        if (depth <= 0) return false;
+        int cls = sc.stat(Snapshot.CLASS);
+        int clvl = Math.max(1, sc.stat(Snapshot.LEV));
+        if (actions >= descentGuardActionCap(clvl)) return false;
+        return clvl < minDescentLevel(depth + 1, cls);
+    }
+
     /** Smoothly decaying level weight {@code w_lvl(d) = 1 / (1 + (d / 18)^2)}. */
     public static float levelWeight(int targetDepth) {
         double r = Math.max(1, targetDepth) / 18.0;

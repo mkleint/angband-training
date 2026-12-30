@@ -162,6 +162,30 @@ Recorded Phase 3.1 design decisions (**Option 1A — Train + Runtime, Unique-Kil
    - Compensate 1-shot `SAFE_REST` examples in `SkillTrain` (stride-compensation weight `--rest-weight`, e.g. `3.5..4.0×`, so 1-record `R&` rests aren't drowned out by strided movement chains) and split Sanity Probe #3 into stocked (`35/65 HP` + heals → `SAFE_REST`) vs depleted (`18/65 HP`, `0` heals → `GOTO_UP_STAIRS` or `SAFE_REST`).
    - Re-extract `runs/skill-data-v2`, train `SkillPolicy` v2, verify sanity probes (`5/5 PASS`), and validate with a paired `n=200, seed=1` `angband-sweep` against `runs/sweep-20261228-212708/full-t0.8` and `runs/sweep-nav-phase3-100/learned-dive-t0.8`.
 
+### Phase 3.2: Smooth `minDescentLevel` Guardrail & Level-Transition Logging *(Completed 2026-12-30)*
+- Added per-run `level-transitions.txt` logging in `BcPlay` (`DESCEND`/`ASCEND`, `from_depth`, `to_depth`, `race`, `class`, `clvl`, `skill`, `keys`) and modernized `scripts/eval-sweep.sh` presets to always enable the full auxiliary stack (`Gear` + `Inven` + `Store`) and vary navigation modes/settings.
+- Added smooth depth-generalized `DiveReadiness.minDescentLevel(targetDepth, cls) = floor(requiredLevel(targetDepth, cls))` (e.g. Mage/Necro `5@d2, 7@d5, 10@d9, 12@d12, 28@d30`; Warrior `2@d2, 5@d5, 9@d9`) with per-level action cap `min(35_000, clvl * 4_000)` across `LearnedNavPlanner`, `NavExecutor`, `RuleNavPlanner`, and `BcPlay` (`TACTICAL` `>` guard when `navMode != OFF`), routing exhausted under-leveled floors up `<` to reset safely instead of diving.
+- Paired `n=200, seed=1` sweep (`runs/sweep-nav-minclvl-200`) lifted `learned-ready-t0.8` to `3.13` depth (`+0.25`, `p=0.081`), `d>=5% = 23.0%` (`+5.0pp`, `p=0.076`), `clvl = 4.53` (`+0.37`, `p_holm=0.034`), Hybrid `3.98`, and cut `Fang` deaths in `learned-pure-t0.8` (`8.5% → 3.0%`).
+
+### Phase 3.3: Bidirectional Word of Recall Navigation & Starvation-Tick Fix *(Next — Zero Retraining)*
+Forensics on `runs/sweep-nav-minclvl-200` (`level-transitions.txt` + `starvation-poison-deaths.txt`) revealed why deep runs (`d >= 5`) still starve or never resupply in Town:
+- **Only 6–8 of 40–46 deep (`d >= 5`) games** ever returned to Town from `d >= 3`, and **0 games** used Word of Recall from Town back to `maxDepth` (all multi-depth downward jumps were random `Scroll of Deep Descent` / `Teleport Level`).
+- **Starvation-tick paralysis in `NavExecutor` Guard 2:** Once `food < 100`, Angband drains HP every turn (`57→55→53...`), triggering `hpDropped` on every frame and permanently handing control to `BcPolicyV2` (which oscillates `4 <-> 6` until death instead of escaping to `<` or recalling, e.g. `g40` d=5 w/ 1,731 AU, `g95` d=6 w/ 2,657 AU, `g169` d=4 w/ 6,031 AU).
+
+Implementation plan (keeps `NavSkill.NUM_SKILLS = 15` unchanged so `runs/champions/skill` = `skill-v2-rw3.5` requires **zero retraining**):
+1. **Round-Trip Recall Stocking (`StoreController` + `TownMemory` + Town routing):**
+   - In `StoreController.mandatorySurvivalBuyOverride` (Alchemy Shop): buy `Scroll of Word of Recall` while `maxDepth >= 4 && st.recallCnt < 2` (unless holding a `Rod of Recall` or `Word of Recall` spell) so the player carries a round-trip pair (1 to recall down, 1 to recall back to Town).
+   - In `TownMemory.mandatoryReserve`: lower Recall reserve threshold from `maxDepth >= 6` to `maxDepth >= 4` (for up to 2 scrolls) so earlier stores don't spend Recall gold before Alchemy.
+   - In Town (`depth == 0`), when `maxDepth >= 4 && recallItems < 2 && !hasRecallSpell && !hasRodRecall && au >= 150` and Alchemy Shop is unvisited this trip, visit Alchemy before diving/recalling.
+2. **Dungeon → Town Recall (`NavExecutor`, `depth >= 4`):**
+   - When out of food (`isOutOfFood`), out of light (`isOutOfLight`), full sellable pack (`usedPackSlots >= 22 && hasAnySellable()`), or depleted heals deep (`depth >= 6 && healItems == 0 && !hasHealSpell && au >= 100`), and `!pack.isRecalling() && !pack.blind() && !pack.confused()`: emit deterministic Recall (`r<scroll>` / `z<ready rod>` / cast `Word of Recall`) with a cooldown (~40 actions) so it can never double-read and cancel Recall.
+3. **Town → Deep Dungeon Recall (`NavExecutor`, `depth == 0`, `maxDepth >= 4`):**
+   - Once Town shopping is finished and `GOTO_DOWN_STAIRS` is chosen, if `maxDepth >= 4` and the player has a round-trip recall (`recallItems >= 2 || hasReadyRodRecall || canCastRecallSpellNow`), emit Recall instead of walking to `>` into L1 (never stranding the agent deep with 0 recalls).
+4. **Safe Recall Countdown Wait (`pack.isRecalling()`):**
+   - While `pack.isRecalling()` is active and safe (no visible monsters in dungeon / no adjacent aggressive enemy in Town), emit 1-turn wait (`'5'`) so Recall fires cleanly in ~15–20 turns with instant 1-tick combat interrupts and without walking down `>` in Town or accidentally cancelling Recall.
+5. **Fix Starvation-Tick Paralysis in `NavExecutor` Guard 2:**
+   - Do not treat pure starvation HP drain (`food < 100`, `foodItems == 0 && !canCastFoodSpellNow`, no visible monsters, no unseen-threat message, not poisoned/cut, `prevChp - chp <= 6`) as unseen-monster damage, allowing `NavExecutor` to immediately read Word of Recall or sprint to `<` (`GOTO_UP_STAIRS`).
+
 ### Phase 4: Tactical Combat Specialization & Short-Horizon Skill/Tactical RL *(Closing the Gap Toward & Beyond Borg — Next Milestone)*
 Once `FloorMemory + SkillPolicy` removes the 85% corridor-walking noise:
 1. **Tactical Policy Refinement (Optional high-signal fine-tune):** Fine-tune or distill `BcPolicyV2` with local `FloorMemory` escape-direction features (`direction_to_known_up_stairs`, `corridor_vs_open_room`, `visited_escape_corridor`) focused on combat & escape survival, especially L1–3 fragile Casters.

@@ -2,6 +2,7 @@ package angband.training.nav;
 
 import angband.training.Snapshot;
 import angband.training.items.ItemCatalog;
+import angband.training.skill.DiveReadiness;
 import angband.training.store.StoreScreen;
 
 /**
@@ -77,6 +78,10 @@ public final class RuleNavPlanner implements NavPlanner {
             return NavSkill.GOTO_UP_STAIRS;
         }
         if (ctx.isLegal(NavSkill.EXPLORE)) return NavSkill.EXPLORE;
+        if (DiveReadiness.isUnderLeveledForDescent(sc, ctx.actions())
+                && ctx.isLegal(NavSkill.GOTO_UP_STAIRS)) {
+            return NavSkill.GOTO_UP_STAIRS;
+        }
         if (ctx.isLegal(NavSkill.GOTO_DOWN_STAIRS)) return NavSkill.GOTO_DOWN_STAIRS;
         if (ctx.isLegal(NavSkill.SEARCH_DEAD_END)) return NavSkill.SEARCH_DEAD_END;
         return NavSkill.TACTICAL;
@@ -205,12 +210,18 @@ public final class RuleNavPlanner implements NavPlanner {
         // 4. Exploration & Progression
         boolean healthySupplies = (pack.foodItems() > 0 || pack.hasFoodSpell())
                 && (pack.permLight() || pack.totalLightTurns() >= 1000);
-        boolean readyToDescend = sum.turnsOnFloor() >= FLOOR_TURN_BUDGET
-                || (sum.exploredTiles() >= 900 && clvl >= depth + 2);
+        boolean underLeveled = DiveReadiness.isUnderLeveledForDescent(sc, ctx.actions());
+        boolean readyToDescend = !underLeveled
+                && (sum.turnsOnFloor() >= FLOOR_TURN_BUDGET
+                        || (sum.exploredTiles() >= 900 && clvl >= depth + 2));
         if (ctx.isLegal(NavSkill.GOTO_DOWN_STAIRS) && readyToDescend && healthySupplies) {
             return NavSkill.GOTO_DOWN_STAIRS;
         }
         if (ctx.isLegal(NavSkill.EXPLORE)) return NavSkill.EXPLORE;
+        if (underLeveled) {
+            if (ctx.isLegal(NavSkill.GOTO_UP_STAIRS)) return NavSkill.GOTO_UP_STAIRS;
+            if (ctx.isLegal(NavSkill.SEARCH_DEAD_END)) return NavSkill.SEARCH_DEAD_END;
+        }
         if (ctx.isLegal(NavSkill.GOTO_DOWN_STAIRS)) return NavSkill.GOTO_DOWN_STAIRS;
         if (ctx.isLegal(NavSkill.SEARCH_DEAD_END)) return NavSkill.SEARCH_DEAD_END;
         if (ctx.isLegal(NavSkill.GOTO_UP_STAIRS)) return NavSkill.GOTO_UP_STAIRS;

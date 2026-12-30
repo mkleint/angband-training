@@ -155,6 +155,21 @@ public final class LearnedNavPlanner implements NavPlanner {
                     mask[NavSkill.GOTO_UP_STAIRS.ordinal()] = false;
                 }
             }
+            // Smooth depth-vs-clvl descent guard: enforce DiveReadiness.minDescentLevel(depth + 1, cls)
+            // (class fragility buffer decaying smoothly with depth, compressed above d=25). When below
+            // the required level, prefer leveling on the current floor or ascending '<' to reset it,
+            // keeping GOTO_DOWN_STAIRS only as a last-resort anti-stall valve when no alternative exists.
+            if (mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]
+                    && DiveReadiness.isUnderLeveledForDescent(sc, ctx.actions())) {
+                boolean hasAlternative = mask[NavSkill.EXPLORE.ordinal()]
+                        || mask[NavSkill.FETCH_LOOT.ordinal()]
+                        || mask[NavSkill.SAFE_REST.ordinal()]
+                        || mask[NavSkill.SEARCH_DEAD_END.ordinal()]
+                        || mask[NavSkill.GOTO_UP_STAIRS.ordinal()];
+                if (hasAlternative) {
+                    mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
+                }
+            }
         }
         if (depth == 0) {
             if (ctx.blockTownDive()) {
@@ -209,10 +224,7 @@ public final class LearnedNavPlanner implements NavPlanner {
                     && floorHasWork
                     && mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]
                     && (mask[NavSkill.EXPLORE.ordinal()] || mask[NavSkill.FETCH_LOOT.ordinal()])
-                    && nextReady.compositeMargin() <= EARLY_SUPPRESS_MARGIN
-                    && !RuleNavPlanner.isOutOfFood(sc, pack)
-                    && !RuleNavPlanner.isOutOfLight(pack)
-                    && pack.freePackSlots() >= 2) {
+                    && nextReady.compositeMargin() <= EARLY_SUPPRESS_MARGIN) {
                 mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
             }
         }
@@ -248,8 +260,10 @@ public final class LearnedNavPlanner implements NavPlanner {
                 if (r < 0f) {
                     if (floorHasWork) {
                         totalDownBias += Math.max(-2.5f, r * 1.15f) * readinessScale;
-                    } else if (depth == 1 && !needRetreat) {
-                        // Exhausted L1 escape valve: nudge decisively down rather than bouncing back to Town.
+                    } else if (depth == 1 && !needRetreat
+                            && !DiveReadiness.isUnderLeveledForDescent(sc, ctx.actions())
+                            && r > EARLY_SUPPRESS_MARGIN) {
+                        // Exhausted L1 escape valve: nudge near-ready chars down rather than bouncing back to Town.
                         totalDownBias += 0.50f * readinessScale;
                     }
                 } else if (r > 0f) {

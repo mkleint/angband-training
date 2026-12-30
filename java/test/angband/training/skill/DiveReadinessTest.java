@@ -125,6 +125,26 @@ class DiveReadinessTest {
         assertTrue(DiveReadiness.levelWeight(2) > 0.98f);
         assertEquals(0.5f, DiveReadiness.levelWeight(18), 1e-4f);
         assertTrue(DiveReadiness.levelWeight(41) < 0.20f);
+
+        // Smoothly decaying minDescentLevel gap: Town->L1 always 1; Mage/Necro 5@d2, 7@d5, 10@d9, 12@d12, compressed at d30+
+        assertEquals(1, DiveReadiness.minDescentLevel(1, CombatCalc.CLASS_MAGE));
+        assertEquals(5, DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_MAGE));
+        assertEquals(7, DiveReadiness.minDescentLevel(5, CombatCalc.CLASS_MAGE));
+        assertEquals(10, DiveReadiness.minDescentLevel(9, CombatCalc.CLASS_MAGE));
+        assertEquals(12, DiveReadiness.minDescentLevel(12, CombatCalc.CLASS_MAGE));
+        assertEquals(28, DiveReadiness.minDescentLevel(30, CombatCalc.CLASS_MAGE));
+        // Gap (minDescentLevel - d) monotonically decreases from early to mid dungeon
+        int gapD2 = DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_MAGE) - 2;
+        int gapD5 = DiveReadiness.minDescentLevel(5, CombatCalc.CLASS_MAGE) - 5;
+        int gapD9 = DiveReadiness.minDescentLevel(9, CombatCalc.CLASS_MAGE) - 9;
+        int gapD12 = DiveReadiness.minDescentLevel(12, CombatCalc.CLASS_MAGE) - 12;
+        assertTrue(gapD2 > gapD5 && gapD5 > gapD9 && gapD9 > gapD12 && gapD12 == 0);
+        // Class ordering at d=2: Warrior (2) < Paladin (3) < Rogue (4) < Mage (5)
+        assertEquals(2, DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_WARRIOR));
+        assertEquals(3, DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_PALADIN));
+        assertEquals(4, DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_ROGUE));
+        assertEquals(4, DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_PRIEST));
+        assertEquals(5, DiveReadiness.minDescentLevel(2, CombatCalc.CLASS_NECROMANCER));
     }
 
     @Test
