@@ -84,6 +84,14 @@ class FloorMemoryTest {
             return this;
         }
 
+        SnapBuilder putMonlistRow(int y, String text) {
+            int base = Snapshot.MONLIST * Snapshot.CELLS + y * Snapshot.COLS;
+            for (int x = 0; x < Math.min(text.length(), Snapshot.COLS); x++) {
+                panelChars[base + x] = text.charAt(x);
+            }
+            return this;
+        }
+
         SnapBuilder putMapLines(int startVx, int startVy, String... lines) {
             for (int dy = 0; dy < lines.length; dy++) {
                 String line = lines[dy];
@@ -460,6 +468,359 @@ class FloorMemoryTest {
         // Old '<' from pre-teleport chart must be cleared, new '>' must be routable cleanly.
         assertEquals(NavStep.NONE, stitch.routeToUpStairs());
         assertEquals(10, stitch.routeToDownStairs().distance());
+    }
+
+    @Test
+    void floorMaxBreedersTracksMonlistPeaksAndResetsOnDepthChange() {
+        FloorMemory mem = new FloorMemory();
+        SnapBuilder s0 = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@..>#",
+                        "######")
+                .putMonlistRow(0, "You can see 3 monsters:")
+                .putMonlistRow(1, "w   3 white worm masses");
+        assertTrue(mem.update(s0.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(3, mem.maxBreedersOnFloor());
+        assertEquals(3, mem.summary().maxBreedersOnFloor());
+
+        // A quieter frame never lowers the floor peak.
+        SnapBuilder s1 = new SnapBuilder(1, 11)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@..>#",
+                        "######")
+                .putMonlistRow(0, "You can see 1 monster:")
+                .putMonlistRow(1, "k   1 kobold  1 N 1 E");
+        assertTrue(mem.update(s1.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(3, mem.maxBreedersOnFloor());
+
+        // Overlay screens still record breeder sightings (parsed before the overlay return).
+        SnapBuilder overlay = new SnapBuilder(1, 12)
+                .putRow(0, "Drop which item?")
+                .putMapLines(0, 0,
+                        " a) a Scroll of Phase Door          0.5 lb",
+                        " b) 3 Rations of Food               3.0 lb",
+                        "######",
+                        "#@..>#")
+                .putMonlistRow(0, "You can see 5 monsters:")
+                .putMonlistRow(1, "w   5 white worm masses");
+        assertFalse(mem.update(overlay.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(5, mem.maxBreedersOnFloor());
+
+        // Depth change starts a fresh floor: breeder memory resets.
+        SnapBuilder d2 = new SnapBuilder(2, 13)
+                .putMapLines(0, 0,
+                        "#####",
+                        "#@.<#",
+                        "#####")
+                .putMonlistRow(0, "You can see no monsters.");
+        assertTrue(mem.update(d2.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(0, mem.maxBreedersOnFloor());
+    }
+
+    @Test
+    void playerClosedDoorQuarantinesFrontierAndRoutingOnBreederFloors() {
+        FloorMemory mem = new FloorMemory();
+        // Player at (1,1), open door at (2,1), no other frontier.
+        SnapBuilder s0 = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        assertTrue(mem.update(s0.build(), new PanelOffset(true, 0, 0)));
+        mem.recordCloseDoor('6');
+        assertTrue(mem.isPlayerClosedDoor(2, 1), "c6 from (1,1) must mark (2,1)");
+
+        // Door now observed closed, but with <2 breeders the door stays an explore frontier.
+        SnapBuilder s1 = new SnapBuilder(1, 11)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@+..#",
+                        "######")
+                .putMonlistRow(0, "You can see no monsters.");
+        assertTrue(mem.update(s1.build(), new PanelOffset(true, 0, 0)));
+        assertTrue(mem.isPlayerClosedDoor(2, 1));
+        NavStep explore = mem.routeToExplore();
+        assertEquals(NavStep.ActionKind.OPEN_DOOR, explore.kind(),
+                "quarantine only applies once floorMaxBreeders >= 2");
+
+        // With a breeder peak, the player-closed door is no longer a frontier at all.
+        SnapBuilder s2 = new SnapBuilder(1, 12)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@+..#",
+                        "######")
+                .putMonlistRow(0, "You can see 3 monsters:")
+                .putMonlistRow(1, "w   3 white worm masses");
+        assertTrue(mem.update(s2.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(3, mem.maxBreedersOnFloor());
+        assertEquals(NavStep.NONE, mem.routeToExplore(),
+                "player-closed door must not be re-opened on a breeder floor");
+
+        // Observing the door open again clears the quarantine mark.
+        SnapBuilder s3 = new SnapBuilder(1, 13)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        assertTrue(mem.update(s3.build(), new PanelOffset(true, 0, 0)));
+        assertFalse(mem.isPlayerClosedDoor(2, 1));
+    }
+
+    @Test
+    void quarantinedDoorHidesFrontierAndLootBehindItButKeepsStairsAndPrefersDetour() {
+        // --- Sealed room: the only way in is through the player-closed door. ---
+        // Row 2 is deliberately not rendered, so every glimpsed interior tile
+        // (3..6, 1) is adjacent to UNKNOWN and would otherwise be a frontier.
+        FloorMemory mem = new FloorMemory();
+        SnapBuilder s0 = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "########",
+                        "#@'.!.<#");
+        assertTrue(mem.update(s0.build(), new PanelOffset(true, 0, 0)));
+        mem.recordCloseDoor('6');
+        assertTrue(mem.isPlayerClosedDoor(2, 1));
+
+        SnapBuilder s1 = new SnapBuilder(1, 11)
+                .putMapLines(0, 0,
+                        "########",
+                        "#@+.!.<#")
+                .putMonlistRow(0, "You can see 3 monsters:")
+                .putMonlistRow(1, "w   3 white worm masses");
+        assertTrue(mem.update(s1.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(3, mem.maxBreedersOnFloor());
+
+        assertEquals(NavStep.NONE, mem.routeToExplore(),
+                "frontiers behind a quarantined door must not re-open it");
+        assertEquals(NavStep.NONE, mem.routeToNearestLoot(),
+                "loot behind a quarantined door must not re-open it");
+        FloorSummary sealed = mem.summary();
+        assertEquals(0, sealed.frontierTiles());
+        assertEquals(-1, sealed.distNearestFrontier());
+        assertEquals(0, sealed.reachableLoot());
+        assertEquals(-1, sealed.distNearestLoot());
+
+        // Stairs behind the door remain an escape valve at quarantine cost.
+        assertEquals(1, sealed.knownUpStairs());
+        assertTrue(sealed.distUpStairs() >= FloorMemory.COST_QUARANTINED_DOOR,
+                "up-stairs distance must carry quarantine cost, got " + sealed.distUpStairs());
+        NavStep up = mem.routeToUpStairs();
+        assertEquals(NavStep.ActionKind.OPEN_DOOR, up.kind());
+        assertEquals(6, up.dir());
+        assertArrayEquals(new int[] {'o', '6'}, up.toKeys());
+        assertEquals(504, up.distance(), "500 (door) + 4 steps to '<'");
+        assertEquals(new GridPos(6, 1), up.target());
+
+        int[] sealedField = mem.multiSourceDistanceField(
+                id -> mem.terrainAt(id % FloorMemory.CANVAS_WID, id / FloorMemory.CANVAS_WID)
+                        == FloorTile.STAIR_UP, true);
+        assertEquals(504, sealedField[FloorMemory.idx(mem.playerX(), mem.playerY())],
+                "multi-source field must also charge COST_QUARANTINED_DOOR");
+
+        // --- Alternate path: a southern corridor bypasses the quarantined door. ---
+        FloorMemory detour = new FloorMemory();
+        SnapBuilder d0 = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "########",
+                        "#@'.!.<#",
+                        "#......#",
+                        "########");
+        assertTrue(detour.update(d0.build(), new PanelOffset(true, 0, 0)));
+        detour.recordCloseDoor('6');
+
+        SnapBuilder d1 = new SnapBuilder(1, 11)
+                .putMapLines(0, 0,
+                        "########",
+                        "#@+.!.<#",
+                        "#......#",
+                        "########")
+                .putMonlistRow(0, "You can see 3 monsters:")
+                .putMonlistRow(1, "w   3 white worm masses");
+        assertTrue(detour.update(d1.build(), new PanelOffset(true, 0, 0)));
+
+        NavStep detourUp = detour.routeToUpStairs();
+        assertEquals(NavStep.ActionKind.MOVE, detourUp.kind(),
+                "detour must be preferred over opening the quarantined door");
+        assertEquals(3, detourUp.dir(), "first step must go diagonally south-east around the door");
+        assertEquals(5, detourUp.distance());
+        assertEquals(new GridPos(6, 1), detourUp.target());
+
+        NavStep detourLoot = detour.routeToNearestLoot();
+        assertEquals(NavStep.ActionKind.MOVE, detourLoot.kind());
+        assertEquals(3, detourLoot.dir());
+        assertEquals(3, detourLoot.distance());
+        assertEquals(new GridPos(4, 1), detourLoot.target());
+        assertEquals(1, detour.summary().reachableLoot());
+        assertEquals(3, detour.summary().distNearestLoot());
+
+        int[] detourField = detour.multiSourceDistanceField(
+                id -> detour.terrainAt(id % FloorMemory.CANVAS_WID, id / FloorMemory.CANVAS_WID)
+                        == FloorTile.STAIR_UP, true);
+        assertEquals(5, detourField[FloorMemory.idx(detour.playerX(), detour.playerY())]);
+    }
+
+    @Test
+    void overlayRaisingBreedersInvalidatesBfsCacheImmediately() {
+        FloorMemory mem = new FloorMemory();
+        SnapBuilder s0 = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "########",
+                        "#@'.!.<#");
+        assertTrue(mem.update(s0.build(), new PanelOffset(true, 0, 0)));
+        mem.recordCloseDoor('6');
+
+        SnapBuilder s1 = new SnapBuilder(1, 11)
+                .putMapLines(0, 0,
+                        "########",
+                        "#@+.!.<#")
+                .putMonlistRow(0, "You can see no monsters.");
+        assertTrue(mem.update(s1.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(0, mem.maxBreedersOnFloor());
+
+        // Prime the BFS cache in the unquarantined state.
+        NavStep before = mem.routeToExplore();
+        assertEquals(NavStep.ActionKind.OPEN_DOOR, before.kind());
+        assertEquals(6, before.dir());
+        assertEquals(new GridPos(2, 1), before.target());
+        assertTrue(mem.summary().frontierTiles() > 0);
+        assertEquals(1, mem.summary().reachableLoot());
+        assertEquals(new GridPos(4, 1), mem.routeToNearestLoot().target());
+
+        // An overlay frame (no map ingestion) raises the breeder peak 0 -> 3.
+        SnapBuilder overlay = new SnapBuilder(1, 12)
+                .putRow(0, "Drop which item?")
+                .putMapLines(0, 0,
+                        " a) a Scroll of Phase Door          0.5 lb",
+                        " b) 3 Rations of Food               3.0 lb",
+                        "######",
+                        "#@+.!.<#")
+                .putMonlistRow(0, "You can see 3 monsters:")
+                .putMonlistRow(1, "w   3 white worm masses");
+        assertFalse(mem.update(overlay.build(), new PanelOffset(true, 0, 0)));
+        assertEquals(3, mem.maxBreedersOnFloor());
+
+        // No further map frame: queries must already reflect quarantine.
+        assertEquals(NavStep.NONE, mem.routeToExplore());
+        assertEquals(NavStep.NONE, mem.routeToNearestLoot());
+        assertEquals(0, mem.summary().frontierTiles());
+        assertEquals(0, mem.summary().reachableLoot());
+        NavStep up = mem.routeToUpStairs();
+        assertEquals(NavStep.ActionKind.OPEN_DOOR, up.kind());
+        assertTrue(up.distance() >= FloorMemory.COST_QUARANTINED_DOOR,
+                "up-stairs must still be reachable at quarantine cost, got " + up.distance());
+    }
+
+    // =========================================================================
+    // extractCloseDoorDir / recordCloseDoor('5')
+    // =========================================================================
+
+    /** Command-prompt snapshot: cursor on '@', row 4 LEVEL, no prompt/store markers. */
+    private static Snapshot commandSnap() {
+        SnapBuilder sb = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        sb.putRow(4, "LEVEL 1");
+        return sb.build();
+    }
+
+    /** Prompt snapshot: cursor off '@' so row-0 prompt text makes waitsForCommand false. */
+    private static Snapshot promptSnap(String row0) {
+        SnapBuilder sb = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        sb.putRow(0, row0);
+        sb.putRow(4, "LEVEL 1");
+        sb.cx = 13;
+        sb.cy = 1;
+        return sb.build();
+    }
+
+    private static Snapshot storeSnap() {
+        SnapBuilder sb = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        sb.putRow(1, "General Store");
+        sb.putRow(3, "Store Inventory");
+        sb.putRow(4, "LEVEL 1");
+        return sb.build();
+    }
+
+    @Test
+    void extractCloseDoorDirAcceptsValidCloseDoorForms() {
+        Snapshot snap = commandSnap();
+        assertEquals('6', FloorMemory.extractCloseDoorDir(snap, new int[] {'c', '6'}, 0));
+        assertEquals('4', FloorMemory.extractCloseDoorDir(snap, new int[] {Keys.ESCAPE, 'c', '4'}, 0));
+        assertEquals('9', FloorMemory.extractCloseDoorDir(snap, new int[] {Keys.ENTER, 'c', '9'}, 0));
+        assertEquals('8', FloorMemory.extractCloseDoorDir(snap, new int[] {'c'}, '8'));
+        assertEquals('2', FloorMemory.extractCloseDoorDir(snap,
+                new int[] {Keys.ESCAPE, Keys.ESCAPE, 'c'}, '2'));
+    }
+
+    @Test
+    void extractCloseDoorDirRejectsDirectionalCommandsContainingC() {
+        Snapshot snap = commandSnap();
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'m', 'a', 'c', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'p', 'a', 'c', '4'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'z', 'c', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'v', 'c', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'f', 'c', '6'}, 0));
+        // Even with a queued direction, a non-leading 'c' is not a close-door.
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'m', 'a', 'c'}, '6'));
+    }
+
+    @Test
+    void extractCloseDoorDirRejectsFiveExtraKeysAndBothDirections() {
+        Snapshot snap = commandSnap();
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'c', '5'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'c'}, '5'));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'c', '6', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'c', '6'}, '4'));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'c'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, null, '6'));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(null, new int[] {'c', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(snap, new int[] {'o', '6'}, 0));
+    }
+
+    @Test
+    void extractCloseDoorDirRejectsNonCommandAndStoreScreens() {
+        assertEquals(0, FloorMemory.extractCloseDoorDir(promptSnap("Direction?"),
+                new int[] {'c', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(promptSnap("Cast which spell?"),
+                new int[] {'c'}, '6'));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(storeSnap(), new int[] {'c', '6'}, 0));
+        assertEquals(0, FloorMemory.extractCloseDoorDir(storeSnap(), new int[] {'c'}, '6'));
+        SnapBuilder dead = new SnapBuilder(1, 10).dead()
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        dead.putRow(4, "LEVEL 1");
+        assertEquals(0, FloorMemory.extractCloseDoorDir(dead.build(), new int[] {'c', '6'}, 0));
+    }
+
+    @Test
+    void recordCloseDoorFiveIsNoOp() {
+        FloorMemory mem = new FloorMemory();
+        SnapBuilder s0 = new SnapBuilder(1, 10)
+                .putMapLines(0, 0,
+                        "######",
+                        "#@'..#",
+                        "######");
+        assertTrue(mem.update(s0.build(), new PanelOffset(true, 0, 0)));
+        mem.recordCloseDoor('5');
+        assertFalse(mem.isPlayerClosedDoor(2, 1), "'5' must not quarantine the door east of '@'");
+        assertFalse(mem.isPlayerClosedDoor(1, 1), "'5' must not mark the player's own tile");
+        // Sanity: a real direction still quarantines the observed open door.
+        mem.recordCloseDoor('6');
+        assertTrue(mem.isPlayerClosedDoor(2, 1));
     }
 
     // =========================================================================

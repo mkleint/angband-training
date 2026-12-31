@@ -1,8 +1,11 @@
 package angband.training.nav;
 
 import angband.training.AngbandEnv.PanelOffset;
+import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.TraceReader;
+import angband.training.bc.BreederCatalog;
+import angband.training.items.ItemActions;
 import angband.training.store.StoreScreen;
 
 import java.util.Arrays;
@@ -73,6 +76,8 @@ public final class FloorMemory {
     private static final int COST_NORMAL = 1;
     private static final int COST_CLOSED_DOOR = 2;
     private static final int COST_TRAP = 4;
+    /** High finite BFS edge cost for a door the player deliberately closed on a breeder floor. */
+    public static final int COST_QUARANTINED_DOOR = 500;
 
     // Per-tile floor arrays (size = CANVAS_SIZE)
     private final byte[] terrain = new byte[CANVAS_SIZE];
@@ -83,6 +88,7 @@ public final class FloorMemory {
     private final boolean[] rememberedItem = new boolean[CANVAS_SIZE];
     private final boolean[] ignoredLoot = new boolean[CANVAS_SIZE];
     private final boolean[] exhaustedFrontier = new boolean[CANVAS_SIZE];
+    private final boolean[] playerClosedDoor = new boolean[CANVAS_SIZE];
     private final boolean[] blocked = new boolean[CANVAS_SIZE];
     private final int[] monsterSeenStamp = new int[CANVAS_SIZE];
     private final int[] viewportStamp = new int[CANVAS_SIZE];
@@ -90,12 +96,15 @@ public final class FloorMemory {
     private int exploredTileCount = 0;
     private int visibleMonsterCount = 0;
     private int featureChangeEpoch = 0;
+    /** Max MONLIST-detected breeders ever seen on this floor (persists across chartReset). */
+    private int floorMaxBreeders = 0;
 
     // Reusable viewport buffer for stitcher
     private final byte[] viewStatic = new byte[VIEW_WID * VIEW_HGT];
 
     // Reusable BFS scratch buffers (cached per updateStamp & avoidMonsters mode)
     private final int[] bfsDist = new int[CANVAS_SIZE];
+    private final boolean[] bfsCrossedQuarantine = new boolean[CANVAS_SIZE];
     private final byte[] bfsFirstDir = new byte[CANVAS_SIZE];
     private final byte[] bfsFirstAction = new byte[CANVAS_SIZE]; // 1 = MOVE, 2 = OPEN_DOOR
     private final int[] bfsStampArr = new int[CANVAS_SIZE];
@@ -164,6 +173,7 @@ public final class FloorMemory {
         lastDeltaPanelX = 0;
         lastDeltaPanelY = 0;
         chartEpoch = 0;
+        floorMaxBreeders = 0;
         exactUpdates = 0;
         stitchedStaticFrames = 0;
         stitchedScrollFrames = 0;
@@ -219,6 +229,16 @@ public final class FloorMemory {
         prevTurn = turn;
         currentTurn = turn;
         currentDepth = depth;
+
+        // Breeder perception is legal MONLIST info and must be captured even on
+        // overlay/menu screens that never reach viewport ingestion below.
+        int prevMaxBreeders = floorMaxBreeders;
+        floorMaxBreeders = Math.max(floorMaxBreeders, BreederCatalog.parse(s).allDetectedTotal());
+        if (prevMaxBreeders < 2 && floorMaxBreeders >= 2) {
+            // Quarantine status flipped: any BFS cached from the pre-breeder
+            // state must not be reused by the early returns below.
+            invalidateBfsCache();
+        }
 
         if (s.isDead() || isOverlayScreen(s)) {
             mapVisible = false;
@@ -306,6 +326,7 @@ public final class FloorMemory {
 
     private void startNewFloor(int depth, int turn) {
         clearFloorGrid();
+        floorMaxBreeders = 0;
         floorStartTurn = turn;
         currentDepth = depth;
         currentTurn = turn;
@@ -334,6 +355,7 @@ public final class FloorMemory {
         Arrays.fill(rememberedItem, false);
         Arrays.fill(ignoredLoot, false);
         Arrays.fill(exhaustedFrontier, false);
+        Arrays.fill(playerClosedDoor, false);
         Arrays.fill(blocked, false);
         Arrays.fill(monsterSeenStamp, 0);
         Arrays.fill(viewportStamp, 0);
@@ -579,6 +601,8 @@ public final class FloorMemory {
                     case '\'' -> {
                         terrain[id] = FloorTile.DOOR_OPEN;
                         rememberedItem[id] = false;
+                        // Observed open again: no longer a player-closed quarantine door.
+                        playerClosedDoor[id] = false;
                         continue;
                     }
                     case '<' -> {
@@ -1025,8 +1049,10 @@ public final class FloorMemory {
         int minY = exactMode ? 0 : Math.max(0, minKnownY);
         int maxY = exactMode ? (DUNGEON_HGT - 1) : Math.min(CANVAS_HGT - 1, maxKnownY);
 
+        Arrays.fill(bfsCrossedQuarantine, false);
         bfsStampArr[start] = run;
         bfsDist[start] = 0;
+        bfsCrossedQuarantine[start] = false;
         bfsFirstDir[start] = 0;
         bfsFirstAction[start] = 0;
 
@@ -1056,10 +1082,14 @@ public final class FloorMemory {
                 if (blocked[v]) continue;
                 byte vt = terrain[v];
 
+                boolean quarantinedEdge = (vt == FloorTile.DOOR_CLOSED
+                        && playerClosedDoor[v] && floorMaxBreeders >= 2);
                 int edgeCost;
                 byte stepAction;
                 if (vt == FloorTile.DOOR_CLOSED) {
-                    edgeCost = COST_CLOSED_DOOR;
+                    // Quarantine a door the player deliberately closed on a breeder
+                    // floor: Dijkstra routes around it unless it is the only path.
+                    edgeCost = quarantinedEdge ? COST_QUARANTINED_DOOR : COST_CLOSED_DOOR;
                     stepAction = 2; // OPEN_DOOR
                 } else if (vt == FloorTile.TRAP) {
                     edgeCost = COST_TRAP;
@@ -1080,6 +1110,8 @@ public final class FloorMemory {
                 if (bfsStampArr[v] != run || nd < bfsDist[v]) {
                     bfsStampArr[v] = run;
                     bfsDist[v] = nd;
+                    bfsCrossedQuarantine[v] = (u == start) ? quarantinedEdge
+                            : (bfsCrossedQuarantine[u] || quarantinedEdge);
                     if (u == start) {
                         bfsFirstDir[v] = (byte) dir;
                         bfsFirstAction[v] = stepAction;
@@ -1131,7 +1163,9 @@ public final class FloorMemory {
 
             // Cost to step INTO u from neighbor v determines reverse edge cost.
             byte ut = terrain[u];
-            int enterCost = (ut == FloorTile.DOOR_CLOSED) ? COST_CLOSED_DOOR
+            int enterCost = (ut == FloorTile.DOOR_CLOSED)
+                    ? ((playerClosedDoor[u] && floorMaxBreeders >= 2)
+                            ? COST_QUARANTINED_DOOR : COST_CLOSED_DOOR)
                     : (ut == FloorTile.TRAP) ? COST_TRAP : COST_NORMAL;
 
             int ux = u % CANVAS_WID;
@@ -1212,6 +1246,7 @@ public final class FloorMemory {
             for (int x = minKnownX; x <= maxKnownX; x++) {
                 int id = row + x;
                 if (id == start || bfsStampArr[id] != run) continue;
+                if (bfsCrossedQuarantine[id]) continue;
                 if (exhaustedFrontier[id]) continue;
                 if (!isFrontierCell(x, y, id)) continue;
 
@@ -1277,6 +1312,7 @@ public final class FloorMemory {
             for (int x = minKnownX; x <= maxKnownX; x++) {
                 int id = row + x;
                 if (id == start || bfsStampArr[id] != run) continue;
+                if (bfsCrossedQuarantine[id]) continue;
                 if (!rememberedItem[id] || ignoredLoot[id]) continue;
                 int d = bfsDist[id];
                 if (d >= bestDist) continue;
@@ -1395,7 +1431,11 @@ public final class FloorMemory {
     private boolean isFrontierCell(int x, int y, int id) {
         if (blocked[id]) return false;
         byte t = terrain[id];
-        if (t == FloorTile.DOOR_CLOSED) return true;
+        if (t == FloorTile.DOOR_CLOSED) {
+            // Never immediately re-open a door the player closed on a breeder floor.
+            if (playerClosedDoor[id] && floorMaxBreeders >= 2) return false;
+            return true;
+        }
         if (!FloorTile.isTraversable(t)) return false;
 
         int loX = exactMode ? 0 : 0;
@@ -1471,7 +1511,7 @@ public final class FloorMemory {
                         if (d < distDown) distDown = d;
                     }
 
-                    if (reachable && id != start) {
+                    if (reachable && id != start && !bfsCrossedQuarantine[id]) {
                         if (!exhaustedFrontier[id] && isFrontierCell(x, y, id)) {
                             frontiers++;
                             if (d < distFrontier) distFrontier = d;
@@ -1502,13 +1542,97 @@ public final class FloorMemory {
                 Math.max(0, currentTurn - floorStartTurn),
                 shopsMask,
                 chartEpoch,
-                exactMode
+                exactMode,
+                floorMaxBreeders
         );
     }
 
     // =========================================================================
     // Mutations & Accessors
     // =========================================================================
+
+    /** Max MONLIST-detected breeders ever seen on the current floor (0 on a fresh floor). */
+    public int maxBreedersOnFloor() {
+        return floorMaxBreeders;
+    }
+
+    /** Marks {@code (gx, gy)} as a door deliberately closed by the player ({@code c<dir>}). */
+    public void markPlayerClosedDoor(int gx, int gy) {
+        if (inCanvas(gx, gy)) {
+            playerClosedDoor[idx(gx, gy)] = true;
+            invalidateBfsCache();
+        }
+    }
+
+    public void markPlayerClosedDoor(GridPos pos) {
+        if (pos != null) {
+            markPlayerClosedDoor(pos.x(), pos.y());
+        }
+    }
+
+    public boolean isPlayerClosedDoor(int gx, int gy) {
+        return inCanvas(gx, gy) && playerClosedDoor[idx(gx, gy)];
+    }
+
+    public boolean isPlayerClosedDoor(GridPos pos) {
+        return pos != null && isPlayerClosedDoor(pos.x(), pos.y());
+    }
+
+    /**
+     * Extracts the direction of a {@code c<dir>} close-door command, or {@code 0} if
+     * {@code keys} is not a close-door command issued from a main command prompt.
+     *
+     * <p>Only a leading {@code 'c'} (after any {@code ESC}/{@code ENTER} prefixes) counts:
+     * a {@code 'c'} appearing as an item/spell letter in a directional command such as
+     * {@code {'m', 'a', 'c', '6'}} is not a close-door. The direction comes either from a
+     * single trailing key ({@code {'c', dir}}) or, when {@code 'c'} is the last key, from
+     * {@code queuedDirection}; never from both, and never when extra keys follow. {@code '5'}
+     * ({@code DIR_NONE}) is rejected.
+     */
+    public static int extractCloseDoorDir(Snapshot preSnap, int[] keys, int queuedDirection) {
+        if (preSnap == null || keys == null || keys.length == 0) {
+            return 0;
+        }
+        if (preSnap.isDead() || !ItemActions.waitsForCommand(preSnap)
+                || StoreScreen.isRealStore(preSnap) || ItemActions.inStore(preSnap)) {
+            return 0;
+        }
+        int i = 0;
+        while (i < keys.length && (keys[i] == Keys.ESCAPE || keys[i] == Keys.ENTER)) {
+            i++;
+        }
+        if (i >= keys.length || keys[i] != 'c') {
+            return 0;
+        }
+        int dir;
+        if (i + 1 == keys.length) {
+            dir = queuedDirection;
+        } else if (i + 2 == keys.length && queuedDirection == 0) {
+            dir = keys[i + 1];
+        } else {
+            return 0;
+        }
+        if ((dir >= '1' && dir <= '4') || (dir >= '6' && dir <= '9')) {
+            return dir;
+        }
+        return 0;
+    }
+
+    /**
+     * Records a {@code c<dir>} close-door command issued from the current player position.
+     * Only marks the adjacent tile when it is currently observed as {@link FloorTile#DOOR_OPEN},
+     * so failed / mistargeted close attempts never quarantine a tile. Call this while
+     * {@link #update} still reflects the pre-action screen (i.e. before {@code updateNavState}).
+     */
+    public void recordCloseDoor(int dir) {
+        if (!hasPlayerPos || !((dir >= '1' && dir <= '4') || (dir >= '6' && dir <= '9'))) return;
+        int gx = playerX + DIR_DX[dir - '0'];
+        int gy = playerY + DIR_DY[dir - '0'];
+        if (inCanvas(gx, gy) && terrain[idx(gx, gy)] == FloorTile.DOOR_OPEN) {
+            playerClosedDoor[idx(gx, gy)] = true;
+            invalidateBfsCache();
+        }
+    }
 
     public void ignoreLoot(int gx, int gy) {
         if (inCanvas(gx, gy)) {

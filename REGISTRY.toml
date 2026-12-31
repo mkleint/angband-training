@@ -70,6 +70,16 @@ train_examples = 19_918_813
 val_examples = 1_557_425
 notes = "Phase 3.1 hindsight navigation skill dataset with DiveReadiness sub-scores, spell portfolio, and smooth HP/MP rest cues."
 
+[datasets.skill_hindsight_v3]
+path = "runs/skill-data-v3"
+status = "derived-readonly"
+format = "SKIL v1 (.skil.gz, 120-dim SkillFeatureEncoder v3: v2 + floor breeder memory/outbreak at 118/119)"
+source = "data/20261119-213357 (minLifeDepth=5, deathTail=50, horizon=200, stride=8); BreederCatalog floorMaxBreeders + playerClosedDoor quarantine"
+size_mb = 712
+train_examples = 19_918_025
+val_examples = 1_557_341
+notes = "Phase 4.1 hindsight dataset. Trained runs/skill-v3 (9/9 probes) but Gate 4.1 paired sweep regressed vs skill-v2-rw3.5 (see experiments-log §9.6); NOT promoted."
+
 # ==============================================================================
 # 2. CHAMPION CHECKPOINTS (symlinked under `runs/champions/`)
 # ==============================================================================
@@ -150,3 +160,12 @@ dataset = "runs/skill-data-v1"
 role = "Phase 3 Learned Navigation SkillPolicy (299k ResMLP, CPU inference in BcPlay)"
 metrics = "val_loss=0.4174, val_acc=83.10%, macro_acc=50.62% (12 ep, batch 4096, lr 2e-3; 3/5 sanity probes)"
 eval_sweep = "runs/sweep-nav-phase3-100"
+
+[candidates.skill_v3]
+run_dir = "runs/skill-v3"
+dataset = "runs/skill-data-v3"
+role = "Phase 4.1 breeder-aware SkillPolicy v3 (305k ResMLP, 120-dim, CPU inference in BcPlay)"
+recipe = "12 ep, batch=4096, lr=2e-3, --rest-weight 3.5"
+metrics = "val_loss=0.4277, val_acc=82.47%, SAFE_REST_recall=93.96%, 9/9 sanity probes PASS"
+eval_sweep = "runs/sweep-phase41-200"
+notes = "GATE FAILED vs skill-v2-rw3.5 (depth 3.06->2.64 pure, 3.10->2.60 ready, n=200 seed=1). Do NOT promote; champion stays skill-v2-rw3.5."

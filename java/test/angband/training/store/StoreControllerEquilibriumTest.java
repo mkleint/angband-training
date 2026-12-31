@@ -163,6 +163,107 @@ class StoreControllerEquilibriumTest {
     }
 
     @Test
+    void alchemyMandatoryOverrideStocksPoisonCureWhenHoldingNone() {
+        ItemCatalog ic = ItemCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = baseEquip(gc, "a Wooden Torch (4500 turns)   2.2 lb");
+        List<Ware> alchWares = List.of(
+                ware('a', "40 Potions of Neutralize Poison", 40, 0.4f, 5, ic, gc),
+                ware('m', "40 Scrolls of Phase Door", 40, 0.5f, 15, ic, gc),
+                ware('u', "40 Potions of Cure Light Wounds", 40, 0.4f, 20, ic, gc));
+        List<InvEntry> stockedInv = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "3 Potions of Cure Light Wounds", 3, 1.2f, ic, gc),
+                inv('c', "3 Scrolls of Phase Door", 3, 1.5f, ic, gc));
+        CharContext ctx = new CharContext(0, 0, 2, 0, 1, 35, 0, 200, false, 18, 10, 10, 16, 16, true, 15f);
+        StoreScreen sc = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, stockedInv, 0, 0, 0);
+        StockSummary st = new StockSummary(sc, eq, ctx.race(), ctx.cls(), ctx.mhp());
+        assertEquals(0, st.curePoisonCnt);
+        assertEquals(0, StoreController.mandatorySurvivalBuyOverride(
+                        sc, ctx, st, sc.legalBuys(ctx.au()), 0L),
+                "0 poison cures, no rPois, no Cure Poison spell -> force-buy Neutralize Poison");
+
+        // Holding one cure already satisfies the minimum.
+        List<InvEntry> withCure = new ArrayList<>(stockedInv);
+        withCure.add(inv('d', "a Potion of Neutralize Poison", 1, 0.4f, ic, gc));
+        StoreScreen scCured = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, withCure, 0, 0, 0);
+        StockSummary stCured = new StockSummary(scCured, eq, ctx.race(), ctx.cls(), ctx.mhp());
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(
+                        scCured, ctx, stCured, scCured.legalBuys(ctx.au()), 0L),
+                "holding 1 poison cure must not force another buy");
+
+        // A Cure Poison spell makes the potion unnecessary.
+        long spellMask = InvenProps.spBit(InvenProps.SP_CURE_POISON);
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(
+                        sc, ctx, st, sc.legalBuys(ctx.au()), spellMask),
+                "Cure Poison spell must suppress the forced poison-cure buy");
+    }
+
+    @Test
+    void alchemyPoisonCureRule4PriceCapPrefersNeutralizeAndResPoisSuppresses() {
+        ItemCatalog ic = ItemCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = baseEquip(gc, "a Wooden Torch (4500 turns)   2.2 lb");
+        // Inventory suppresses Rules 1-3 (maxDepth=1: no Recall pair; 3 Phase Door;
+        // 3 Cure Light Wounds: effective heals but no CAP_CURE_POISON) so only Rule #4 can fire.
+        List<InvEntry> stockedInv = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "3 Potions of Cure Light Wounds", 3, 1.2f, ic, gc),
+                inv('c', "3 Scrolls of Phase Door", 3, 1.5f, ic, gc));
+        Ware npWare = ware('a', "40 Potions of Neutralize Poison", 40, 0.4f, 75, ic, gc);
+        Ware ccwWare = ware('a', "40 Potions of Cure Critical Wounds", 40, 0.4f, 220, ic, gc);
+
+        // Dedicated Neutralize Poison (75 AU) is always eligible when legalBuy (75 <= 80),
+        // even though 75 > au / 2 (40).
+        CharContext ctx80 = new CharContext(0, 0, 2, 0, 1, 35, 0, 80, false, 18, 10, 10, 16, 16, true, 15f);
+        StoreScreen scNp80 = new StoreScreen(StoreScreen.STORE_ALCHEMY, List.of(npWare), stockedInv, 0, 0, 0);
+        StockSummary stNp80 = new StockSummary(scNp80, eq, ctx80.race(), ctx80.cls(), ctx80.mhp());
+        assertEquals(0, stNp80.curePoisonCnt);
+        assertTrue(stNp80.effectiveHealCnt > 0, "CLW stock must suppress Rule #3 so only Rule #4 can fire");
+        assertEquals(0, StoreController.mandatorySurvivalBuyOverride(
+                        scNp80, ctx80, stNp80, scNp80.legalBuys(ctx80.au()), 0L),
+                "Neutralize Poison 75 AU at 80 AU must be force-bought");
+
+        // Multi-purpose CCW (220 AU) with no Neutralize Poison in stock is NOT force-bought
+        // when 220 > max(100, 230 / 2 = 115).
+        CharContext ctx230 = new CharContext(0, 0, 2, 0, 1, 35, 0, 230, false, 18, 10, 10, 16, 16, true, 15f);
+        StoreScreen scCcw230 = new StoreScreen(StoreScreen.STORE_ALCHEMY, List.of(ccwWare), stockedInv, 0, 0, 0);
+        StockSummary stCcw230 = new StockSummary(scCcw230, eq, ctx230.race(), ctx230.cls(), ctx230.mhp());
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(
+                        scCcw230, ctx230, stCcw230, scCcw230.legalBuys(ctx230.au()), 0L),
+                "CCW 220 AU at 230 AU must not be force-bought (220 > max(100, 115))");
+
+        // CCW (220 AU) IS force-bought once affordable: 220 <= 500 / 2 (250).
+        CharContext ctx500 = new CharContext(0, 0, 2, 0, 1, 35, 0, 500, false, 18, 10, 10, 16, 16, true, 15f);
+        StoreScreen scCcw500 = new StoreScreen(StoreScreen.STORE_ALCHEMY, List.of(ccwWare), stockedInv, 0, 0, 0);
+        StockSummary stCcw500 = new StockSummary(scCcw500, eq, ctx500.race(), ctx500.cls(), ctx500.mhp());
+        assertEquals(0, StoreController.mandatorySurvivalBuyOverride(
+                        scCcw500, ctx500, stCcw500, scCcw500.legalBuys(ctx500.au()), 0L),
+                "CCW 220 AU at 500 AU must be force-bought (220 <= 250)");
+
+        // Both in stock at 500 AU: cheapest eligible cure wins, so Neutralize Poison (75 AU,
+        // index 1) is picked over CCW (220 AU, index 0).
+        StoreScreen scBoth = new StoreScreen(StoreScreen.STORE_ALCHEMY, List.of(ccwWare, npWare), stockedInv, 0, 0, 0);
+        StockSummary stBoth = new StockSummary(scBoth, eq, ctx500.race(), ctx500.cls(), ctx500.mhp());
+        assertEquals(1, StoreController.mandatorySurvivalBuyOverride(
+                        scBoth, ctx500, stBoth, scBoth.legalBuys(ctx500.au()), 0L),
+                "Neutralize Poison must be preferred over pricier CCW when both are in stock");
+
+        // Equipping RES_POIS suppresses the forced buy entirely.
+        GearItem[] eqRPois = baseEquip(gc, "a Wooden Torch (4500 turns)   2.2 lb");
+        eqRPois[GearProps.EQ_RIGHT] = gc.parse("a Ring of Resist Poison   0.2 lb");
+        assertNotNull(eqRPois[GearProps.EQ_RIGHT]);
+        StoreScreen scRPois = new StoreScreen(StoreScreen.STORE_ALCHEMY, List.of(ccwWare, npWare), stockedInv, 0, 0, 0);
+        StockSummary stRPois = new StockSummary(scRPois, eqRPois, ctx500.race(), ctx500.cls(), ctx500.mhp());
+        int poisIdx = GearProps.elemIndex("POIS");
+        assertTrue(poisIdx >= 0 && ((stRPois.kitResMask >>> poisIdx) & 1L) != 0L,
+                "Ring of Resist Poison fixture must set kitResMask POIS bit");
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(
+                        scRPois, ctx500, stRPois, scRPois.legalBuys(ctx500.au()), 0L),
+                "RES_POIS must suppress the forced poison-cure buy");
+    }
+
+    @Test
     void townMemoryPreventsSameTripBuySellPingPongAndResetsOnDungeonEntry() {
         ItemCatalog ic = ItemCatalog.get();
         GearCatalog gc = GearCatalog.get();

@@ -352,6 +352,77 @@ class LearnedNavPlannerTest {
                 "Out-of-food retreat must always keep GOTO_UP_STAIRS legal");
     }
 
+    private static NavContext freshFloorCtx(Snapshot sc, FloorMemory floor, int maxBreeders) {
+        FloorSummary raw = floor.summary(true);
+        FloorSummary sum = new FloorSummary(
+                raw.depth(), raw.exploredTiles(), Math.max(1, raw.frontierTiles()),
+                raw.distNearestFrontier(), raw.knownUpStairs(), raw.distUpStairs(),
+                raw.knownDownStairs(), raw.distDownStairs(), raw.reachableLoot(),
+                raw.distNearestLoot(), raw.visibleMonsters(), raw.currentTileVisits(),
+                120, raw.knownShopsMask(), raw.chartEpoch(), raw.exactCoords(), maxBreeders);
+        boolean[] legal = new boolean[NavSkill.NUM_SKILLS];
+        legal[NavSkill.EXPLORE.ordinal()] = true;
+        legal[NavSkill.GOTO_UP_STAIRS.ordinal()] = true;
+        legal[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        return new NavContext(sc, floor, sum, new TownMemory(),
+                GearCatalog.parseCharContext(sc), PackInfo.fromSnapshot(sc), legal,
+                10, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+    }
+
+    @Test
+    void breederOutbreakUnmasksFreshFloorUpStairsAndEncodesFeatures() {
+        Snapshot healthyFresh = makeDungeonSnap(1, 40, 40, 8000, 3,
+                "##########",
+                "#<..@.... ",
+                "##########");
+        FloorMemory floor = new FloorMemory();
+        floor.update(healthyFresh, new PanelOffset(true, 10, 10));
+
+        // Control: healthy, fresh floor, no breeders -> anti-munchkin masks '<'.
+        assertFalse(LearnedNavPlanner.effectiveLegalMask(freshFloorCtx(healthyFresh, floor, 0))
+                [NavSkill.GOTO_UP_STAIRS.ordinal()]);
+
+        // 2 breeders at clvl 3 is below the outbreak threshold -> still masked.
+        assertFalse(LearnedNavPlanner.effectiveLegalMask(freshFloorCtx(healthyFresh, floor, 2))
+                [NavSkill.GOTO_UP_STAIRS.ordinal()],
+                "2 breeders must not count as an outbreak");
+
+        // 3 breeders at clvl 3 (< 15) is an outbreak -> '<' stays legal for retreat.
+        NavContext outbreakCtx = freshFloorCtx(healthyFresh, floor, 3);
+        boolean[] eff = LearnedNavPlanner.effectiveLegalMask(outbreakCtx);
+        assertTrue(eff[NavSkill.GOTO_UP_STAIRS.ordinal()],
+                "breeder outbreak must unmask GOTO_UP_STAIRS on a fresh floor");
+        assertTrue(LearnedNavPlanner.isBreederOutbreak(healthyFresh, outbreakCtx.summary()));
+
+        // Encoder appends log1p(3)/log1p(12) and the outbreak flag at 118/119.
+        SkillFeatureEncoder.EncodedInput enc = SkillFeatureEncoder.encode(outbreakCtx, eff);
+        assertEquals(120, enc.feats().length);
+        assertEquals((float) (Math.log1p(3) / Math.log1p(12)), enc.feats()[118], 1e-5f);
+        assertEquals(1f, enc.feats()[119], 0f);
+    }
+
+    @Test
+    void breederOutbreakAtHighClvlNeedsFiveBreeders() {
+        Snapshot highLvl = makeCustomDungeonSnap(
+                CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, 1, 20, 60, 60, 0, 0, 8000,
+                new String[] {"a) 3 Rations of Food   2.4 lb"},
+                new String[] {
+                        "a) Wielding      a Long Sword (2d5) (+3,+4)",
+                        "f) Light source  a Wooden Torch (4000 turns)"
+                },
+                "##########",
+                "#<..@.... ",
+                "##########");
+        FloorMemory floor = new FloorMemory();
+        floor.update(highLvl, new PanelOffset(true, 10, 10));
+        assertFalse(LearnedNavPlanner.effectiveLegalMask(freshFloorCtx(highLvl, floor, 4))
+                [NavSkill.GOTO_UP_STAIRS.ordinal()],
+                "4 breeders at clvl 20 must not count as an outbreak");
+        assertTrue(LearnedNavPlanner.effectiveLegalMask(freshFloorCtx(highLvl, floor, 5))
+                [NavSkill.GOTO_UP_STAIRS.ordinal()],
+                "5 breeders is an outbreak at any level");
+    }
+
     @Test
     void diveReadinessSuppressesEarlyFragileDiveAndPreservesAntiStallEscapeValve() {
         // clvl 5 High-Elf Mage on L2 (depth=2 -> targetDepth=3: meets minDescentLevel=5, but naked/no-spells
@@ -565,6 +636,56 @@ class LearnedNavPlannerTest {
         assertFalse(effWounded[NavSkill.GOTO_DOWN_STAIRS.ordinal()],
                 "Below 65% HP with SAFE_REST legal & supplied must guard against descending wounded");
         assertTrue(effWounded[NavSkill.SAFE_REST.ordinal()]);
+    }
+
+    @Test
+    void breederOutbreakKeepsDownStairsAsEscapeWhenUpStairsUnknownAndUnderLeveled() {
+        // Mage clvl 4 on L1: under-leveled for L2 (minDescentLevel(2, Mage) == 5).
+        Snapshot mageL1 = makeCustomDungeonSnap(
+                CombatCalc.RACE_HALF_ELF, CombatCalc.CLASS_MAGE, 1, 4, 24, 24, 16, 16, 8000,
+                new String[] {"a) 2 Rations of Food   1.6 lb"},
+                new String[] {
+                        "a) Wielding      a Dagger (1d4) (+0,+0)",
+                        "f) Light source  a Wooden Torch (3500 turns)"
+                },
+                "############",
+                "#..@..>..  ",
+                "############");
+        FloorMemory floor = new FloorMemory();
+        floor.update(mageL1, new PanelOffset(true, 10, 10));
+        FloorSummary raw = floor.summary(true);
+        assertTrue(raw.frontierTiles() > 0, "test floor must have work remaining");
+        FloorSummary sum = new FloorSummary(
+                raw.depth(), raw.exploredTiles(), Math.max(1, raw.frontierTiles()),
+                raw.distNearestFrontier(), raw.knownUpStairs(), raw.distUpStairs(),
+                raw.knownDownStairs(), raw.distDownStairs(), raw.reachableLoot(),
+                raw.distNearestLoot(), raw.visibleMonsters(), raw.currentTileVisits(),
+                120, raw.knownShopsMask(), raw.chartEpoch(), raw.exactCoords(), 5);
+        boolean[] legal = new boolean[NavSkill.NUM_SKILLS];
+        legal[NavSkill.EXPLORE.ordinal()] = true;
+        legal[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        // GOTO_UP_STAIRS deliberately NOT legal: '<' unknown/unreachable.
+        NavContext ctx = new NavContext(mageL1, floor, sum, new TownMemory(),
+                GearCatalog.parseCharContext(mageL1), PackInfo.fromSnapshot(mageL1), legal,
+                10, 0, 0, false, true, false, 0, 0, 0, false, false, -1);
+        assertTrue(LearnedNavPlanner.isBreederOutbreak(mageL1, sum),
+                "5 breeders at clvl 4 must be a breeder outbreak");
+        boolean[] eff = LearnedNavPlanner.effectiveLegalMask(ctx);
+        assertFalse(eff[NavSkill.GOTO_UP_STAIRS.ordinal()]);
+        assertTrue(eff[NavSkill.GOTO_DOWN_STAIRS.ordinal()],
+                "breeder outbreak with '<' unavailable must keep '>' as escape valve even when under-leveled");
+
+        // With readinessScale=1.0 and logits slightly favoring DOWN, the negative
+        // readiness penalty must not push GOTO_DOWN_STAIRS below EXPLORE.
+        LearnedNavPlanner.LogitScorer slightlyPreferDown = (feats, race, cls, mask) -> {
+            float[] logits = new float[NavSkill.NUM_SKILLS];
+            logits[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = 0.5f;
+            logits[NavSkill.EXPLORE.ordinal()] = 0.0f;
+            return logits;
+        };
+        LearnedNavPlanner planner = new LearnedNavPlanner(slightlyPreferDown, 0.0, 0.0f, 0.0f, 1.0f, new Random(1));
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, planner.choose(ctx),
+                "breeder down-escape must not be suppressed by negative readiness bias");
     }
 
     private static Snapshot makeCustomDungeonSnap(int race, int cls, int depth, int clvl,

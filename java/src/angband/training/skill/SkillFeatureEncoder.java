@@ -39,7 +39,10 @@ public final class SkillFeatureEncoder {
     /** Legacy v1 feature count (indices 0..97 preserved bit-identically). */
     public static final int FEAT_DIM_V1 = 98;
     public static final int OFF_PHASE31 = 98;       // 20 floats: smooth rest cues, spell portfolio, DiveReadiness
-    public static final int FEAT_DIM = 118;
+    /** Legacy v2 feature count (indices 0..117 preserved bit-identically). */
+    public static final int FEAT_DIM_V2 = 118;
+    public static final int OFF_BREEDER = 118;      // 2 floats: floor breeder memory & outbreak flag
+    public static final int FEAT_DIM = 120;
 
     private static final int MOD_BLOWS = GearProps.modIndex("BLOWS");
     private static final int MOD_SHOTS = GearProps.modIndex("SHOTS");
@@ -320,6 +323,13 @@ public final class SkillFeatureEncoder {
             out[p++] = 0f;
             out[p++] = 0f;
         }
+
+        // --- Group I: Breeder memory (2 floats, indices 118..119) ---
+        // Floor-persistent MONLIST breeder peak (legal perception only); the outbreak
+        // flag mirrors LearnedNavPlanner.isBreederOutbreak so feature and unmask agree.
+        p = off + OFF_BREEDER;
+        out[p++] = clamp((float) Math.log1p(sum.maxBreedersOnFloor()) / (float) Math.log1p(12), 0f, 1.5f);
+        out[p++] = LearnedNavPlanner.isBreederOutbreak(sc, sum) ? 1f : 0f;
     }
 
     public static int clampRace(int race) {

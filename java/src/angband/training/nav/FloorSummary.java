@@ -20,5 +20,6 @@ public record FloorSummary(
         int turnsOnFloor,
         int knownShopsMask,
         int chartEpoch,
-        boolean exactCoords) {
+        boolean exactCoords,
+        int maxBreedersOnFloor) {
 }

@@ -362,6 +362,24 @@ Added per-run `level-transitions.txt` logging in `BcPlay`, updated `scripts/eval
   1. **Deep runs rarely reach Town and never Recall back down:** Across `40–46` games reaching `d >= 5`, only `6–8` ever returned to Town from `d >= 3` and **0** recalled from Town to `maxDepth` (all multi-depth downward jumps like `2→7`, `4→9`, `5→10` were random `Scroll of Deep Descent` / `Teleport Level`). `StoreController` only mandates 1 Recall scroll starting at `maxDepth >= 6`, and `NavExecutor` has no Recall execution or safe `pack.isRecalling()` wait.
   2. **Starvation-tick paralysis in `NavExecutor` Guard 2:** Once `food < 100`, Angband drains HP every turn (`57→55→53...`), triggering `hpDropped` on every step and locking `NavExecutor` out permanently so `BcPolicyV2` oscillates `4 <-> 6` until death (`g40` d=5 w/ 1,731 AU, `g95` d=6 w/ 2,657 AU, `g169` d=4 w/ 6,031 AU, `g186` d=2 w/ 895 AU). Other starvation causes: `white worm mass` breeding loops (`g51`, `g60`) and `HAD_FOOD` (`g195`, 1 ration in pack).
 
+### 9.6 Phase 4.1: Shared Breeder Perception, Closed-Door Memory & `SkillPolicy` v3 (`runs/sweep-phase41-200`, 2026-12-31 — GATE FAILED, NOT PROMOTED)
+
+Implemented `docs/tactical-specialist-plan.md` Phase 4.1 only (no `BcPolicyV2` / `ObservationEncoder` changes):
+- **`BreederCatalog`** (`angband.training.bc`, 23 `MULTIPLY` species: 16 explicit + 7 `base:insect`; 6 poison breeders) parsing legal `MONLIST` `SECTION_LOS`/`SECTION_ESP` rows (`%3d` counts, asleep tags, `[U]`/overflow/hallucination skips), with a gamedata-dynamic coverage test.
+- **`FloorMemory`**: persistent `floorMaxBreeders` (parsed before the overlay return, reset only on new floor/`reset()`, never on `chartReset`) and `playerClosedDoor` quarantine (frontier exclusion + `COST_QUARANTINED_DOOR=500` BFS edge when `floorMaxBreeders >= 2`, recorded via `BcPlay` `c<dir>` and `SkillExampleExtractor` Borg `{'c'}` + queued dir).
+- **`LearnedNavPlanner`**: `isBreederOutbreak` (`>=3 && clvl<15` or `>=5`) unmasks `GOTO_UP_STAIRS` on fresh floors and keeps `GOTO_DOWN_STAIRS` as the anti-stall escape valve; **`SkillFeatureEncoder` 118→120** (breeder memory + outbreak flag at 118/119, v2 checkpoints still load via dynamic `featDim`); **`StoreController`** alchemy `mandatorySurvivalBuyOverride` now buys `CAP_CURE_POISON` at `curePoisonCnt == 0` (no `rPois`/spell).
+- **Dataset/model:** `runs/skill-data-v3` (19,918,025 train / 1,557,341 val, featDim=120), `runs/skill-v3` (12 ep, batch 4096, lr 2e-3, `--rest-weight 3.5`; best epoch 11: `val_loss=0.4277`, `val_acc=82.47%`, macro `50.61%`, `SAFE_REST` recall `93.96%`, **9/9 sanity probes incl. new breeder-outbreak probe**). Full `mvn test`: 150/150.
+
+#### Paired Gate 4.1 (`runs/sweep-phase41-200` vs `runs/sweep-nav-recall-200`, `n=200, seed=1`, `bc-random` + Dec 28 helpers, `learned-pure`/`learned-ready-t0.8`)
+
+| Config | `d_mean` (baseline → v3) | `Δ [95% CI]`, p / p_holm | `d>=5%` | `clvl` | `stuck%` | `starv%` |
+|---|---:|---|---:|---:|---:|---:|
+| `learned-pure-t0.8` | `3.06 → 2.64` | `-0.42 [-1.02, +0.16]`, p=0.061 / 0.122 | `19.0% → 15.0%` | `4.35 → 4.00` | `4.5% → 5.0%` | `2.5% → 3.0%` |
+| `learned-ready-t0.8` | `3.10 → 2.60` | `-0.49 [-1.03, +0.03]`, p=0.075 / 0.122 | `21.0% → 17.5%` | `4.45 → 3.87` (`p_holm=0.0146`) | `4.5% → 4.5%` | `2.0% → 1.0%` |
+
+- **Verdict: do not promote `skill-v3`** — `runs/champions/skill` stays `skill-v2-rw3.5`. Depth is a negative trend in both configs (W/L 44/64 and 44/61), `d>=10%` pure `10.5% → 5.0%` (p=0.052), `Spells studied` regressed Holm-significantly in both (`-0.31/g`), and `Fang` deaths surged `1% → 6–7%`. Poison deaths did **not** improve (`14 → 18` pure, `17 → 18` ready; `NO_POISON_CURE` still present). The perception/plumbing code and tests are retained as Phase 4.2 prerequisites; the loss is consistent with retraining variance of an equal-val checkpoint (live closed-loop behaviour is not captured by val accuracy), not with a code bug (`diagnose`: 0 red flags; town features are identical for v2/v3 since `maxBreedersOnFloor == 0` in Town).
+- **Implication:** Phase 4.1 alone cannot fix breeder deaths — the tactical actor (`BcPolicyV2`) is unchanged, so unmasking `<` only helps if the policy already retreats. Proceed to **Phase 4.2** (41-stat `BcPolicyV2` + `TacticalTraceExtractor` fine-tune), keeping `skill-v2-rw3.5` as the navigation champion.
+
 ---
 
 ## 10. Next Planned Steps

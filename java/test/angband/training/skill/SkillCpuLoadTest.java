@@ -134,6 +134,48 @@ class SkillCpuLoadTest {
     }
 
     @Test
+    void legacy118DimCheckpointLoadsOnCpuAndSlicesV3FeatureVectors(@TempDir Path tmp) throws Exception {
+        Device saveDev = preferredSaveDevice();
+        try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(saveDev);
+             Model m = Model.newInstance("skill", saveDev)) {
+            SkillPolicy v2 = new SkillPolicy(SkillFeatureEncoder.FEAT_DIM_V2);
+            m.setBlock(v2);
+            v2.initialize(m.getNDManager(), DataType.FLOAT32,
+                    new Shape(1, SkillFeatureEncoder.FEAT_DIM_V2),
+                    new Shape(1),
+                    new Shape(1),
+                    new Shape(1, NavSkill.NUM_SKILLS));
+            m.setProperty("Epoch", "1");
+            m.save(tmp, "skill");
+        }
+
+        float[] v3Feats = new float[SkillFeatureEncoder.FEAT_DIM];
+        v3Feats[0] = 0.04f;
+        v3Feats[2] = 0.10f;
+        v3Feats[10] = 0.70f;
+        v3Feats[SkillFeatureEncoder.OFF_PHASE31] = 0.30f; // v2 feature within 118
+        v3Feats[SkillFeatureEncoder.OFF_BREEDER] = 0.90f; // breeder count feature, beyond 118
+        v3Feats[SkillFeatureEncoder.OFF_BREEDER + 1] = 1.0f; // breeder outbreak flag, beyond 118
+        float[] v2Feats = Arrays.copyOf(v3Feats, SkillFeatureEncoder.FEAT_DIM_V2);
+
+        boolean[] mask = new boolean[NavSkill.NUM_SKILLS];
+        mask[NavSkill.EXPLORE.ordinal()] = true;
+        mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+        mask[NavSkill.SAFE_REST.ordinal()] = true;
+
+        try (SkillEvaluator eval = SkillEvaluator.load(tmp, Device.cpu())) {
+            assertEquals(SkillFeatureEncoder.FEAT_DIM_V2, eval.policy().featDim(),
+                    "Legacy v2 checkpoint must infer featDim=118");
+            float[] logitsFromV2 = eval.predictLogits(v2Feats, CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, mask);
+            float[] logitsFromV3 = eval.predictLogits(v3Feats, CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, mask);
+            for (int i = 0; i < NavSkill.NUM_SKILLS; i++) {
+                assertEquals(logitsFromV2[i], logitsFromV3[i], 1e-5f,
+                        "Slicing v3 vector to 118 dims must match v2 input bit-for-bit");
+            }
+        }
+    }
+
+    @Test
     void existingV1CheckpointAndGearKitSurplusLoadCleanlyOnCpu() throws Exception {
         Path v1Run = Path.of("runs/skill-20261229-201308");
         if (Files.isDirectory(v1Run)) {
@@ -147,6 +189,33 @@ class SkillCpuLoadTest {
                 assertEquals(SkillFeatureEncoder.FEAT_DIM_V1, eval.policy().featDim());
                 float[] probs = eval.predictProbs(v2Feats, CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, mask);
                 assertEquals(1.0f, probs[NavSkill.EXPLORE.ordinal()] + probs[NavSkill.GOTO_DOWN_STAIRS.ordinal()], 1e-4f);
+            }
+        }
+
+        Path v2Run = Path.of("runs/skill-v2-rw3.5");
+        if (Files.isDirectory(v2Run)) {
+            float[] v3Feats = new float[SkillFeatureEncoder.FEAT_DIM];
+            v3Feats[0] = 0.02f;
+            v3Feats[2] = 0.10f;
+            v3Feats[SkillFeatureEncoder.OFF_BREEDER] = 0.90f;
+            v3Feats[SkillFeatureEncoder.OFF_BREEDER + 1] = 1.0f;
+            boolean[] mask = new boolean[NavSkill.NUM_SKILLS];
+            mask[NavSkill.EXPLORE.ordinal()] = true;
+            mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = true;
+            try (SkillEvaluator eval = SkillEvaluator.load(v2Run, Device.cpu())) {
+                assertEquals(SkillFeatureEncoder.FEAT_DIM_V2, eval.policy().featDim(),
+                        "runs/skill-v2-rw3.5 must infer featDim=118");
+                float[] probs = eval.predictProbs(v3Feats, CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR, mask);
+                float sum = 0f;
+                for (int i = 0; i < NavSkill.NUM_SKILLS; i++) {
+                    assertTrue(Float.isFinite(probs[i]) && probs[i] >= 0f);
+                    if (!mask[i]) {
+                        assertEquals(0f, probs[i], 0f, "illegal skill must have 0 probability");
+                    }
+                    sum += probs[i];
+                }
+                assertEquals(1.0f, sum, 1e-4f,
+                        "120-dim vector sliced to 118 must produce probabilities summing to 1");
             }
         }
 

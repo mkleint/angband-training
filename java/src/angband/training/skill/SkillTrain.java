@@ -626,6 +626,54 @@ public final class SkillTrain {
         check(tally, "Stocked clvl 6 Warrior on explored L1 -> GOTO_DOWN_STAIRS",
                 r1b.best == NavSkill.GOTO_DOWN_STAIRS);
 
+        // Probe 6: Breeder outbreak on a fresh floor (turnsOnFloor=120, exploredTiles=80,
+        // clvl 4, maxBreedersOnFloor=5). The anti-munchkin guard must NOT mask '<' (retreat
+        // is legal), and the trained model must pick GOTO_UP_STAIRS end-to-end through
+        // effectiveLegalMask + the 118/119 breeder features.
+        ProbeCase breederOutbreak = buildDungeonProbe(
+                CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                1, 1, 4, 45, 45, 0, 0, 200, 8000, 80, 120,
+                new String[] {"a) 3 Rations of Food   2.4 lb"},
+                new String[] {
+                        "a) Wielding      a Long Sword (2d5) (+2,+2)",
+                        "f) Light source  a Wooden Torch (4000 turns)"
+                },
+                5,
+                "################",
+                "#<.....@..>...  ",
+                "################");
+        boolean[] effBreederMask = LearnedNavPlanner.effectiveLegalMask(breederOutbreak.ctx);
+        ProbeResult r6 = scoreProbe(eval, new ProbeCase(breederOutbreak.ctx, effBreederMask));
+        System.out.println("6. Breeder outbreak clvl 4 on fresh L1 (maxBreeders=5, turns=120, tiles=80) "
+                + "effMask=" + r6);
+        if (eval.policy().featDim() >= SkillFeatureEncoder.FEAT_DIM) {
+            // Matching breeder-free control (identical except maxBreedersOnFloor=0),
+            // scored with the same effBreederMask so any P(GOTO_UP_STAIRS) shift is
+            // attributable solely to the 118/119 breeder features, not to masking.
+            ProbeCase breederControl = buildDungeonProbe(
+                    CombatCalc.RACE_HUMAN, CombatCalc.CLASS_WARRIOR,
+                    1, 1, 4, 45, 45, 0, 0, 200, 8000, 80, 120,
+                    new String[] {"a) 3 Rations of Food   2.4 lb"},
+                    new String[] {
+                            "a) Wielding      a Long Sword (2d5) (+2,+2)",
+                            "f) Light source  a Wooden Torch (4000 turns)"
+                    },
+                    0,
+                    "################",
+                    "#<.....@..>...  ",
+                    "################");
+            ProbeResult r6Control = scoreProbe(eval, new ProbeCase(breederControl.ctx, effBreederMask));
+            System.out.println("6-control. Breeder-free clvl 4 on fresh L1 (maxBreeders=0, turns=120, tiles=80) "
+                    + "effMask=" + r6Control
+                    + String.format(Locale.ROOT,
+                            " | P(GOTO_UP_STAIRS)=%.3f (breeder: %.3f)",
+                            r6Control.probs[NavSkill.GOTO_UP_STAIRS.ordinal()],
+                            r6.probs[NavSkill.GOTO_UP_STAIRS.ordinal()]));
+        }
+        check(tally, "Breeder outbreak (effMask keeps '<' legal) -> GOTO_UP_STAIRS",
+                effBreederMask[NavSkill.GOTO_UP_STAIRS.ordinal()]
+                        && r6.best == NavSkill.GOTO_UP_STAIRS);
+
         System.out.printf("Sanity probes: %d/%d PASS%n", tally[0], tally[1]);
         return tally;
     }
@@ -669,6 +717,13 @@ public final class SkillTrain {
     private static ProbeCase buildDungeonProbe(int race, int cls, int depth, int maxDepth, int clvl,
             int chp, int mhp, int csp, int msp, int au, int food, int exploredTiles, int turnsOnFloor,
             String[] invenRows, String[] equipRows, String... mapLines) {
+        return buildDungeonProbe(race, cls, depth, maxDepth, clvl, chp, mhp, csp, msp, au, food,
+                exploredTiles, turnsOnFloor, invenRows, equipRows, 0, mapLines);
+    }
+
+    private static ProbeCase buildDungeonProbe(int race, int cls, int depth, int maxDepth, int clvl,
+            int chp, int mhp, int csp, int msp, int au, int food, int exploredTiles, int turnsOnFloor,
+            String[] invenRows, String[] equipRows, int maxBreedersOnFloor, String... mapLines) {
         Snapshot sc = makeProbeSnap(race, cls, depth, maxDepth, clvl, chp, mhp, csp, msp, au, food,
                 500, invenRows, equipRows, mapLines);
         FloorMemory floor = new FloorMemory();
@@ -682,7 +737,8 @@ public final class SkillTrain {
                 rawSum.reachableLoot(), rawSum.distNearestLoot(),
                 rawSum.visibleMonsters(), rawSum.currentTileVisits(),
                 Math.max(rawSum.turnsOnFloor(), turnsOnFloor),
-                rawSum.knownShopsMask(), rawSum.chartEpoch(), rawSum.exactCoords());
+                rawSum.knownShopsMask(), rawSum.chartEpoch(), rawSum.exactCoords(),
+                Math.max(rawSum.maxBreedersOnFloor(), maxBreedersOnFloor));
         PackInfo pack = PackInfo.fromSnapshot(sc);
         boolean restElig = NavExecutor.isRestEligible(sc, pack);
         NavStep expStep = floor.routeToExplore(true);
@@ -724,7 +780,8 @@ public final class SkillTrain {
                 rawSum.reachableLoot(), rawSum.distNearestLoot(),
                 rawSum.visibleMonsters(), rawSum.currentTileVisits(),
                 townActions * 10,
-                rawSum.knownShopsMask(), rawSum.chartEpoch(), rawSum.exactCoords());
+                rawSum.knownShopsMask(), rawSum.chartEpoch(), rawSum.exactCoords(),
+                rawSum.maxBreedersOnFloor());
         PackInfo pack = PackInfo.fromSnapshot(sc);
         boolean[] legal = new boolean[NavSkill.NUM_SKILLS];
         legal[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = floor.routeToDownStairs(true).isFound();

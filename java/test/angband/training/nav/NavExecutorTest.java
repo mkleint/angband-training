@@ -1045,6 +1045,73 @@ class NavExecutorTest {
     }
 
     @Test
+    void breederOutbreakWithNoStairsKnownRecallsFromFreshDepth2Floor() {
+        PanelOffset off = new PanelOffset(true, 10, 10);
+        String[] stockedInven = {
+                "a) 4 Rations of Food                                  3.2 lb",
+                "b) 3 Potions of Cure Light Wounds                     1.2 lb",
+                "c) 3 Scrolls of Phase Door                            1.5 lb",
+                "d) a Scroll of Word of Recall                         0.5 lb"
+        };
+        // ESP-only breeder sighting: row 0 stays "no monsters" (no Guard 3
+        // interrupt), while BreederCatalog still counts 3 breeders toward
+        // floorMaxBreeders via allDetectedTotal().
+        FloorMemory memOutbreak = new FloorMemory();
+        NavExecutor execOutbreak = new NavExecutor(NavMode.RULE_HYBRID);
+        SnapBuilder outbreakBuilder = new SnapBuilder(2, 120)
+                .stat(Snapshot.LEV, 4)
+                .stat(Snapshot.MAX_LEV, 4)
+                .putPanelRow(Snapshot.MONLIST, 0, "You can see no monsters.")
+                .putPanelRow(Snapshot.MONLIST, 1, "")
+                .putPanelRow(Snapshot.MONLIST, 2, "You are aware of 3 monsters:")
+                .putPanelRow(Snapshot.MONLIST, 3, "w   3 giant white rats")
+                .putMapLines(0, 0,
+                        "########",
+                        "#@..... ",
+                        "########");
+        for (int i = 0; i < stockedInven.length; i++) {
+            outbreakBuilder.putPanelRow(Snapshot.INVEN, i + 1, stockedInven[i]);
+        }
+        Snapshot sOutbreak = outbreakBuilder.build();
+        memOutbreak.update(sOutbreak, off);
+        assertTrue(memOutbreak.summary(true).turnsOnFloor() < 600,
+                "test floor must be fresh (turnsOnFloor < 600)");
+        assertTrue(memOutbreak.summary(true).exploredTiles() < 350,
+                "test floor must be fresh (exploredTiles < 350)");
+        assertTrue(memOutbreak.maxBreedersOnFloor() >= 3,
+                "ESP breeder sighting must set floorMaxBreeders >= 3");
+        NavExecutor.Decision dOutbreak = decide(execOutbreak, memOutbreak, sOutbreak, 10, 0);
+        assertNotNull(dOutbreak, "breeder outbreak with no stairs known must not hand off to TACTICAL");
+        assertEquals(NavSkill.GOTO_UP_STAIRS, dOutbreak.skill());
+        assertArrayEquals(new int[] {'r', 'd'}, dOutbreak.keys(),
+                "breeder outbreak with neither < nor > known must Recall as anti-stall escape valve");
+
+        // Identical setup except maxBreedersOnFloor == 0: must NOT Recall, explore instead.
+        FloorMemory memControl = new FloorMemory();
+        NavExecutor execControl = new NavExecutor(NavMode.RULE_HYBRID);
+        SnapBuilder controlBuilder = new SnapBuilder(2, 120)
+                .stat(Snapshot.LEV, 4)
+                .stat(Snapshot.MAX_LEV, 4)
+                .putPanelRow(Snapshot.MONLIST, 0, "You can see no monsters.")
+                .putMapLines(0, 0,
+                        "########",
+                        "#@..... ",
+                        "########");
+        for (int i = 0; i < stockedInven.length; i++) {
+            controlBuilder.putPanelRow(Snapshot.INVEN, i + 1, stockedInven[i]);
+        }
+        Snapshot sControl = controlBuilder.build();
+        memControl.update(sControl, off);
+        assertEquals(0, memControl.maxBreedersOnFloor());
+        NavExecutor.Decision dControl = decide(execControl, memControl, sControl, 10, 0);
+        assertNotNull(dControl);
+        assertEquals(NavSkill.EXPLORE, dControl.skill(),
+                "without a breeder outbreak the same fresh floor must explore, not Recall");
+        assertFalse(dControl.keys().length == 2 && dControl.keys()[0] == 'r',
+                "without a breeder outbreak the same fresh floor must not activate Recall");
+    }
+
+    @Test
     void recallWaitInTownStepsOffShopDoorInsteadOfReenteringStoreWithFive() {
         PanelOffset townOff = new PanelOffset(true, 0, 0);
 

@@ -659,6 +659,13 @@ public final class SkillExampleExtractor {
                 }
             }
 
+            // Post-action: remember a close-door so subsequent frames' BFS/features
+            // see the same quarantine as live BcPlay (after this frame's encoding).
+            int closeDir = FloorMemory.extractCloseDoorDir(snap, keys, rec.queuedDirection());
+            if (closeDir != 0) {
+                floor.recordCloseDoor(closeDir);
+            }
+
             if (actKind == ACT_REST) {
                 lastRestTurn = turn;
                 lastRestAction = actionCounter;

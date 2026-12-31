@@ -1099,6 +1099,10 @@ public final class BcPlay {
             int actionIdx = g.actions;
             String keysDesc = ActionCodec.describe(keys);
             send(s, g, keys);
+            // Remember a player-closed door (floorMemory still reflects the
+            // pre-action screen here) so NavExecutor never re-opens it on a
+            // breeder floor; must run before updateNavState(s) below.
+            recordCloseDoor(s, preScreen, turnBefore, keys, 0);
             if (isTunnelCommand(keys) && !s.screen.isDead() && s.screen.stat(Snapshot.TURN) == turnBefore) {
                 boolean permRock = s.screen.row(0).toLowerCase().contains("permanent rock");
                 g.recordTurnlessTunnel(turnBefore, permRock);
@@ -1381,8 +1385,27 @@ public final class BcPlay {
         }
     }
 
+    /**
+     * Records a policy-issued {@code c<dir>} close-door command into {@link FloorMemory}
+     * (as {@code {'c', dir}} from the decoder, or {@code {'c'}} + queued direction).
+     * No-op when navigation is off or the command carries no direction.
+     */
+    private void recordCloseDoor(Slot s, Snapshot preScreen, int turnBefore, int[] keys, int queuedDir) {
+        if (navMode == NavMode.OFF || s == null || s.floorMemory == null || s.screen == null
+                || s.screen.isDead() || s.screen.stat(Snapshot.TURN) <= turnBefore) {
+            return;
+        }
+        int dir = FloorMemory.extractCloseDoorDir(preScreen, keys, queuedDir);
+        if (dir != 0) {
+            s.floorMemory.recordCloseDoor(dir);
+        }
+    }
+
     /** Sends raw Borg oracle keys and (if asked) its queued direction. */
     private void sendBorg(Slot s, Game g, int[] keys, int qdir) throws IOException {
+        Snapshot pre = s.screen;
+        int turnBefore = pre.stat(Snapshot.TURN);
+        int[] origKeys = keys;
         int split = throwLetter(keys);
         if (split > 0) {
             s.screen = s.env.step(Arrays.copyOf(keys, split));
@@ -1399,6 +1422,7 @@ public final class BcPlay {
             s.screen = s.env.step(qdir);
             g.directionsSent++;
         }
+        recordCloseDoor(s, pre, turnBefore, origKeys, qdir);
     }
 
     /** True if the student's symbolic action matches the Borg oracle's symbolized action + queued dir. */

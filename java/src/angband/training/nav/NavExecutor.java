@@ -786,7 +786,10 @@ public final class NavExecutor {
             int chp = ctx.snapshot().stat(Snapshot.CHP);
             int mhp = ctx.snapshot().stat(Snapshot.MHP);
             boolean lowHpCanRest = ctx.isLegal(NavSkill.SAFE_REST) && mhp > 0 && chp * 100 < mhp * 65;
-            boolean underLeveled = DiveReadiness.isUnderLeveledForDescent(ctx.snapshot(), ctx.actions())
+            boolean breederDownEscape = LearnedNavPlanner.isBreederOutbreak(ctx.snapshot(), ctx.summary())
+                    && !ctx.isLegal(NavSkill.GOTO_UP_STAIRS);
+            boolean underLeveled = !breederDownEscape
+                    && DiveReadiness.isUnderLeveledForDescent(ctx.snapshot(), ctx.actions())
                     && (ctx.isLegal(NavSkill.EXPLORE)
                             || ctx.isLegal(NavSkill.FETCH_LOOT)
                             || ctx.isLegal(NavSkill.GOTO_UP_STAIRS));
@@ -992,6 +995,14 @@ public final class NavExecutor {
             return true;
         }
         if (lowStocks >= 2 && (au >= 150 || hasLootToSell || freeRecall)) {
+            return true;
+        }
+        // Breeder outbreak with neither stair known/reachable (e.g. right after
+        // recalling into a deep breeder floor): Recall is the only escape valve,
+        // even on a fresh floor with no meaningful progress yet.
+        if (LearnedNavPlanner.isBreederOutbreak(sc, sum)
+                && !ctx.isLegal(NavSkill.GOTO_UP_STAIRS)
+                && !ctx.isLegal(NavSkill.GOTO_DOWN_STAIRS)) {
             return true;
         }
 

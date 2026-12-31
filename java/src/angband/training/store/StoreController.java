@@ -484,6 +484,27 @@ public final class StoreController implements AutoCloseable {
                 }
                 if (bestHeal >= 0) return bestHeal;
             }
+            // 4. Poison cure when holding 0 cures, no rPois, and no Cure Poison spell
+            // (mirrors TownMemory.isMandatorySurvivalWare #4; closes the ~84% NO_POISON_CURE leak)
+            int poisIdx = GearProps.elemIndex("POIS");
+            boolean hasRPois = poisIdx >= 0 && ((st.kitResMask >>> poisIdx) & 1L) != 0L;
+            if (!hasRPois && !InvenProps.hasSpellCap(spellCapMask, InvenProps.SP_CURE_POISON)
+                    && st.curePoisonCnt == 0) {
+                int best = -1;
+                for (int i = 0; i < sc.wares.size(); i++) {
+                    if (!legalBuy[i]) continue;
+                    Ware w = sc.wares.get(i);
+                    if (w.itemId() < 0) continue;
+                    InvenCatalog.InvenDef def = ic.def(w.itemId());
+                    boolean affordableCure = w.itemId() == ic.idNeutralizePoison
+                            || w.price() <= Math.max(100, ctx.au() / 2);
+                    if (!def.isHarmful() && def.hasCap(InvenProps.CAP_CURE_POISON) && affordableCure
+                            && (best < 0 || w.price() < sc.wares.get(best).price())) {
+                        best = i;
+                    }
+                }
+                if (best >= 0) return best;
+            }
         }
         return -1;
     }

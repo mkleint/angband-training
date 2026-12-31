@@ -148,11 +148,12 @@ public final class LearnedNavPlanner implements NavPlanner {
                 }
             }
             // Anti-munchkin guard: block immediate '<' bounce on freshly entered floors when healthy & supplied.
+            // A breeder outbreak is a genuine retreat, never stair-scumming: keep '<' legal.
             if (mask[NavSkill.GOTO_UP_STAIRS.ordinal()]
                     && mask[NavSkill.EXPLORE.ordinal()]
                     && sum.turnsOnFloor() < MIN_FLOOR_TURNS_BEFORE_UP
                     && sum.exploredTiles() < MIN_FLOOR_TILES_BEFORE_UP) {
-                if (!needsDungeonRetreat(sc, pack)) {
+                if (!needsDungeonRetreat(sc, pack, sum)) {
                     mask[NavSkill.GOTO_UP_STAIRS.ordinal()] = false;
                 }
             }
@@ -167,7 +168,10 @@ public final class LearnedNavPlanner implements NavPlanner {
                         || mask[NavSkill.SAFE_REST.ordinal()]
                         || mask[NavSkill.SEARCH_DEAD_END.ordinal()]
                         || mask[NavSkill.GOTO_UP_STAIRS.ordinal()];
-                if (hasAlternative) {
+                // Breeder outbreak with '<' unknown/unreachable: '>' stays as the
+                // anti-stall escape valve instead of trapping the character in place.
+                if (hasAlternative && !(isBreederOutbreak(sc, sum)
+                        && !mask[NavSkill.GOTO_UP_STAIRS.ordinal()])) {
                     mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
                 }
             }
@@ -198,7 +202,19 @@ public final class LearnedNavPlanner implements NavPlanner {
         return mask;
     }
 
-    private static boolean needsDungeonRetreat(Snapshot sc, PackInfo pack) {
+    /**
+     * True when the current floor's remembered MONLIST breeder peak signals an
+     * outbreak: {@code >= 3} breeders at clvl {@code < 15}, or {@code >= 5} at any
+     * level. Shared with {@link SkillFeatureEncoder} so the neural feature and the
+     * runtime unmasking can never drift apart.
+     */
+    public static boolean isBreederOutbreak(Snapshot sc, FloorSummary sum) {
+        if (sc == null || sum == null) return false;
+        int breeders = sum.maxBreedersOnFloor();
+        return (breeders >= 3 && sc.stat(Snapshot.LEV) < 15) || breeders >= 5;
+    }
+
+    private static boolean needsDungeonRetreat(Snapshot sc, PackInfo pack, FloorSummary sum) {
         int chp = sc.stat(Snapshot.CHP);
         int mhp = sc.stat(Snapshot.MHP);
         boolean lowHp = mhp > 0 && chp * 100 < mhp * 60;
@@ -206,7 +222,8 @@ public final class LearnedNavPlanner implements NavPlanner {
                 || RuleNavPlanner.isOutOfFood(sc, pack)
                 || RuleNavPlanner.isOutOfLight(pack)
                 || pack.freePackSlots() < 4
-                || pack.isRecalling();
+                || pack.isRecalling()
+                || isBreederOutbreak(sc, sum);
     }
 
     @Override
@@ -234,11 +251,13 @@ public final class LearnedNavPlanner implements NavPlanner {
             nextReady = DiveReadiness.assess(sc, cc, pack, eqStats, depth + 1, ctx.gearKitSurplus());
 
             // Early-floor premature-dive suppression (NEVER active once floor is exhausted: anti-stall valve).
+            // A breeder outbreak keeps '>' legal as the anti-stall escape valve when '<' is unavailable.
             if (depth <= EARLY_SUPPRESS_MAX_DEPTH
                     && floorHasWork
                     && mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]
                     && (mask[NavSkill.EXPLORE.ordinal()] || mask[NavSkill.FETCH_LOOT.ordinal()])
-                    && nextReady.compositeMargin() <= EARLY_SUPPRESS_MARGIN) {
+                    && nextReady.compositeMargin() <= EARLY_SUPPRESS_MARGIN
+                    && !(isBreederOutbreak(sc, sum) && !mask[NavSkill.GOTO_UP_STAIRS.ordinal()])) {
                 mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
             }
         }
@@ -270,9 +289,10 @@ public final class LearnedNavPlanner implements NavPlanner {
             float totalUpBias = upBias;
             if (readinessScale > 0f && nextReady != null) {
                 float r = nextReady.compositeMargin();
-                boolean needRetreat = needsDungeonRetreat(sc, pack);
+                boolean needRetreat = needsDungeonRetreat(sc, pack, sum);
+                boolean breederDownEscape = isBreederOutbreak(sc, sum) && !mask[NavSkill.GOTO_UP_STAIRS.ordinal()];
                 if (r < 0f) {
-                    if (floorHasWork) {
+                    if (floorHasWork && !breederDownEscape) {
                         totalDownBias += Math.max(-2.5f, r * 1.15f) * readinessScale;
                     } else if (depth == 1 && !needRetreat
                             && !DiveReadiness.isUnderLeveledForDescent(sc, ctx.actions())
