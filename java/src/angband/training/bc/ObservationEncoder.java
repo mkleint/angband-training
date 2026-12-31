@@ -6,8 +6,8 @@ import angband.training.Snapshot;
  * Turns a {@link Snapshot} (plus optional per-lane/per-game {@link StepState}) into model inputs:
  * the whole 24x80 screen, split deduplicated panels (full-width INVEN/EQUIP/MONLIST and 48-entry
  * half-width SPELLS with non-empty row masks), a 21x21 map crop centred on {@code @}, map/cursor
- * coordinates for CoordConv, 38 normalised stats (core + Row-23 status flags/level feeling +
- * sidebar + step deltas), and race/class ids.
+ * coordinates for CoordConv, 41 normalised stats (core + Row-23 status flags/level feeling +
+ * sidebar + step deltas + breeder perception), and race/class ids.
  */
 public final class ObservationEncoder {
     /** Char ids: printable ASCII 0x20..0x7E map to 0..94. */
@@ -29,10 +29,12 @@ public final class ObservationEncoder {
     /** Number of map/cursor metadata floats: playerY, playerX, hasAt, cursorY, cursorX. */
     public static final int MAP_META = 5;
 
-    /** 15 core + 19 StatusParser + 4 step-delta/prompt cues = 38. */
+    /** 15 core + 19 StatusParser + 4 step-delta/prompt cues + 3 breeder features = 41. */
     public static final int CORE_STATS = 15;
     public static final int DELTA_OFFSET = CORE_STATS + StatusParser.COUNT; // 34
-    public static final int STATS = DELTA_OFFSET + 4; // 38
+    /** First breeder feature: immediate in-LOS breeder count (stats[38]). */
+    public static final int BREEDER_OFFSET = DELTA_OFFSET + 4; // 38
+    public static final int STATS = BREEDER_OFFSET + 3; // 41
 
     public static final int RACE_VOCAB = 16, CLASS_VOCAB = 16;
 
@@ -42,6 +44,10 @@ public final class ObservationEncoder {
         int prevChp, prevCsp, prevDepth;
         boolean hasLf;
         float lfKnown, lfDanger, lfStuff;
+        /** Floor-persistent breeder memory: max {@code allDetectedTotal} seen on the current floor. */
+        int floorMaxBreeders;
+        /** Whether any poison breeder has been detected on the current floor. */
+        boolean floorPoisonBreederSeen;
         private final float[] lfScratch = new float[3];
 
         public void reset() {
@@ -53,6 +59,8 @@ public final class ObservationEncoder {
             lfKnown = 0f;
             lfDanger = 0f;
             lfStuff = 0f;
+            floorMaxBreeders = 0;
+            floorPoisonBreederSeen = false;
         }
 
         /** Updates temporal state after observing {@code s}. */
@@ -63,6 +71,13 @@ public final class ObservationEncoder {
                 lfKnown = 0f;
                 lfDanger = 0f;
                 lfStuff = 0f;
+                floorMaxBreeders = 0;
+                floorPoisonBreederSeen = false;
+            }
+            if (depth > 0) {
+                BreederCatalog.BreederStats br = BreederCatalog.parse(s);
+                floorMaxBreeders = Math.max(floorMaxBreeders, br.allDetectedTotal());
+                floorPoisonBreederSeen |= br.anyPoisonBreeder();
             }
             if (depth > 0 && StatusParser.parseLevelFeeling(s.row(Snapshot.ROWS - 1), lfScratch, 0)
                     && lfScratch[0] > 0f) {
@@ -218,6 +233,21 @@ public final class ObservationEncoder {
         f[o + DELTA_OFFSET + 1] = deltaSp;
         f[o + DELTA_OFFSET + 2] = deltaDepth;
         f[o + DELTA_OFFSET + 3] = cursorOnPlayer ? 1f : 0f;
+
+        // Breeder perception (38..40): current-frame LOS count plus floor-persistent outbreak
+        // memory. Computed here, before stepState.update(s) runs in the caller, so the
+        // floor-persistent features are lag-free: they fold the current frame's sighting
+        // into prev's floor memory instead of waiting one step.
+        BreederCatalog.BreederStats br = BreederCatalog.parse(s);
+        boolean sameFloor = !reset && prev != null && prev.hasPrev && depth > 0 && depth == prev.prevDepth;
+        int effFloorMax = depth > 0
+                ? (sameFloor ? Math.max(br.allDetectedTotal(), prev.floorMaxBreeders) : br.allDetectedTotal())
+                : 0;
+        boolean effFloorPoison = depth > 0
+                && (br.anyPoisonBreeder() || (sameFloor && prev.floorPoisonBreederSeen));
+        f[o + BREEDER_OFFSET] = clamp(log(br.losTotal()) / log(12), 0f, 1.5f);
+        f[o + BREEDER_OFFSET + 1] = clamp(log(effFloorMax) / log(12), 0f, 1.5f);
+        f[o + BREEDER_OFFSET + 2] = effFloorPoison ? 1f : 0f;
 
         b.race[i] = (byte) Math.min(Math.max(s.stat(Snapshot.RACE), 0), RACE_VOCAB - 1);
         b.cls[i] = (byte) Math.min(Math.max(s.stat(Snapshot.CLASS), 0), CLASS_VOCAB - 1);

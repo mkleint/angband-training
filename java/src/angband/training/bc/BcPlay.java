@@ -295,7 +295,8 @@ public final class BcPlay {
             prefix = m.group(1);
             model.load(path.toAbsolutePath().getParent(), prefix, Map.of("epoch", m.group(2)));
         }
-        String widened = ((BcPolicyV2) model.getBlock()).wasWidenedFromLegacy35() ? ", widened stats 35->38" : "";
+        int widenedFrom = ((BcPolicyV2) model.getBlock()).widenedFromStats();
+        String widened = widenedFrom == 0 ? "" : ", widened stats " + widenedFrom + "->" + ObservationEncoder.STATS;
         System.out.printf("model %s (BcPolicyV2, %s batch %s%s) on %s%n", path, prefix, model.getProperty("Epoch"), widened, dev);
         return model;
     }

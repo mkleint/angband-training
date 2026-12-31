@@ -1,6 +1,6 @@
 # Current Project State (`STATE.md`)
 
-Last updated: 2026-12-31 (keep under 50 lines; overwrite as focus shifts — permanent history goes in `docs/experiments-log.md`).
+Last updated: 2027-01-01 (keep under 50 lines; overwrite as focus shifts — permanent history goes in `docs/experiments-log.md`).
 
 ## Active Phase: Tactical Specialist `BcPolicyV2` — Phase 4.1 Implemented, Gate Failed (see `docs/tactical-specialist-plan.md`)
 
@@ -17,6 +17,6 @@ Last updated: 2026-12-31 (keep under 50 lines; overwrite as focus shifts — per
 
 ## Immediate Next Milestones
 
-1. **Phase 4.2 — Offline Tactical Specialist `BcPolicyV2` (`tactical-v1`):** Widen `ObservationEncoder.STATS` 38→41 (lag-free `effFloorMax`/`effFloorPoison`), generalize `BcPolicyV2.widenLegacyStatsNetIfNeeded()` (35→41 and 38→41), implement `TacticalTraceExtractor`, extract `runs/tactical-data-v1`, fine-tune from `bc-random` vs `anchor-bc-v2.1` at `2e-5 → 2e-6` with `--death-tail 0 --no-loop-filter --early-frac 0.0`. Keep `skill-v2-rw3.5` as navigation champion in the Gate 4.2 paired sweep.
+1. **Phase 4.2 fine-tune (`tactical-v1`) — extractor done:** `ObservationEncoder` 38→41 + `BcPolicyV2` widening (35/38→41) and `TacticalTraceExtractor` implemented; `runs/tactical-data-v1` extracted (4,303,564 unique clips, 61.9% labeled; see `docs/experiments-log.md` §9.7). Next: fine-tune from `bc-random` vs `anchor-bc-v2.1` at `2e-5 → 2e-6` with `--death-tail 0 --no-loop-filter --early-frac 0.0 --non-move-weight 1.0`, then Gate 4.2 paired sweep with `skill-v2-rw3.5` as navigation champion.
 2. **Phase 4.3 — On-Policy Tactical-Only DAgger** (`borg-oracle.c` hygiene + `DaggerCollect --nav-mode learned`, `contextSteps=8`).
 3. **Phase 4.4 — Short-Horizon Tactical PPO** with KL-to-BC once the tactical specialist perceives breeders.

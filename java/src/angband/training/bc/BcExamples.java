@@ -33,7 +33,8 @@ public final class BcExamples {
         "poisoned", "cut_severity", "stun_severity", "blind", "confused", "afraid", "paralyzed",
         "halluc", "amnesiac", "speed/20", "recall", "study_ready", "dtrap", "ac/100", "mon_hp_bar",
         "hunger_severity", "lf_known", "lf_danger", "lf_stuff",
-        "delta_hp", "delta_sp", "delta_depth", "cursor_on_@"};
+        "delta_hp", "delta_sp", "delta_depth", "cursor_on_@",
+        "los_breeders", "floor_max_breeders", "floor_poison_breeder"};
     /** Angband colour letters (z-color.h), index = attr. */
     private static final String COLOUR_LETTERS = "dwsorgbuDWPyRGBUpvtmYiTVIMzZ";
     private static final String[] COLOUR_NAMES = {"dark", "white", "slate", "orange", "red", "green", "blue",

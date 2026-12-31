@@ -211,7 +211,8 @@ public final class BcTrain {
                 if (!String.valueOf(firstBatch).equals(loaded)) {
                     throw new IllegalStateException("expected batch " + firstBatch + " from " + resume + ", got " + loaded);
                 }
-                String widened = ((BcPolicyV2) model.getBlock()).wasWidenedFromLegacy35() ? " (widened stats 35->38)" : "";
+                int widenedFrom = ((BcPolicyV2) model.getBlock()).widenedFromStats();
+                String widened = widenedFrom == 0 ? "" : " (widened stats " + widenedFrom + "->" + ObservationEncoder.STATS + ")";
                 System.out.println("resumed from " + resume + " batch " + loaded + widened);
             } else if (initFrom != null) {
                 String desc = loadInitWeights(model, initFrom);
@@ -624,8 +625,9 @@ public final class BcTrain {
             model.load(path.toAbsolutePath().getParent(), m.group(1), Map.of("epoch", m.group(2)));
             desc = path.toString();
         }
-        if (((BcPolicyV2) model.getBlock()).wasWidenedFromLegacy35()) {
-            desc += " [widened stats 35->38]";
+        int widenedFrom = ((BcPolicyV2) model.getBlock()).widenedFromStats();
+        if (widenedFrom != 0) {
+            desc += " [widened stats " + widenedFrom + "->" + ObservationEncoder.STATS + "]";
         }
         return desc;
     }

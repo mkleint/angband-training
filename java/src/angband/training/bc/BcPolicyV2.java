@@ -40,8 +40,8 @@ import java.io.IOException;
  *   <li>Separate full-width (INVEN/EQUIP/MONLIST) and 48-entry half-width (SPELLS) panel row
  *       encoders, aggregated with permutation-invariant multi-query attention pooling for
  *       inventory, monster list, and spells, plus a fixed 12-slot head for equipment.</li>
- *   <li>38-dim enriched stats (core + Row-23 status flags/level feeling + sidebar + step deltas),
- *       fused into a 1-layer 768-dim LSTM.</li>
+ *   <li>41-dim enriched stats (core + Row-23 status flags/level feeling + sidebar + step deltas
+ *       + breeder perception), fused into a 1-layer 768-dim LSTM.</li>
  *   <li>Wider GRU key decoder (512 hidden, 256 step context) with 4-head cross-attention over
  *       the 96 entity rows (24 inventory + 24 monster list + 48 spells).</li>
  * </ul>
@@ -59,7 +59,10 @@ public final class BcPolicyV2 extends AbstractBlock {
     static final int MEM_LEN = Snapshot.ROWS + Snapshot.ROWS + ObservationEncoder.SPELL_ENTRIES; // 24+24+48 = 96
     static final int DEC_HEADS = 4, DEC_HEAD_DIM = 32, DEC_ATTN_DIM = DEC_HEADS * DEC_HEAD_DIM; // 128
     static final int LEGACY_STATS_35 = 35;
+    static final int LEGACY_STATS_38 = 38;
     static final int LEGACY_LF_INSERT_COL = ObservationEncoder.CORE_STATS + StatusParser.IDX_LF_KNOWN; // 31
+    /** Breeder features (38..40) were appended after the 38-stat layout. */
+    static final int BREEDER_INSERT_COL = ObservationEncoder.BREEDER_OFFSET; // 38
 
     private final IdEmbedding charEmb, attrEmb, raceEmb, classEmb, tokenEmb;
     private final Block msgNet, msgHead;
@@ -73,7 +76,8 @@ public final class BcPolicyV2 extends AbstractBlock {
     private final Block lstmX, lstmH;
     private final Block ctxProj, initProj, decoder;
     private final Block decQ, decK, decV, out;
-    private boolean widenedFromLegacy35;
+    /** Legacy stats width this checkpoint was widened from (0 = native current width). */
+    private int widenedFromStats;
 
     public BcPolicyV2() {
         charEmb = addChildBlock("charEmb", new IdEmbedding(ObservationEncoder.CHAR_VOCAB, CHAR_DIM));
@@ -474,9 +478,18 @@ public final class BcPolicyV2 extends AbstractBlock {
         };
     }
 
-    /** True if {@link #loadParameters} widened a legacy {@code stats=35} checkpoint to {@code stats=38}. */
+    /**
+     * Legacy stats width widened from by {@link #loadParameters} (35 or 38), or 0 if the
+     * checkpoint was already at the current {@link ObservationEncoder#STATS} width.
+     */
+    public int widenedFromStats() {
+        return widenedFromStats;
+    }
+
+    /** @deprecated use {@link #widenedFromStats()} != 0. */
+    @Deprecated
     public boolean wasWidenedFromLegacy35() {
-        return widenedFromLegacy35;
+        return widenedFromStats != 0;
     }
 
     Block statsNetBlock() {
@@ -484,45 +497,80 @@ public final class BcPolicyV2 extends AbstractBlock {
     }
 
     /**
-     * Loads parameters, transparently widening legacy {@code stats=35} checkpoints to {@code stats=38}
-     * by zero-initializing the 3 new {@code lf_known / lf_danger / lf_stuff} columns of {@code statsNet}'s
-     * first linear layer (preserving bit-identical logits at step 0).
+     * Loads parameters, transparently widening legacy {@code stats=35} / {@code stats=38}
+     * checkpoints to the current {@link ObservationEncoder#STATS} width by zero-initializing
+     * the new columns of {@code statsNet}'s first linear layer (preserving bit-identical
+     * logits at step 0, since the new features are multiplied by zero weights).
      */
     @Override
     public void loadParameters(NDManager manager, DataInputStream is)
             throws IOException, MalformedModelException {
         super.loadParameters(manager, is);
-        widenedFromLegacy35 = widenLegacyStatsNetIfNeeded(manager);
+        widenedFromStats = widenLegacyStatsNetIfNeeded(manager);
     }
 
-    private boolean widenLegacyStatsNetIfNeeded(NDManager manager)
+    /**
+     * Pure column mapping for legacy widening, exposed for tests. Fills {@code newW}
+     * (rows x newCols) from {@code oldW} (rows x oldCols), zero-filling inserted columns:
+     * <ul>
+     *   <li>{@code 35 -> 41}: {@code src[0..31) -> dst[0..31)}, zeros {@code [31..34)},
+     *       {@code src[31..35) -> dst[34..38)}, zeros {@code [38..41)},
+     *       {@code src[35..59) -> dst[41..65)}.</li>
+     *   <li>{@code 38 -> 41}: {@code src[0..38) -> dst[0..38)}, zeros {@code [38..41)},
+     *       {@code src[38..62) -> dst[41..65)}.</li>
+     * </ul>
+     */
+    static void widenStatsWeight(float[] oldW, int rows, int oldCols, float[] newW, int newCols) {
+        int oldStats = oldCols - 2 * CAT_DIM;
+        int newStats = newCols - 2 * CAT_DIM;
+        if (oldStats == LEGACY_STATS_35 && newStats == ObservationEncoder.STATS) {
+            for (int r = 0; r < rows; r++) {
+                int src = r * oldCols;
+                int dst = r * newCols;
+                System.arraycopy(oldW, src, newW, dst, LEGACY_LF_INSERT_COL);
+                // [LEGACY_LF_INSERT_COL .. +3) stay 0.0f (new lf_* columns).
+                System.arraycopy(oldW, src + LEGACY_LF_INSERT_COL, newW, dst + LEGACY_LF_INSERT_COL + 3,
+                        LEGACY_STATS_35 - LEGACY_LF_INSERT_COL);
+                // [BREEDER_INSERT_COL .. +3) stay 0.0f (new breeder columns).
+                System.arraycopy(oldW, src + LEGACY_STATS_35, newW, dst + newStats, 2 * CAT_DIM);
+            }
+        } else if (oldStats == LEGACY_STATS_38 && newStats == ObservationEncoder.STATS) {
+            for (int r = 0; r < rows; r++) {
+                int src = r * oldCols;
+                int dst = r * newCols;
+                System.arraycopy(oldW, src, newW, dst, BREEDER_INSERT_COL);
+                // [BREEDER_INSERT_COL .. +3) stay 0.0f (new breeder columns).
+                System.arraycopy(oldW, src + BREEDER_INSERT_COL, newW, dst + newStats, 2 * CAT_DIM);
+            }
+        } else {
+            throw new IllegalArgumentException("unsupported stats widening " + oldStats + " -> " + newStats);
+        }
+    }
+
+    private int widenLegacyStatsNetIfNeeded(NDManager manager)
             throws IOException, MalformedModelException {
         Block firstLinear = statsNet.getChildren().valueAt(0);
         Parameter weightParam = firstLinear.getDirectParameters().get("weight");
-        if (weightParam == null || !weightParam.isInitialized()) return false;
+        if (weightParam == null || !weightParam.isInitialized()) return 0;
         NDArray oldArr = weightParam.getArray();
         Shape shape = oldArr.getShape();
         int expectedCols = ObservationEncoder.STATS + 2 * CAT_DIM;
-        int legacyCols = LEGACY_STATS_35 + 2 * CAT_DIM;
-        if (shape.dimension() != 2 || shape.get(1) != legacyCols) {
-            return false;
+        if (shape.dimension() != 2 || shape.get(1) == expectedCols) {
+            return 0;
         }
+        int oldStats = Math.toIntExact(shape.get(1)) - 2 * CAT_DIM;
+        if (oldStats != LEGACY_STATS_35 && oldStats != LEGACY_STATS_38) {
+            return 0;
+        }
+        int legacyCols = Math.toIntExact(shape.get(1));
         int rows = Math.toIntExact(shape.get(0));
-        int insertAt = LEGACY_LF_INSERT_COL;
-        int insertLen = expectedCols - legacyCols;
         float[] oldW;
         try (NDManager sub = oldArr.getManager().newSubManager()) {
             oldArr.tempAttach(sub);
             oldW = oldArr.toFloatArray();
         }
         float[] newW = new float[rows * expectedCols];
-        for (int r = 0; r < rows; r++) {
-            int src = r * legacyCols;
-            int dst = r * expectedCols;
-            System.arraycopy(oldW, src, newW, dst, insertAt);
-            // Columns [insertAt .. insertAt + insertLen) remain 0.0f for bit-identical step-0 logits.
-            System.arraycopy(oldW, src + insertAt, newW, dst + insertAt + insertLen, legacyCols - insertAt);
-        }
+        widenStatsWeight(oldW, rows, legacyCols, newW, expectedCols);
         byte[] encoded;
         try (NDManager cpu = NDManager.newBaseManager(Device.cpu())) {
             NDArray arr = cpu.create(newW, new Shape(rows, expectedCols));
@@ -539,9 +587,8 @@ public final class BcPolicyV2 extends AbstractBlock {
         DataType dt = oldArr.getDataType();
         oldArr.close();
         weightParam.load(manager, new DataInputStream(new ByteArrayInputStream(encoded)));
-        // Update Linear.inputFeatures and SequentialBlock inputShapes from 59 -> 62 while keeping all loaded arrays.
         statsNet.initialize(manager, dt, new Shape(1, expectedCols));
-        return true;
+        return oldStats;
     }
 
     @Override

@@ -194,9 +194,10 @@ class BcPolicyV2Test {
     void widensLegacyStats35CheckpointWithBitIdenticalLogitsAndLearnableColumns() throws Exception {
         Device dev = Device.cpu();
         int legacyCols = BcPolicyV2.LEGACY_STATS_35 + 2 * BcPolicyV2.CAT_DIM; // 59
-        int newCols = ObservationEncoder.STATS + 2 * BcPolicyV2.CAT_DIM;      // 62
+        int newCols = ObservationEncoder.STATS + 2 * BcPolicyV2.CAT_DIM;      // 65
         int insertAt = BcPolicyV2.LEGACY_LF_INSERT_COL;                       // 31
-        int insertLen = newCols - legacyCols;                                 // 3
+        int lfLen = 3; // new lf_* columns
+        int breederLen = 3; // new breeder columns at BREEDER_OFFSET (38)
 
         Snapshot snapNoLf = syntheticSnap(0, "             Light 2");
         Snapshot snapOmens = syntheticSnap(0, "             LF:9-5 Light 2");
@@ -231,9 +232,14 @@ class BcPolicyV2Test {
             for (int r = 0; r < rows; r++) {
                 int dst = r * legacyCols;
                 int src = r * newCols;
+                // legacy[0..31) = new[0..31); legacy[31..35) = new[34..38); legacy[35..59) = new[41..65)
                 System.arraycopy(fullW, src, legacyWeightVals, dst, insertAt);
-                for (int k = 0; k < insertLen; k++) fullW[src + insertAt + k] = 0f;
-                System.arraycopy(fullW, src + insertAt + insertLen, legacyWeightVals, dst + insertAt, legacyCols - insertAt);
+                System.arraycopy(fullW, src + insertAt + lfLen, legacyWeightVals, dst + insertAt,
+                        BcPolicyV2.LEGACY_STATS_35 - insertAt);
+                System.arraycopy(fullW, src + ObservationEncoder.BREEDER_OFFSET + breederLen,
+                        legacyWeightVals, dst + BcPolicyV2.LEGACY_STATS_35, 2 * BcPolicyV2.CAT_DIM);
+                for (int k = 0; k < lfLen; k++) fullW[src + insertAt + k] = 0f;
+                for (int k = 0; k < breederLen; k++) fullW[src + ObservationEncoder.BREEDER_OFFSET + k] = 0f;
             }
             weightParam.getArray().set(fullW);
 
@@ -269,7 +275,7 @@ class BcPolicyV2Test {
             legacyBytes = baos.toByteArray();
         }
 
-        // 2. Load the legacy stats=35 stream into a fresh BcPolicyV2: must auto-widen to 62 cols,
+        // 2. Load the legacy stats=35 stream into a fresh BcPolicyV2: must auto-widen to 65 cols,
         //    match reference logits bit-identically regardless of LF, round-trip cleanly, and learn.
         byte[] resavedBytes;
         try (Model loaded = Model.newInstance("bc-loaded", dev)) {
@@ -277,7 +283,7 @@ class BcPolicyV2Test {
             loaded.setBlock(policy);
             NDManager m = loaded.getNDManager();
             policy.loadParameters(m, new DataInputStream(new ByteArrayInputStream(legacyBytes)));
-            assertTrue(policy.wasWidenedFromLegacy35());
+            assertEquals(35, policy.widenedFromStats());
 
             Block statsNet = policy.statsNetBlock();
             Parameter weightParam = statsNet.getChildren().valueAt(0).getDirectParameters().get("weight");
@@ -291,11 +297,19 @@ class BcPolicyV2Test {
                 for (int c = 0; c < insertAt; c++) {
                     assertEquals(legacyWeightVals[lOff + c], widened[wOff + c]);
                 }
-                for (int k = 0; k < insertLen; k++) {
-                    assertEquals(0f, widened[wOff + insertAt + k]);
+                for (int k = 0; k < lfLen; k++) {
+                    assertEquals(0f, widened[wOff + insertAt + k], "new LF columns must be zero");
                 }
-                for (int c = insertAt; c < legacyCols; c++) {
-                    assertEquals(legacyWeightVals[lOff + c], widened[wOff + c + insertLen]);
+                for (int c = insertAt; c < BcPolicyV2.LEGACY_STATS_35; c++) {
+                    assertEquals(legacyWeightVals[lOff + c], widened[wOff + c + lfLen]);
+                }
+                for (int k = 0; k < breederLen; k++) {
+                    assertEquals(0f, widened[wOff + ObservationEncoder.BREEDER_OFFSET + k],
+                            "new breeder columns must be zero");
+                }
+                for (int c = BcPolicyV2.LEGACY_STATS_35; c < legacyCols; c++) {
+                    assertEquals(legacyWeightVals[lOff + c],
+                            widened[wOff + ObservationEncoder.BREEDER_OFFSET + breederLen + (c - BcPolicyV2.LEGACY_STATS_35)]);
                 }
             }
 
@@ -316,7 +330,7 @@ class BcPolicyV2Test {
                 }
             }
 
-            // Re-save the widened checkpoint so we can verify native stats=38 reload.
+            // Re-save the widened checkpoint so we can verify native stats=41 reload.
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             policy.saveParameters(new DataOutputStream(baos));
             resavedBytes = baos.toByteArray();
@@ -340,7 +354,7 @@ class BcPolicyV2Test {
                 }
             }
             float[] afterStep = weightParam.getArray().toFloatArray();
-            for (int k = 0; k < insertLen; k++) {
+            for (int k = 0; k < lfLen; k++) {
                 float maxAbs = 0f;
                 for (int r = 0; r < 192; r++) {
                     maxAbs = Math.max(maxAbs, Math.abs(afterStep[r * newCols + insertAt + k]));
@@ -351,17 +365,174 @@ class BcPolicyV2Test {
             }
         }
 
-        // 3. Reloading the re-saved stats=38 checkpoint loads natively without widening.
+        // 3. Reloading the re-saved stats=41 checkpoint loads natively without widening.
         try (Model nativeModel = Model.newInstance("bc-native", dev)) {
             BcPolicyV2 policy = new BcPolicyV2();
             nativeModel.setBlock(policy);
             NDManager m = nativeModel.getNDManager();
             policy.loadParameters(m, new DataInputStream(new ByteArrayInputStream(resavedBytes)));
-            assertFalse(policy.wasWidenedFromLegacy35());
+            assertEquals(0, policy.widenedFromStats());
 
             ParameterStore ps = new ParameterStore(m, false);
             try (NDManager sub = m.newSubManager()) {
                 NDList nd = BatchTensors.toNDList(sub, bOmens);
+                NDArray ain = nd.get(BatchTensors.ACTION_IN).get(":, :, :1");
+                NDArray h0 = sub.zeros(new Shape(1, BcPolicyV2.HIDDEN));
+                NDArray c0 = sub.zeros(new Shape(1, BcPolicyV2.HIDDEN));
+                float[] got = policy.forward(ps, BcPolicyV2.inputs(nd, ain, h0, c0), false).get(0).toFloatArray();
+                for (int i = 0; i < refLogits.length; i++) {
+                    assertEquals(refLogits[i], got[i], 1e-6f);
+                }
+            }
+        }
+    }
+
+    @Test
+    void widenStatsWeightMaps35And38To41WithZeroedNewColumns() {
+        int rows = 2;
+        // 35 -> 41 (59 -> 65 cols)
+        float[] old35 = new float[rows * 59];
+        for (int i = 0; i < old35.length; i++) old35[i] = i + 1;
+        float[] new41 = new float[rows * 65];
+        BcPolicyV2.widenStatsWeight(old35, rows, 59, new41, 65);
+        for (int r = 0; r < rows; r++) {
+            int s = r * 59, d = r * 65;
+            for (int c = 0; c < 31; c++) assertEquals(old35[s + c], new41[d + c]);
+            for (int c = 31; c < 34; c++) assertEquals(0f, new41[d + c]);
+            for (int c = 31; c < 35; c++) assertEquals(old35[s + c], new41[d + c + 3]);
+            for (int c = 38; c < 41; c++) assertEquals(0f, new41[d + c]);
+            for (int c = 35; c < 59; c++) assertEquals(old35[s + c], new41[d + 41 + (c - 35)]);
+        }
+        // 38 -> 41 (62 -> 65 cols)
+        float[] old38 = new float[rows * 62];
+        for (int i = 0; i < old38.length; i++) old38[i] = 100 + i;
+        float[] widened = new float[rows * 65];
+        BcPolicyV2.widenStatsWeight(old38, rows, 62, widened, 65);
+        for (int r = 0; r < rows; r++) {
+            int s = r * 62, d = r * 65;
+            for (int c = 0; c < 38; c++) assertEquals(old38[s + c], widened[d + c]);
+            for (int c = 38; c < 41; c++) assertEquals(0f, widened[d + c]);
+            for (int c = 38; c < 62; c++) assertEquals(old38[s + c], widened[d + 41 + (c - 38)]);
+        }
+    }
+
+    private static Snapshot syntheticBreederSnap() {
+        ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < Snapshot.NSTATS; i++) {
+            b.putInt(switch (i) {
+                case Snapshot.DEPTH -> 1;
+                case Snapshot.LEV -> 3;
+                case Snapshot.CHP, Snapshot.MHP -> 30;
+                case Snapshot.FOOD -> 5000;
+                default -> 0;
+            });
+        }
+        b.putShort((short) 20).putShort((short) 5);
+        for (int y = 0; y < Snapshot.ROWS; y++) {
+            for (int x = 0; x < Snapshot.COLS; x++) {
+                b.putChar((x == 20 && y == 5) ? '@' : '.');
+            }
+        }
+        b.position(b.position() + Snapshot.CELLS);
+        // All panel chars first, then all panel attrs (Snapshot layout, not interleaved).
+        for (int p = 0; p < Snapshot.PANELS; p++) {
+            for (int i = 0; i < Snapshot.CELLS; i++) {
+                String row = (p == Snapshot.MONLIST && i / Snapshot.COLS == 0)
+                        ? "You can see 4 monsters:"
+                        : (p == Snapshot.MONLIST && i / Snapshot.COLS == 1)
+                                ? "w   4 white worm masses"
+                                : " ";
+                b.putChar(i % Snapshot.COLS < row.length() ? row.charAt(i % Snapshot.COLS) : ' ');
+            }
+        }
+        b.position(b.position() + Snapshot.PANELS * Snapshot.CELLS);
+        b.position(0);
+        return Snapshot.read(b);
+    }
+
+    @Test
+    void widensLegacyStats38CheckpointWithBitIdenticalLogits() throws Exception {
+        Device dev = Device.cpu();
+        int legacyCols = BcPolicyV2.LEGACY_STATS_38 + 2 * BcPolicyV2.CAT_DIM; // 62
+        int newCols = ObservationEncoder.STATS + 2 * BcPolicyV2.CAT_DIM;      // 65
+        Batch batch = new Batch(1, 1);
+        ObservationEncoder.encode(syntheticBreederSnap(), null, true, batch, 0);
+        batch.reset[0] = 1;
+        batch.actionIn[0] = ActionCodec.BOS;
+        assertTrue(batch.stats[ObservationEncoder.BREEDER_OFFSET] > 0f,
+                "breeder snapshot must produce non-zero breeder features");
+
+        byte[] legacyBytes;
+        float[] refLogits;
+        float[] legacyWeightVals;
+        try (Model refModel = Model.newInstance("bc-ref38", dev)) {
+            BcPolicyV2 ref = new BcPolicyV2();
+            refModel.setBlock(ref);
+            NDManager m = refModel.getNDManager();
+            ref.initialize(m, DataType.FLOAT32, BcPolicyV2.initShapes(1, 1));
+            Block statsNet = ref.statsNetBlock();
+            Parameter weightParam = statsNet.getChildren().valueAt(0).getDirectParameters().get("weight");
+            int rows = Math.toIntExact(weightParam.getArray().getShape().get(0));
+            float[] fullW = weightParam.getArray().toFloatArray();
+            legacyWeightVals = new float[rows * legacyCols];
+            for (int r = 0; r < rows; r++) {
+                int src = r * newCols, dst = r * legacyCols;
+                System.arraycopy(fullW, src, legacyWeightVals, dst, BcPolicyV2.BREEDER_INSERT_COL);
+                System.arraycopy(fullW, src + ObservationEncoder.BREEDER_OFFSET + 3,
+                        legacyWeightVals, dst + BcPolicyV2.BREEDER_INSERT_COL, 2 * BcPolicyV2.CAT_DIM);
+                for (int k = 0; k < 3; k++) fullW[src + ObservationEncoder.BREEDER_OFFSET + k] = 0f;
+            }
+            weightParam.getArray().set(fullW);
+            ParameterStore ps = new ParameterStore(m, false);
+            try (NDManager sub = m.newSubManager()) {
+                NDList nd = BatchTensors.toNDList(sub, batch);
+                NDArray ain = nd.get(BatchTensors.ACTION_IN).get(":, :, :1");
+                NDArray h0 = sub.zeros(new Shape(1, BcPolicyV2.HIDDEN));
+                NDArray c0 = sub.zeros(new Shape(1, BcPolicyV2.HIDDEN));
+                refLogits = ref.forward(ps, BcPolicyV2.inputs(nd, ain, h0, c0), false).get(0).toFloatArray();
+            }
+            byte[] encodedLegacyParam;
+            try (NDManager sub = m.newSubManager()) {
+                NDArray arr = sub.create(legacyWeightVals, new Shape(rows, legacyCols));
+                arr.setName(weightParam.getName());
+                ByteArrayOutputStream pBaos = new ByteArrayOutputStream();
+                try (DataOutputStream dos = new DataOutputStream(pBaos)) {
+                    dos.writeChar('P');
+                    dos.writeByte(1);
+                    dos.writeUTF(weightParam.getName());
+                    dos.write(arr.encode());
+                }
+                encodedLegacyParam = pBaos.toByteArray();
+            }
+            weightParam.getArray().close();
+            weightParam.load(m, new DataInputStream(new ByteArrayInputStream(encodedLegacyParam)));
+            statsNet.initialize(m, DataType.FLOAT32, new Shape(1, legacyCols));
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            ref.saveParameters(new DataOutputStream(baos));
+            legacyBytes = baos.toByteArray();
+        }
+
+        try (Model loaded = Model.newInstance("bc-loaded38", dev)) {
+            BcPolicyV2 policy = new BcPolicyV2();
+            loaded.setBlock(policy);
+            NDManager m = loaded.getNDManager();
+            policy.loadParameters(m, new DataInputStream(new ByteArrayInputStream(legacyBytes)));
+            assertEquals(38, policy.widenedFromStats());
+            Block statsNet = policy.statsNetBlock();
+            Parameter weightParam = statsNet.getChildren().valueAt(0).getDirectParameters().get("weight");
+            assertEquals(new Shape(192, newCols), weightParam.getArray().getShape());
+            float[] widened = weightParam.getArray().toFloatArray();
+            for (int r = 0; r < 192; r++) {
+                int wOff = r * newCols, lOff = r * legacyCols;
+                for (int c = 0; c < 38; c++) assertEquals(legacyWeightVals[lOff + c], widened[wOff + c]);
+                for (int k = 0; k < 3; k++) assertEquals(0f, widened[wOff + 38 + k]);
+                for (int c = 38; c < legacyCols; c++) {
+                    assertEquals(legacyWeightVals[lOff + c], widened[wOff + 41 + (c - 38)]);
+                }
+            }
+            ParameterStore ps = new ParameterStore(m, false);
+            try (NDManager sub = m.newSubManager()) {
+                NDList nd = BatchTensors.toNDList(sub, batch);
                 NDArray ain = nd.get(BatchTensors.ACTION_IN).get(":, :, :1");
                 NDArray h0 = sub.zeros(new Shape(1, BcPolicyV2.HIDDEN));
                 NDArray c0 = sub.zeros(new Shape(1, BcPolicyV2.HIDDEN));

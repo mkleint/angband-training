@@ -80,6 +80,16 @@ train_examples = 19_918_025
 val_examples = 1_557_341
 notes = "Phase 4.1 hindsight dataset. Trained runs/skill-v3 (9/9 probes) but Gate 4.1 paired sweep regressed vs skill-v2-rw3.5 (see experiments-log §9.6); NOT promoted."
 
+[datasets.tactical_v1]
+path = "runs/tactical-data-v1"
+status = "derived-readonly"
+format = "BTRC v3 (worker-*.btr.zst encounter clips; train/ + val/ shards, 61.7% labeled, context-only warm-up frames)"
+source = "data/20261119-213357 via TacticalTraceExtractor (BorgLoopFilter + DeathTailFilter(50) on raw lives, NavExecutor Guards 1-5 + breeder disengagement tail; train-only upsampling: breeder 3x, survival 2x, L1-4 1.25x)"
+size_mb = 12000
+clips_unique = 4303564
+clips_upsampled_extra = 533880
+notes = "Phase 4.2 tactical corpus (Component 2). 4,303,564 unique clips across train/ + val/ shards (breeder 100,392 / survival 373,966 / early 105,795 / fallback 87,209) + 533,880 upsampled extras (train only); 72,216,735 labeled + 44,905,623 context records (read-back verified, 0 helper leakage). 3 input traces are pre-existing truncated files (zstd premature end); readable prefixes were extracted. Train with --death-tail 0 --no-loop-filter --early-frac 0.0 --non-move-weight 1.0. Fine-tune (tactical-v1) not yet run; see experiments-log §9.7."
+
 # ==============================================================================
 # 2. CHAMPION CHECKPOINTS (symlinked under `runs/champions/`)
 # ==============================================================================
