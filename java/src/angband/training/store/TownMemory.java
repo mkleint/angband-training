@@ -30,6 +30,11 @@ import java.util.Set;
  */
 public final class TownMemory {
 
+    /** Minimum {@code maxDepth} at which Word of Recall stocking and gold reservation activate. */
+    public static final int MIN_RECALL_DEPTH = 2;
+    /** Default per-scroll gold reserve when Alchemy Shop's Word of Recall price is not yet observed. */
+    public static final int DEFAULT_RECALL_RESERVE_PRICE = 150;
+
     private static final long MAJOR_SURVIVAL_FLAGS =
             (1L << GearProps.flagIndex("FREE_ACT"))
             | (1L << GearProps.flagIndex("SEE_INVIS"));
@@ -147,23 +152,19 @@ public final class TownMemory {
             softReserve += 30;
         }
 
-        // 4. Midgame Recall deficit (maxDepth >= 6, < 2 recalls, no Recall spell, outside Alchemy/BM): up to 150 AU
+        // 4. Round-trip Recall deficit (maxDepth >= 2, < 2 recalls, no Rod/Spell of Recall):
+        // reserve gold for up to 2 Scrolls of Word of Recall so non-mandatory purchases never
+        // spend Recall gold (mandatory survival wares—including Recall itself—bypass this reserve).
         boolean hasSpellRecall = InvenProps.hasSpellCap(spellCapMask, InvenProps.SP_RECALL);
-        if (ctx.maxDepth() >= 6 && st.recallCnt < 2 && !hasSpellRecall
-                && currentStoreType != StoreScreen.STORE_ALCHEMY
-                && currentStoreType != StoreScreen.STORE_BLACK) {
+        if (ctx.maxDepth() >= MIN_RECALL_DEPTH && st.recallCnt < 2 && !st.hasRodRecall && !hasSpellRecall) {
             int neededRecalls = 2 - st.recallCnt;
-            int recallPrice = Math.min(150, neededRecalls * 125);
-            // If we remember an actual Recall price in Alchemy/BM, use it (still capped)
-            int seenRecall = cheapestRememberedItemPrice(currentStoreType, InvenCatalog.get().idScrollRecall, au);
-            if (seenRecall > 0) {
-                recallPrice = Math.min(150, seenRecall * neededRecalls);
-            }
-            softReserve += Math.min(recallPrice, au / 2);
+            int seenRecall = cheapestRememberedItemPrice(-1, InvenCatalog.get().idScrollRecall, Integer.MAX_VALUE);
+            int unitPrice = seenRecall > 0 ? Math.min(200, seenRecall) : DEFAULT_RECALL_RESERVE_PRICE;
+            strictReserve += neededRecalls * unitPrice;
         }
 
-        // Food & light reserves are strict; escape + recall soft reserves are capped at 60% of AU
-        // so shopping never completely freezes when poor.
+        // Food, light, and round-trip Recall reserves are strict; early escape reserve is capped
+        // at 60% of AU so shopping never completely freezes when poor.
         int cappedSoft = Math.min(softReserve, (au * 3) / 5);
         return strictReserve + cappedSoft;
     }
@@ -254,8 +255,8 @@ public final class TownMemory {
                 && (def.hasCap(InvenProps.CAP_PHASE_DOOR) || def.hasCap(InvenProps.CAP_TELEPORT))) {
             return true;
         }
-        // 6. Recall when maxDepth >= 6 and holding < 2 Recalls and no Recall spell
-        if (ctx.maxDepth() >= 6 && st.recallCnt < 2
+        // 6. Recall when maxDepth >= 2 and holding < 2 Recalls and no Rod/Spell of Recall
+        if (ctx.maxDepth() >= MIN_RECALL_DEPTH && st.recallCnt < 2 && !st.hasRodRecall
                 && !InvenProps.hasSpellCap(spellCapMask, InvenProps.SP_RECALL)
                 && def.hasCap(InvenProps.CAP_RECALL)) {
             return true;

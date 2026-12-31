@@ -66,20 +66,100 @@ class StoreControllerEquilibriumTest {
         int genReserve = tm.survivalGoldReserve(StoreScreen.STORE_GENERAL, stEmpty, poor, 0L);
         assertEquals(0, genReserve);
 
-        // Midgame (maxDepth=10, 500 AU, 5 food, 5000 light, 5 phase, 0 recall) inside Weapon Smiths -> reserves Recall
+        // Early/Midgame (maxDepth=2 & maxDepth=10, 500 AU, 5 food, 5000 light, 5 phase, 0 recall)
+        // inside Weapon Smiths -> reserves gold for 2 Scrolls of Word of Recall (~300 AU default)
         GearItem[] eqFull = baseEquip(gc, "a Wooden Torch (5000 turns)   2.2 lb");
+        CharContext d2 = new CharContext(0, 0, 3, 0, 2, 45, 0, 500, false, 18, 10, 10, 16, 16, true, 30f);
         CharContext mid = new CharContext(0, 0, 12, 0, 10, 140, 0, 500, false, 18, 10, 10, 16, 16, true, 30f);
         List<InvEntry> invMid = List.of(
                 inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
                 inv('b', "5 Scrolls of Phase Door", 5, 2.5f, ic, gc));
         StoreScreen wepMid = new StoreScreen(StoreScreen.STORE_WEAPON, List.of(), invMid, 0, 0, 0);
         StockSummary stMid = new StockSummary(wepMid, eqFull, mid.race(), mid.cls(), mid.mhp());
+        int d2Res = tm.survivalGoldReserve(StoreScreen.STORE_WEAPON, stMid, d2, 0L);
+        assertTrue(d2Res >= 250 && d2Res <= 350, "maxDepth=2 must reserve gold for 2 Recalls: " + d2Res);
         int midRes = tm.survivalGoldReserve(StoreScreen.STORE_WEAPON, stMid, mid, 0L);
-        assertTrue(midRes >= 100 && midRes <= 150, "Midgame Weapon Smiths must reserve Recall gold: " + midRes);
+        assertTrue(midRes >= 250 && midRes <= 350, "Midgame Weapon Smiths must reserve gold for 2 Recalls: " + midRes);
+
+        // Holding 1 Scroll of Word of Recall -> reserves for only 1 more scroll (~150 AU)
+        List<InvEntry> invOneRec = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "5 Scrolls of Phase Door", 5, 2.5f, ic, gc),
+                inv('c', "a Scroll of Word of Recall", 1, 0.5f, ic, gc));
+        StockSummary stOneRec = new StockSummary(
+                new StoreScreen(StoreScreen.STORE_WEAPON, List.of(), invOneRec, 0, 0, 0),
+                eqFull, d2.race(), d2.cls(), d2.mhp());
+        int oneRecRes = tm.survivalGoldReserve(StoreScreen.STORE_WEAPON, stOneRec, d2, 0L);
+        assertTrue(oneRecRes >= 125 && oneRecRes <= 180, "1 Recall held -> reserve for 1 more Recall: " + oneRecRes);
+
+        // Holding 2 Scrolls of Word of Recall or a Rod of Recall -> Recall reserve drops to 0
+        List<InvEntry> invRodRec = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "5 Scrolls of Phase Door", 5, 2.5f, ic, gc),
+                inv('c', "a Rod of Recall", 1, 1.5f, ic, gc));
+        StockSummary stRodRec = new StockSummary(
+                new StoreScreen(StoreScreen.STORE_WEAPON, List.of(), invRodRec, 0, 0, 0),
+                eqFull, mid.race(), mid.cls(), mid.mhp());
+        assertEquals(0, tm.survivalGoldReserve(StoreScreen.STORE_WEAPON, stRodRec, mid, 0L));
+
+        // Observed Alchemy Recall price (125 AU) -> exact 2 * 125 = 250 AU reserve
+        tm.recordStoreObservation(new StoreScreen(StoreScreen.STORE_ALCHEMY,
+                List.of(ware('u', "40 Scrolls of Word of Recall", 40, 0.5f, 125, ic, gc)),
+                List.of(), 0, 0, 0), 10);
+        assertEquals(250, tm.survivalGoldReserve(StoreScreen.STORE_WEAPON, stMid, d2, 0L));
 
         // With Remove Hunger + Recall spells castable, reserves drop to 0
         long spellMask = InvenProps.spBit(InvenProps.SP_REMOVE_HUNGER) | InvenProps.spBit(InvenProps.SP_RECALL);
         assertEquals(0, tm.survivalGoldReserve(StoreScreen.STORE_WEAPON, stMid, mid, spellMask));
+    }
+
+    @Test
+    void alchemyMandatoryOverrideStocksTwoRecallsStartingAtMaxDepthTwo() {
+        ItemCatalog ic = ItemCatalog.get();
+        GearCatalog gc = GearCatalog.get();
+        GearItem[] eq = baseEquip(gc, "a Wooden Torch (4500 turns)   2.2 lb");
+        List<Ware> alchWares = List.of(
+                ware('a', "40 Potions of Cure Light Wounds", 40, 0.4f, 20, ic, gc),
+                ware('m', "40 Scrolls of Phase Door", 40, 0.5f, 15, ic, gc),
+                ware('u', "40 Scrolls of Word of Recall", 40, 0.5f, 125, ic, gc));
+        List<InvEntry> baseInv = List.of(
+                inv('a', "5 Rations of Food", 5, 4.0f, ic, gc),
+                inv('b', "3 Potions of Cure Light Wounds", 3, 1.2f, ic, gc),
+                inv('c', "3 Scrolls of Phase Door", 3, 1.5f, ic, gc));
+
+        // maxDepth=1 -> do not force Recall yet
+        CharContext d1 = new CharContext(0, 0, 2, 0, 1, 35, 0, 350, false, 18, 10, 10, 16, 16, true, 15f);
+        StoreScreen sc0 = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, baseInv, 0, 0, 0);
+        StockSummary st0 = new StockSummary(sc0, eq, d1.race(), d1.cls(), d1.mhp());
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(sc0, d1, st0, sc0.legalBuys(d1.au()), 0L));
+
+        // maxDepth=2, 0 Recalls -> forces buying Recall (index 2)
+        CharContext d2 = new CharContext(0, 0, 3, 0, 2, 45, 0, 350, false, 18, 10, 10, 16, 16, true, 15f);
+        assertEquals(2, StoreController.mandatorySurvivalBuyOverride(sc0, d2, st0, sc0.legalBuys(d2.au()), 0L));
+
+        // maxDepth=2, 1 Recall -> STILL forces buying 2nd Recall for round-trip pair!
+        List<InvEntry> inv1 = new ArrayList<>(baseInv);
+        inv1.add(inv('d', "a Scroll of Word of Recall", 1, 0.5f, ic, gc));
+        StoreScreen sc1 = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, inv1, 0, 0, 0);
+        StockSummary st1 = new StockSummary(sc1, eq, d2.race(), d2.cls(), d2.mhp());
+        assertEquals(2, StoreController.mandatorySurvivalBuyOverride(sc1, d2, st1, sc1.legalBuys(d2.au()), 0L));
+
+        // maxDepth=2, 2 Recalls -> satisfied (-1), and both are protected from selling
+        List<InvEntry> inv2 = new ArrayList<>(baseInv);
+        InvEntry twoRec = inv('d', "2 Scrolls of Word of Recall", 2, 1.0f, ic, gc);
+        inv2.add(twoRec);
+        StoreScreen sc2 = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, inv2, 0, 0, 0);
+        StockSummary st2 = new StockSummary(sc2, eq, d2.race(), d2.cls(), d2.mhp());
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(sc2, d2, st2, sc2.legalBuys(d2.au()), 0L));
+        assertTrue(StoreController.isEssentialToKeep(twoRec, st2, d2, 0L),
+                "2 Recalls at maxDepth=2 must be protected from selling");
+
+        // Holding Rod of Recall -> no forced scroll buy
+        List<InvEntry> invRod = new ArrayList<>(baseInv);
+        invRod.add(inv('d', "a Rod of Recall", 1, 1.5f, ic, gc));
+        StoreScreen scRod = new StoreScreen(StoreScreen.STORE_ALCHEMY, alchWares, invRod, 0, 0, 0);
+        StockSummary stRod = new StockSummary(scRod, eq, d2.race(), d2.cls(), d2.mhp());
+        assertEquals(-1, StoreController.mandatorySurvivalBuyOverride(scRod, d2, stRod, scRod.legalBuys(d2.au()), 0L));
     }
 
     @Test

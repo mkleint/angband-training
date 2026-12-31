@@ -401,7 +401,8 @@ public final class StoreController implements AutoCloseable {
                 && (def.hasCap(InvenProps.CAP_PHASE_DOOR) || def.hasCap(InvenProps.CAP_TELEPORT))) {
             return true;
         }
-        if (ctx.maxDepth() >= 4 && !InvenProps.hasSpellCap(spellCapMask, InvenProps.SP_RECALL)
+        if (ctx.maxDepth() >= TownMemory.MIN_RECALL_DEPTH && !st.hasRodRecall
+                && !InvenProps.hasSpellCap(spellCapMask, InvenProps.SP_RECALL)
                 && st.recallCnt <= 2 && def.hasCap(InvenProps.CAP_RECALL)) {
             return true;
         }
@@ -441,8 +442,8 @@ public final class StoreController implements AutoCloseable {
                 }
             }
         } else if (sc.storeType == StoreScreen.STORE_ALCHEMY) {
-            // 1. Recall at maxDepth >= 6 when holding 0 recalls
-            if (ctx.maxDepth() >= 6 && st.recallCnt == 0
+            // 1. Round-trip Recall pair at maxDepth >= 2 while holding < 2 recalls and no Rod/Spell of Recall
+            if (ctx.maxDepth() >= TownMemory.MIN_RECALL_DEPTH && st.recallCnt < 2 && !st.hasRodRecall
                     && !InvenProps.hasSpellCap(spellCapMask, InvenProps.SP_RECALL)) {
                 for (int i = 0; i < sc.wares.size(); i++) {
                     if (legalBuy[i] && sc.wares.get(i).itemId() == ic.idScrollRecall) return i;

@@ -124,8 +124,9 @@ public final class RuleNavPlanner implements NavPlanner {
             int clvl = sc.stat(Snapshot.LEV);
             boolean hasClassBooks = ItemCatalog.get().classBook(sc.stat(Snapshot.CLASS), 0) >= 0;
 
-            if (au >= 25 || pack.hasSellableForStore(StoreScreen.STORE_ALCHEMY)) {
-                NavSkill pick = tryTownStore(ctx, StoreScreen.STORE_ALCHEMY, false);
+            boolean needRecallBuy = NavExecutor.needsTownRecallStock(sc, pack);
+            if (needRecallBuy || au >= 25 || pack.hasSellableForStore(StoreScreen.STORE_ALCHEMY)) {
+                NavSkill pick = tryTownStore(ctx, StoreScreen.STORE_ALCHEMY, needRecallBuy);
                 if (pick != null) return pick;
             }
             if (au >= 25 || pack.hasSellableForStore(StoreScreen.STORE_ARMOR)) {

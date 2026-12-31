@@ -5,6 +5,7 @@ import angband.training.gear.GearCatalog;
 import angband.training.gear.GearCatalog.CharContext;
 import angband.training.nav.FloorSummary;
 import angband.training.nav.NavContext;
+import angband.training.nav.NavExecutor;
 import angband.training.nav.NavPlanner;
 import angband.training.nav.NavSkill;
 import angband.training.nav.PackInfo;
@@ -178,6 +179,19 @@ public final class LearnedNavPlanner implements NavPlanner {
             for (int st = 0; st < StoreScreen.NUM_STORES; st++) {
                 if (ctx.isStoreVisited(st) || ctx.isStoreBlocked(st)) {
                     mask[NavSkill.townShop(st).ordinal()] = false;
+                }
+            }
+            // Phase 3.3: at maxDepth >= 2, visit Alchemy Shop to stock 2 Word of Recalls before
+            // diving/recalling back down (bounded by townActions < 80 anti-stall cap).
+            if (mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()]
+                    && ctx.townActions() < 80
+                    && NavExecutor.needsTownRecallStock(sc, pack)
+                    && !ctx.isStoreVisited(StoreScreen.STORE_ALCHEMY)
+                    && !ctx.isStoreBlocked(StoreScreen.STORE_ALCHEMY)) {
+                boolean canReachOrFindAlchemy = mask[NavSkill.TOWN_SHOP_4.ordinal()]
+                        || (!ctx.isStoreKnown(StoreScreen.STORE_ALCHEMY) && mask[NavSkill.EXPLORE.ordinal()]);
+                if (canReachOrFindAlchemy) {
+                    mask[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = false;
                 }
             }
         }

@@ -4,12 +4,16 @@ import angband.training.Keys;
 import angband.training.Snapshot;
 import angband.training.bc.BcPlay;
 import angband.training.gear.GearCatalog.CharContext;
+import angband.training.inven.InvenCatalog;
 import angband.training.items.ItemActions;
 import angband.training.skill.DiveReadiness;
+import angband.training.skill.LearnedNavPlanner;
+import angband.training.spells.SpellPanel;
 import angband.training.store.StoreScreen;
 import angband.training.store.TownMemory;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -39,6 +43,10 @@ public final class NavExecutor {
     public static final int REST_COOLDOWN_ACTIONS = 10;
     public static final int MAX_SEARCHES_PER_TILE = 2;
     public static final int MAX_SEARCHES_PER_FLOOR = 20;
+    /** Minimum dungeon depth / maxDepth at which bidirectional Word of Recall navigation activates. */
+    public static final int MIN_RECALL_DEPTH = TownMemory.MIN_RECALL_DEPTH;
+    /** Cooldown in actions after emitting Recall so we never double-activate and cancel it. */
+    public static final int RECALL_COOLDOWN_ACTIONS = 40;
 
     /** Aggressive town enemies that trigger immediate 1-tick handoff when adjacent (Chebyshev <= 1). */
     private static final String[] AGGRESSIVE_TOWN_ENEMIES = {
@@ -109,12 +117,15 @@ public final class NavExecutor {
     private int stairFailCount = 0;
     private int lastRestTurn = Integer.MIN_VALUE;
     private int lastRestAction = Integer.MIN_VALUE;
+    private int lastRecallAction = Integer.MIN_VALUE;
+    private int lastRecallWaitTurn = Integer.MIN_VALUE;
     private GridPos lastInterruptPos = null;
     private int lastInterruptAction = Integer.MIN_VALUE;
 
     // Town shopping trip tracking (reset when depth > 0)
     private int visitedStoresThisTripMask = 0;
     private final int[] storeVisitsThisTrip = new int[StoreScreen.NUM_STORES];
+    private int auOnTownExit = 0;
 
     // Per-game telemetry counters
     private int interruptCount = 0;
@@ -139,6 +150,7 @@ public final class NavExecutor {
         clearFloorState();
         visitedStoresThisTripMask = 0;
         Arrays.fill(storeVisitsThisTrip, 0);
+        auOnTownExit = 0;
         tacticalCooldown = 0;
         interruptCount = 0;
         blockedCount = 0;
@@ -161,6 +173,8 @@ public final class NavExecutor {
         stairFailCount = 0;
         lastRestTurn = Integer.MIN_VALUE;
         lastRestAction = Integer.MIN_VALUE;
+        lastRecallAction = Integer.MIN_VALUE;
+        lastRecallWaitTurn = Integer.MIN_VALUE;
         lastInterruptPos = null;
         lastInterruptAction = Integer.MIN_VALUE;
     }
@@ -248,17 +262,43 @@ public final class NavExecutor {
         int mhp = sc.stat(Snapshot.MHP);
         int chartEpoch = floor.chartEpoch();
 
-        if (depth > 0 && visitedStoresThisTripMask != 0) {
-            visitedStoresThisTripMask = 0;
-            Arrays.fill(storeVisitsThisTrip, 0);
+        if (depth > 0) {
+            if (hasPrevState && prevDepth == 0) {
+                auOnTownExit = sc.stat(Snapshot.AU);
+            }
+            if (visitedStoresThisTripMask != 0) {
+                visitedStoresThisTripMask = 0;
+                Arrays.fill(storeVisitsThisTrip, 0);
+            }
         }
 
         boolean floorChanged = !hasPrevState || depth != prevDepth || chartEpoch != prevChartEpoch || turn < prevTurn;
+        boolean enteredStore = depth == 0 && storeEnteredSinceLastStep;
         boolean hpDropped = hasPrevState && chp < prevChp;
         boolean unseenMsg = hasUnseenThreatMessage(sc);
 
         if (floorChanged) {
             clearFloorState();
+        }
+
+        // Deterministic Word of Recall confirmation prompt handling (before Guard 1's !waitsForCommand exit):
+        // - "Set recall depth to current depth?" occurs whenever recalling from 0 < depth < maxDepth.
+        // - "Word of Recall is already active. Do you want to cancel it?" -> always 'n'.
+        if (!sc.isDead() && !StoreScreen.isRealStore(sc) && !ItemActions.inStore(sc)) {
+            String r0Low = sc.row(0).toLowerCase(Locale.ROOT);
+            if (r0Low.contains("set recall depth to current depth")) {
+                int maxDepth = sc.stat(Snapshot.MAX_DEPTH);
+                int clvl = Math.max(1, sc.stat(Snapshot.LEV));
+                int minForMax = DiveReadiness.minDescentLevel(maxDepth, sc.stat(Snapshot.CLASS));
+                int ans = (depth > 0 && maxDepth > depth && clvl < minForMax - 1) ? 'y' : 'n';
+                recordFrameState(depth, chartEpoch, turn, chp, floor.hasPlayerPos() ? floor.playerPos() : prevPlayerPos);
+                return new Decision(NavSkill.GOTO_UP_STAIRS, new int[] {ans}, NavStep.NONE);
+            }
+            if (r0Low.contains("word of recall is already active")) {
+                NavSkill sk = depth == 0 ? NavSkill.GOTO_DOWN_STAIRS : NavSkill.GOTO_UP_STAIRS;
+                recordFrameState(depth, chartEpoch, turn, chp, floor.hasPlayerPos() ? floor.playerPos() : prevPlayerPos);
+                return new Decision(sk, new int[] {'n'}, NavStep.NONE);
+            }
         }
 
         // Guard 1: Non-map / prompt / store / dead screens
@@ -276,9 +316,17 @@ public final class NavExecutor {
         }
 
         GridPos playerPos = floor.playerPos();
+        PackInfo pack = PackInfo.fromSnapshot(sc);
 
-        // Guard 2: Damage / unseen-threat interrupt (depth >= 0) with 3-action cooldown
-        if (hpDropped || unseenMsg) {
+        // Guard 2: Damage / unseen-threat interrupt (depth >= 0) with 3-action cooldown.
+        // Ignore pure starvation HP-drain ticks (0 food, no visible threats, not poisoned/cut)
+        // so NavExecutor can immediately read Word of Recall or sprint to '<' / General Store.
+        boolean visibleThreatForGuard2 = depth > 0
+                ? BcPlay.hasVisibleMonsters(sc)
+                : hasAdjacentAggressiveTownEnemy(sc, floor, playerPos);
+        boolean pureStarvationDrain = hpDropped
+                && isPureStarvationDrain(sc, pack, prevChp, chp, unseenMsg, visibleThreatForGuard2);
+        if ((hpDropped && !pureStarvationDrain) || unseenMsg) {
             tacticalCooldown = UNSEEN_THREAT_COOLDOWN;
             cancelForInterrupt(true);
             recordFrameState(depth, chartEpoch, turn, chp, playerPos);
@@ -305,12 +353,13 @@ public final class NavExecutor {
             return null;
         }
 
-        PackInfo pack = PackInfo.fromSnapshot(sc);
-
         // Guard 4: Town Threat Interrupt (depth == 0)
+        // Allow starving characters with gold to sprint directly to General Store instead of yielding on townLowHp.
         if (depth == 0) {
             boolean townLowHp = mhp > 0 && chp * 2 < mhp;
-            if (townLowHp || pack.anyBadStatus() || hasAdjacentAggressiveTownEnemy(sc, floor, playerPos)) {
+            boolean townStarvingSprint = isStarvingWithoutFood(sc, pack) && sc.stat(Snapshot.AU) >= 5;
+            if ((townLowHp && !townStarvingSprint) || pack.anyBadStatus()
+                    || hasAdjacentAggressiveTownEnemy(sc, floor, playerPos)) {
                 handleThreatInterrupt(floor, playerPos, actions);
                 recordFrameState(depth, chartEpoch, turn, chp, playerPos);
                 return null;
@@ -323,6 +372,30 @@ public final class NavExecutor {
             recordFrameState(depth, chartEpoch, turn, chp, playerPos);
             return null;
         }
+
+        // Safe Recall Countdown Wait: while Word of Recall is ticking and no threats/self-care fired,
+        // wait 1 turn ('5') so Recall fires cleanly without walking down '>' or cancelling Recall.
+        // CRITICAL: In Angband, CMD_HOLD ('5') while standing on a shop/Home door re-enters the store
+        // with 0 elapsed game time! Step 1 tile off any shop tile (or if a prior '5' failed to advance
+        // time / entered a store) onto adjacent traversable street floor first.
+        if (pack.isRecalling()) {
+            boolean onShop = depth == 0 && FloorTile.isAnyShop(floor.terrainAt(playerPos.x(), playerPos.y()));
+            boolean waitFailed = enteredStore
+                    || (lastRecallWaitTurn != Integer.MIN_VALUE && turn == lastRecallWaitTurn)
+                    || (depth == 0 && frozen > 0);
+            int[] waitKeys = (onShop || waitFailed) ? findSafeStepOffShop(floor, playerPos) : null;
+            if (waitKeys == null) {
+                waitKeys = new int[] {'5'};
+                lastRecallWaitTurn = turn;
+            } else {
+                lastRecallWaitTurn = Integer.MIN_VALUE;
+            }
+            cancelForInterrupt(false);
+            NavSkill recallSkill = depth == 0 ? NavSkill.GOTO_DOWN_STAIRS : NavSkill.GOTO_UP_STAIRS;
+            recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+            return new Decision(recallSkill, waitKeys, NavStep.NONE);
+        }
+        lastRecallWaitTurn = Integer.MIN_VALUE;
 
         // Build legal-skill mask and NavContext
         boolean restOnCooldown = (lastRestTurn != Integer.MIN_VALUE && (turn - lastRestTurn) < REST_COOLDOWN_TURNS)
@@ -403,6 +476,27 @@ public final class NavExecutor {
                     unstickBurstRemaining = UNSTICK_BURST_STEPS;
                 } else {
                     unstickBurstRemaining = 0;
+                }
+            }
+        }
+
+        // Bidirectional Word of Recall (Phase 3.3, depth/maxDepth >= 2):
+        // - Dungeon -> Town on emergencies, finished floors when stocked/rich/under-ready/carrying loot,
+        //   or as a viable alternative to climbing '<' when essential stocks are low or carrying loot/gold.
+        // - Town -> Deep Dungeon once shopping finishes, holding a round-trip Recall pair.
+        boolean recallOnCooldown = lastRecallAction != Integer.MIN_VALUE
+                && (actions - lastRecallAction) < RECALL_COOLDOWN_ACTIONS;
+        if (!recallOnCooldown && pack.canActivateRecallNow()) {
+            boolean triggerDungeonRecall = depth >= MIN_RECALL_DEPTH && shouldRecallFromDungeon(ctx, chosen);
+            boolean triggerTownRecall = !triggerDungeonRecall && depth == 0 && shouldRecallFromTown(ctx, chosen);
+            if (triggerDungeonRecall || triggerTownRecall) {
+                int[] recallKeys = findRecallKeys(sc, pack);
+                if (recallKeys != null) {
+                    lastRecallAction = actions;
+                    cancelForInterrupt(false);
+                    NavSkill recallSkill = triggerTownRecall ? NavSkill.GOTO_DOWN_STAIRS : NavSkill.GOTO_UP_STAIRS;
+                    recordFrameState(depth, chartEpoch, turn, chp, playerPos);
+                    return new Decision(recallSkill, recallKeys, NavStep.NONE);
                 }
             }
         }
@@ -650,8 +744,18 @@ public final class NavExecutor {
             if (ctx.townActions() >= 100 && active != NavSkill.GOTO_DOWN_STAIRS) {
                 return false;
             }
-            if (active == NavSkill.GOTO_DOWN_STAIRS && ctx.blockTownDive()) {
-                return false;
+            if (active == NavSkill.GOTO_DOWN_STAIRS) {
+                if (ctx.blockTownDive()) {
+                    return false;
+                }
+                if (ctx.townActions() < 80
+                        && needsTownRecallStock(ctx.snapshot(), ctx.pack())
+                        && !ctx.isStoreVisited(StoreScreen.STORE_ALCHEMY)
+                        && !ctx.isStoreBlocked(StoreScreen.STORE_ALCHEMY)
+                        && (ctx.isLegal(NavSkill.TOWN_SHOP_4)
+                                || (!ctx.isStoreKnown(StoreScreen.STORE_ALCHEMY) && ctx.isLegal(NavSkill.EXPLORE)))) {
+                    return false;
+                }
             }
             if (active.isTownShop()) {
                 int st = active.townStoreType();
@@ -662,6 +766,10 @@ public final class NavExecutor {
             }
         }
         if (active == NavSkill.EXPLORE) {
+            if (depth > 0 && (RuleNavPlanner.isOutOfFood(ctx.snapshot(), ctx.pack())
+                    || RuleNavPlanner.isOutOfLight(ctx.pack()))) {
+                return false;
+            }
             boolean gainedNewOption = (navLegalBits & ~lastLearnedLegalBits) != 0;
             return !gainedNewOption && activeSkillSteps < LEARNED_EXPLORE_REPLAN_STEPS;
         }
@@ -707,6 +815,269 @@ public final class NavExecutor {
         prevTurn = turn;
         prevChp = chp;
         prevPlayerPos = playerPos;
+    }
+
+    // =========================================================================
+    // Bidirectional Word of Recall & Starvation-Tick Helpers (Phase 3.3)
+    // =========================================================================
+
+    /**
+     * Finds a 1-tile move off a Town shop/Home door onto an adjacent traversable non-shop tile.
+     * In Angband ({@code do_cmd_hold}), pressing {@code '5'} while standing on {@code square_isshop}
+     * re-enters the store with 0 elapsed game time instead of advancing a turn.
+     */
+    static int[] findSafeStepOffShop(FloorMemory floor, GridPos playerPos) {
+        if (floor == null || playerPos == null) return null;
+        int px = playerPos.x();
+        int py = playerPos.y();
+        int bestDir = -1;
+        int bestScore = Integer.MIN_VALUE;
+        for (int d = 1; d <= 9; d++) {
+            if (d == 5) continue;
+            int nx = px + FloorMemory.DIR_DX[d];
+            int ny = py + FloorMemory.DIR_DY[d];
+            if (floor.isBlocked(nx, ny) || floor.visibleMonsterAt(nx, ny)) {
+                continue;
+            }
+            byte t = floor.terrainAt(nx, ny);
+            if (!FloorTile.isTraversable(t)) {
+                continue;
+            }
+            int score = (t == FloorTile.FLOOR) ? 10 : (t == FloorTile.DOOR_OPEN ? 5 : 1);
+            if (d == 2 || d == 4 || d == 6 || d == 8) {
+                score++;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestDir = d;
+            }
+        }
+        return bestDir > 0 ? new int[] {'0' + bestDir} : null;
+    }
+
+    /**
+     * True in Town when {@code maxDepth >= 2}, the character lacks a round-trip Recall pair
+     * (no Recall spell, no Rod of Recall, fewer than 2 Recall scrolls), and has enough gold to
+     * buy at least one Scroll of Word of Recall at the Alchemy Shop.
+     */
+    public static boolean needsTownRecallStock(Snapshot sc, PackInfo pack) {
+        if (sc == null || pack == null) return false;
+        return sc.stat(Snapshot.MAX_DEPTH) >= MIN_RECALL_DEPTH
+                && pack.recallItems() < 2
+                && !pack.hasRecallSpell()
+                && !pack.hasRodRecall()
+                && sc.stat(Snapshot.AU) >= 125;
+    }
+
+    /**
+     * Returns the exact Angband keypress sequence to activate Word of Recall right now
+     * (preferring reusable {@code Word of Recall} spell, then ready {@code Rod of Recall},
+     * then {@code Scroll of Word of Recall}), or {@code null} if Recall cannot be activated.
+     */
+    public static int[] findRecallKeys(Snapshot sc, PackInfo pack) {
+        if (sc == null || pack == null) return null;
+        if (!pack.canActivateRecallNow()) return null;
+
+        if (pack.canCastRecallSpellNow()) {
+            SpellPanel.Spell sp = SpellPanel.spells(sc).substitute("Word of Recall");
+            if (sp != null) {
+                return sp.castKeys();
+            }
+        }
+
+        InvenCatalog ic = InvenCatalog.get();
+        List<InvenCatalog.PackSlot> slots = ic.parsePackSlots(sc);
+
+        if (pack.hasReadyRodRecall()) {
+            for (InvenCatalog.PackSlot slot : slots) {
+                if (slot.item().itemId == ic.idRodRecall
+                        && slot.item().stackCount > slot.item().chargingCount) {
+                    return new int[] {'z', slot.letter()};
+                }
+            }
+        }
+
+        if (pack.scrollRecallItems() > 0) {
+            for (InvenCatalog.PackSlot slot : slots) {
+                if (slot.item().itemId == ic.idScrollRecall && !slot.item().unknown) {
+                    return new int[] {'r', slot.letter()};
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * True when the character is actively starving ({@code food < 100} or Row 23 shows
+     * {@code "Starving"}) with no food in pack and no castable Remove Hunger spell.
+     */
+    public static boolean isStarvingWithoutFood(Snapshot sc, PackInfo pack) {
+        if (sc == null || pack == null) return false;
+        int food = sc.stat(Snapshot.FOOD);
+        boolean starving = (food >= 0 && food < 100)
+                || sc.row(Snapshot.ROWS - 1).contains("Starving");
+        return starving && pack.foodItems() == 0 && !pack.canCastFoodSpellNow();
+    }
+
+    /**
+     * True when a small CHP drop is purely starvation HP drain ({@code food < 100}, 0 food and
+     * no castable Remove Hunger spell, no visible threats, no unseen-threat combat message, not
+     * poisoned/cut, and drop within Angband's {@code (100 - food)/10} starvation tick range).
+     */
+    public static boolean isPureStarvationDrain(
+            Snapshot sc,
+            PackInfo pack,
+            int prevChp,
+            int chp,
+            boolean unseenMsg,
+            boolean visibleThreat) {
+        if (sc == null || pack == null || unseenMsg || visibleThreat) return false;
+        int drop = prevChp - chp;
+        if (drop <= 0) return false;
+        if (!isStarvingWithoutFood(sc, pack)) return false;
+        if (pack.poisoned() || pack.cut()) return false;
+        int food = Math.max(0, Math.min(100, sc.stat(Snapshot.FOOD)));
+        int maxDrain = Math.max(6, (100 - food) / 10 + 1);
+        return drop <= maxDrain;
+    }
+
+    /**
+     * Decides whether to activate Word of Recall from the dungeon ({@code depth >= 2}) to Town.
+     *
+     * <p>Triggers on:
+     * <ol>
+     *   <li>Emergencies anytime on the floor (out of food/light, full sellable pack, depleted heals,
+     *       or 2+ low essential stock categories with gold/loot to restock).</li>
+     *   <li>Finished floors ({@code frontierTiles == 0 && reachableLoot == 0}) when essential stocks
+     *       are low, when we should not descend and have money or unknown/valuable loot to sell, or
+     *       when carrying meaningful unknown/valuable loot or newly earned gold.</li>
+     *   <li>Planner-chosen {@code GOTO_UP_STAIRS} on a meaningfully explored floor as a viable
+     *       alternative to climbing {@code <} when essential stocks are low or carrying loot/gold,
+     *       while preserving {@code <} for poor / well-stocked XP-reset ascents.</li>
+     * </ol>
+     */
+    private boolean shouldRecallFromDungeon(NavContext ctx, NavSkill chosen) {
+        Snapshot sc = ctx.snapshot();
+        PackInfo pack = ctx.pack();
+        FloorSummary sum = ctx.summary();
+        int depth = sc.stat(Snapshot.DEPTH);
+        if (depth < MIN_RECALL_DEPTH || !pack.canActivateRecallNow()) {
+            return false;
+        }
+
+        int au = sc.stat(Snapshot.AU);
+        boolean freeRecall = pack.hasFreeRecall();
+        int lowStocks = pack.lowEssentialStockCount();
+        boolean hasUnknownLoot = pack.unknownSellableItems() > 0;
+        boolean hasValuableLoot = pack.sellableLootValue() >= 300;
+        boolean hasLootToSell = hasUnknownLoot || hasValuableLoot;
+        int estTripGold = au + pack.sellableLootValue() / 3;
+
+        boolean hasEnoughMoneyForTown = freeRecall
+                ? (au >= 150 || estTripGold >= 200)
+                : (au >= 300
+                        || (pack.recallItems() >= 2 && au >= 180)
+                        || estTripGold >= 350);
+
+        // 1. Urgent / emergency Recall (anytime on floor, depth >= 2)
+        if (RuleNavPlanner.isOutOfFood(sc, pack) || RuleNavPlanner.isOutOfLight(pack)) {
+            return true;
+        }
+        if (pack.usedPackSlots() >= 22
+                && (pack.sellableLootValue() > 0 || pack.unknownSellableItems() > 0 || pack.hasSellableGeneralClutter())) {
+            return true;
+        }
+        if (depth >= 3 && pack.healItems() == 0 && !pack.hasHealSpell()
+                && (au >= 100 || hasLootToSell)) {
+            return true;
+        }
+        if (lowStocks >= 2 && (au >= 150 || hasLootToSell || freeRecall)) {
+            return true;
+        }
+
+        // Proactive Town trips apply in RULE_HYBRID and LEARNED (not UNSTICK).
+        if (mode == NavMode.UNSTICK || chosen == NavSkill.SAFE_REST) {
+            return false;
+        }
+
+        boolean floorFinished = sum.frontierTiles() == 0 && sum.reachableLoot() == 0;
+        boolean meaningfulProgress = floorFinished
+                || sum.exploredTiles() >= LearnedNavPlanner.MIN_FLOOR_TILES_BEFORE_UP
+                || sum.turnsOnFloor() >= LearnedNavPlanner.MIN_FLOOR_TURNS_BEFORE_UP;
+        if (!meaningfulProgress) {
+            return false;
+        }
+
+        boolean underLeveled = DiveReadiness.isUnderLeveledForDescent(sc, ctx.actions());
+        boolean earnedNewGold = au >= auOnTownExit + 250;
+
+        // 2. Finished floor (all frontiers & reachable loot cleared)
+        if (floorFinished) {
+            if (lowStocks >= 1 && (hasEnoughMoneyForTown || au >= 150 || hasLootToSell)) {
+                return true;
+            }
+            boolean shouldNotGoDown = underLeveled
+                    || !ctx.isLegal(NavSkill.GOTO_DOWN_STAIRS)
+                    || chosen == NavSkill.GOTO_UP_STAIRS
+                    || DiveReadiness.assess(ctx, null, depth + 1, false).compositeMargin() < -0.25f;
+            if (shouldNotGoDown && (hasLootToSell || (hasEnoughMoneyForTown && (earnedNewGold || au >= 450)))) {
+                return true;
+            }
+            boolean strongLoot = pack.unknownSellableItems() >= 2
+                    || pack.sellableLootValue() >= 450
+                    || (pack.usedPackSlots() >= 16 && hasLootToSell);
+            if (strongLoot && (hasEnoughMoneyForTown || freeRecall || estTripGold >= 300)) {
+                return true;
+            }
+            if (earnedNewGold && au >= 500) {
+                return true;
+            }
+        }
+
+        // 3. Planner chose GOTO_UP_STAIRS on a meaningfully explored floor: viable alternative to '<'
+        // when essential stocks are low or carrying loot/gold, while keeping '<' for XP-reset ascents.
+        if (chosen == NavSkill.GOTO_UP_STAIRS) {
+            if (lowStocks >= 1 && (au >= 150 || hasLootToSell || freeRecall)) {
+                return true;
+            }
+            if (depth >= 3 && hasLootToSell && (hasEnoughMoneyForTown || freeRecall)) {
+                return true;
+            }
+            if (depth >= 3 && earnedNewGold && au >= 450) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Decides whether to activate Word of Recall from Town ({@code depth == 0}) straight back to
+     * {@code maxDepth >= 2} once shopping finishes, requiring a round-trip Recall capability and
+     * verifying the character is reasonably leveled for {@code maxDepth}.
+     */
+    private boolean shouldRecallFromTown(NavContext ctx, NavSkill chosen) {
+        if (chosen != NavSkill.GOTO_DOWN_STAIRS) return false;
+        Snapshot sc = ctx.snapshot();
+        if (sc.stat(Snapshot.DEPTH) != 0) return false;
+        if (ctx.blockTownDive()) return false;
+        PackInfo pack = ctx.pack();
+        if (!pack.canActivateRecallNow()) return false;
+
+        int maxDepth = sc.stat(Snapshot.MAX_DEPTH);
+        if (maxDepth < MIN_RECALL_DEPTH) return false;
+
+        // Require round-trip Recall capability so we never strand the character deep with 0 recalls.
+        boolean hasRoundTrip = pack.canCastRecallSpellNow()
+                || pack.hasReadyRodRecall()
+                || pack.scrollRecallItems() >= 2
+                || (pack.scrollRecallItems() >= 1 && (pack.hasRodRecall() || pack.hasRecallSpell()));
+        if (!hasRoundTrip) return false;
+
+        // Guard against recalling straight back into a Deep-Descent level far above character level.
+        int clvl = Math.max(1, sc.stat(Snapshot.LEV));
+        int minForMax = DiveReadiness.minDescentLevel(maxDepth, sc.stat(Snapshot.CLASS));
+        return clvl >= minForMax - 1;
     }
 
     // =========================================================================

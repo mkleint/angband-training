@@ -672,4 +672,450 @@ class NavExecutorTest {
         assertNull(decide(exec, mem, sMon2, 4, 0));
         assertTrue(mem.isLootIgnored(14, 11), "Repeated monster interrupt on same tile must ignore contested loot");
     }
+
+    @Test
+    void starvationHpDrainTicksDoNotParalyzeGuard2AndAllowRecallUpStairsAndTownShop() {
+        PanelOffset off = new PanelOffset(true, 10, 10);
+
+        // Case 1: Starving (food=60, 0 food items) on depth=2 with Recall scroll -> reads Recall immediately,
+        // and subsequent starvation HP-drain tick (40 -> 36) while Recall ticks does NOT trigger Guard 2!
+        FloorMemory mem1 = new FloorMemory();
+        NavExecutor exec1 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sStarve1 = new SnapBuilder(2, 100)
+                .clearPanel(Snapshot.INVEN)
+                .putPanelRow(Snapshot.INVEN, 1, "a) a Scroll of Word of Recall                         0.5 lb")
+                .stat(Snapshot.FOOD, 60)
+                .stat(Snapshot.CHP, 40)
+                .stat(Snapshot.MHP, 40)
+                .putRow(Snapshot.ROWS - 1, "Starving                                      100 ft")
+                .putMapLines(0, 0,
+                        "########",
+                        "#<..@.. ",
+                        "########")
+                .build();
+        mem1.update(sStarve1, off);
+        NavExecutor.Decision d1 = decide(exec1, mem1, sStarve1, 10, 0);
+        assertNotNull(d1, "Starving on depth=2 with Recall must immediately activate Recall");
+        assertEquals(NavSkill.GOTO_UP_STAIRS, d1.skill());
+        assertArrayEquals(new int[] {'r', 'a'}, d1.keys());
+
+        // Next turn: starvation drains 4 HP (40 -> 36), Recall status is active -> must wait '5', NOT interrupt!
+        Snapshot sStarve2 = new SnapBuilder(2, 110)
+                .clearPanel(Snapshot.INVEN)
+                .stat(Snapshot.FOOD, 50)
+                .stat(Snapshot.CHP, 36)
+                .stat(Snapshot.MHP, 40)
+                .putRow(Snapshot.ROWS - 1, "Starving Recall                               100 ft")
+                .putMapLines(0, 0,
+                        "########",
+                        "#<..@.. ",
+                        "########")
+                .build();
+        mem1.update(sStarve2, off);
+        NavExecutor.Decision d2 = decide(exec1, mem1, sStarve2, 11, 0);
+        assertNotNull(d2, "Pure starvation HP drain while Recalling must NOT trigger Guard 2 paralysis");
+        assertEquals(NavSkill.GOTO_UP_STAIRS, d2.skill());
+        assertArrayEquals(new int[] {'5'}, d2.keys());
+
+        // Case 2: Starving on depth=2 with NO Recall scroll -> starvation HP drain does NOT stop GOTO_UP_STAIRS!
+        FloorMemory mem2 = new FloorMemory();
+        NavExecutor exec2 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sWalk1 = new SnapBuilder(2, 100)
+                .clearPanel(Snapshot.INVEN)
+                .stat(Snapshot.FOOD, 60)
+                .stat(Snapshot.CHP, 40)
+                .stat(Snapshot.MHP, 40)
+                .putRow(Snapshot.ROWS - 1, "Starving                                      100 ft")
+                .putMapLines(0, 0,
+                        "########",
+                        "#<..@.. ",
+                        "########")
+                .build();
+        mem2.update(sWalk1, off);
+        NavExecutor.Decision w1 = decide(exec2, mem2, sWalk1, 10, 0);
+        assertNotNull(w1);
+        assertEquals(NavSkill.GOTO_UP_STAIRS, w1.skill());
+        assertArrayEquals(new int[] {'4'}, w1.keys());
+
+        Snapshot sWalk2 = new SnapBuilder(2, 110)
+                .clearPanel(Snapshot.INVEN)
+                .stat(Snapshot.FOOD, 50)
+                .stat(Snapshot.CHP, 35)
+                .stat(Snapshot.MHP, 40)
+                .putRow(Snapshot.ROWS - 1, "Starving                                      100 ft")
+                .putMapLines(0, 0,
+                        "########",
+                        "#<.@... ",
+                        "########")
+                .build();
+        mem2.update(sWalk2, off);
+        NavExecutor.Decision w2 = decide(exec2, mem2, sWalk2, 11, 0);
+        assertNotNull(w2, "Starvation HP drain must NOT paralyze sprint to '<'");
+        assertEquals(NavSkill.GOTO_UP_STAIRS, w2.skill());
+        assertArrayEquals(new int[] {'4'}, w2.keys());
+
+        // Case 3: Starving + unseen-threat message ("It hits you.") -> Guard 2 MUST still interrupt!
+        Snapshot sUnseenHit = new SnapBuilder(2, 120)
+                .clearPanel(Snapshot.INVEN)
+                .stat(Snapshot.FOOD, 45)
+                .stat(Snapshot.CHP, 32)
+                .stat(Snapshot.MHP, 40)
+                .putRow(0, "It hits you.")
+                .putRow(Snapshot.ROWS - 1, "Starving                                      100 ft")
+                .putMapLines(0, 0,
+                        "########",
+                        "#<.@... ",
+                        "########")
+                .build();
+        mem2.update(sUnseenHit, off);
+        assertNull(decide(exec2, mem2, sUnseenHit, 12, 0),
+                "Unseen monster hit while starving must still immediately interrupt Guard 2");
+
+        // Case 4: Starving with low HP (12/40) just arrived in Town with 50 AU -> sprints straight to General Store!
+        FloorMemory memTown = new FloorMemory();
+        NavExecutor execTown = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sTownStarve = new SnapBuilder(0, 200)
+                .clearPanel(Snapshot.INVEN)
+                .stat(Snapshot.FOOD, 30)
+                .stat(Snapshot.CHP, 12)
+                .stat(Snapshot.MHP, 40)
+                .stat(Snapshot.AU, 50)
+                .putRow(Snapshot.ROWS - 1, "Starving                                      Town")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#@..1...>#",
+                        "##########")
+                .build();
+        memTown.update(sTownStarve, new PanelOffset(true, 0, 0));
+        NavExecutor.Decision dTown = decide(execTown, memTown, sTownStarve, 20, 1);
+        assertNotNull(dTown, "Starving in Town with gold must sprint to General Store even below 50% HP");
+        assertEquals(NavSkill.TOWN_SHOP_0, dTown.skill());
+    }
+
+    @Test
+    void bidirectionalWordOfRecallCoversFinishedFloorsLootLowStockTownReturnAndPrompts() {
+        PanelOffset off = new PanelOffset(true, 10, 10);
+
+        // 1. Finished depth=2 floor, under-leveled Mage (clvl 4 < minDescentLevel 5 for d=3) with 400 AU
+        //    and 1 Scroll of Word of Recall -> Recalls to Town (instead of walking '<')
+        FloorMemory mem1 = new FloorMemory();
+        NavExecutor exec1 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sMageRich = new SnapBuilder(2, 500)
+                .stat(Snapshot.CLASS, 1) // Mage
+                .stat(Snapshot.LEV, 4)
+                .stat(Snapshot.AU, 400)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) 3 Potions of Cure Light Wounds                     1.2 lb")
+                .putPanelRow(Snapshot.INVEN, 3, "c) 3 Scrolls of Phase Door                            1.5 lb")
+                .putPanelRow(Snapshot.INVEN, 4, "d) a Scroll of Word of Recall                         0.5 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        mem1.update(sMageRich, off);
+        NavExecutor.Decision dRich = decide(exec1, mem1, sMageRich, 100, 0);
+        assertNotNull(dRich);
+        assertEquals(NavSkill.GOTO_UP_STAIRS, dRich.skill());
+        assertArrayEquals(new int[] {'r', 'd'}, dRich.keys(),
+                "Finished floor + should not descend + enough money must use Word of Recall");
+
+        // Cooldown prevents double-reading Recall on the immediately following frame even if Recall status absent
+        Snapshot sMageCooldown = new SnapBuilder(2, 510)
+                .stat(Snapshot.CLASS, 1)
+                .stat(Snapshot.LEV, 4)
+                .stat(Snapshot.AU, 400)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) 3 Potions of Cure Light Wounds                     1.2 lb")
+                .putPanelRow(Snapshot.INVEN, 3, "c) 3 Scrolls of Phase Door                            1.5 lb")
+                .putPanelRow(Snapshot.INVEN, 4, "d) a Scroll of Word of Recall                         0.5 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        mem1.update(sMageCooldown, off);
+        NavExecutor.Decision dCool = decide(exec1, mem1, sMageCooldown, 101, 0);
+        assertNotNull(dCool);
+        assertFalse(dCool.keys().length == 2 && dCool.keys()[0] == 'r',
+                "Recall cooldown must prevent double-reading and cancelling Recall");
+
+        // 2. Same finished depth=2 floor, under-leveled Mage, POOR (60 AU), healthy stocks, 0 sellable loot
+        //    -> preserves '<' (GOTO_UP_STAIRS) to farm L1 instead of wasting Recall!
+        FloorMemory mem2 = new FloorMemory();
+        NavExecutor exec2 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sMagePoor = new SnapBuilder(2, 500)
+                .stat(Snapshot.CLASS, 1) // Mage
+                .stat(Snapshot.LEV, 4)
+                .stat(Snapshot.AU, 60)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) 3 Potions of Cure Light Wounds                     1.2 lb")
+                .putPanelRow(Snapshot.INVEN, 3, "c) 3 Scrolls of Phase Door                            1.5 lb")
+                .putPanelRow(Snapshot.INVEN, 4, "d) a Scroll of Word of Recall                         0.5 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        mem2.update(sMagePoor, off);
+        NavExecutor.Decision dPoor = decide(exec2, mem2, sMagePoor, 100, 0);
+        assertNotNull(dPoor);
+        assertEquals(NavSkill.GOTO_UP_STAIRS, dPoor.skill());
+        assertArrayEquals(new int[] {'4'}, dPoor.keys(),
+                "Poor, well-stocked under-leveled char with no loot should climb '<' rather than waste Recall");
+
+        // 3. Finished depth=2 floor, ready Warrior carrying 2 unknown {??} items + 250 AU -> uses Recall to sell/ID!
+        FloorMemory mem3 = new FloorMemory();
+        NavExecutor exec3 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sLoot = new SnapBuilder(2, 500)
+                .stat(Snapshot.CLASS, 0)
+                .stat(Snapshot.LEV, 5)
+                .stat(Snapshot.AU, 250)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) 3 Potions of Cure Light Wounds                     1.2 lb")
+                .putPanelRow(Snapshot.INVEN, 3, "c) 3 Scrolls of Phase Door                            1.5 lb")
+                .putPanelRow(Snapshot.INVEN, 4, "d) a Scroll of Word of Recall                         0.5 lb")
+                .putPanelRow(Snapshot.INVEN, 5, "e) a Long Sword (2d5) {??}                           13.0 lb")
+                .putPanelRow(Snapshot.INVEN, 6, "f) Chain Mail (-2) [32] {??}                         22.0 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        mem3.update(sLoot, off);
+        NavExecutor.Decision dLoot = decide(exec3, mem3, sLoot, 100, 0);
+        assertNotNull(dLoot);
+        assertArrayEquals(new int[] {'r', 'd'}, dLoot.keys(),
+                "Finished floor with unknown/valuable loot to sell must use Word of Recall");
+
+        // 4. Finished depth=2 floor, ready Warrior with low essential stock (1 ration) + 200 AU -> uses Recall!
+        FloorMemory mem4 = new FloorMemory();
+        NavExecutor exec4 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sLowStock = new SnapBuilder(2, 500)
+                .stat(Snapshot.CLASS, 0)
+                .stat(Snapshot.LEV, 5)
+                .stat(Snapshot.AU, 200)
+                .putPanelRow(Snapshot.INVEN, 1, "a) a Ration of Food                                   0.8 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) 3 Potions of Cure Light Wounds                     1.2 lb")
+                .putPanelRow(Snapshot.INVEN, 3, "c) 3 Scrolls of Phase Door                            1.5 lb")
+                .putPanelRow(Snapshot.INVEN, 4, "d) a Scroll of Word of Recall                         0.5 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        mem4.update(sLowStock, off);
+        NavExecutor.Decision dLow = decide(exec4, mem4, sLowStock, 100, 0);
+        assertNotNull(dLow);
+        assertArrayEquals(new int[] {'r', 'd'}, dLow.keys(),
+                "Finished floor with low essential stocks + gold must use Word of Recall");
+
+        // 5. Depth 1 NEVER uses Word of Recall (walks '<' to Town for free)
+        FloorMemory memD1 = new FloorMemory();
+        NavExecutor execD1 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sDepth1 = new SnapBuilder(1, 500)
+                .clearPanel(Snapshot.INVEN)
+                .stat(Snapshot.FOOD, 1200)
+                .putPanelRow(Snapshot.INVEN, 1, "a) a Scroll of Word of Recall                         0.5 lb")
+                .putRow(Snapshot.ROWS - 1, "Hungry                                         50 ft")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#<..@..>.#",
+                        "##########")
+                .build();
+        memD1.update(sDepth1, off);
+        NavExecutor.Decision dD1 = decide(execD1, memD1, sDepth1, 100, 0);
+        assertNotNull(dD1);
+        assertArrayEquals(new int[] {'4'}, dD1.keys(), "Depth 1 must climb '<' for free instead of wasting Recall");
+
+        // 6. Town -> Deep Dungeon Recall at maxDepth=2 once shopping finishes:
+        //    - With 2 Recall scrolls -> reads Recall ('r'), then waits '5' while Recall ticks!
+        //    - With only 1 Recall scroll -> walks to '>' instead (never strands agent deep with 0 recalls!)
+        FloorMemory memTown = new FloorMemory();
+        NavExecutor execTown = new NavExecutor(NavMode.RULE_HYBRID);
+        PanelOffset townOff = new PanelOffset(true, 0, 0);
+        Snapshot sTownTwoRec = new SnapBuilder(0, 600)
+                .stat(Snapshot.MAX_DEPTH, 2)
+                .stat(Snapshot.LEV, 3)
+                .stat(Snapshot.AU, 10)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) 2 Scrolls of Word of Recall                        1.0 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#@.1....>#",
+                        "#........#",
+                        "##########")
+                .build();
+        memTown.update(sTownTwoRec, townOff);
+        NavExecutor.Decision dTownRec = decide(execTown, memTown, sTownTwoRec, 200, 10);
+        assertNotNull(dTownRec);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, dTownRec.skill());
+        assertArrayEquals(new int[] {'r', 'b'}, dTownRec.keys(),
+                "Town with maxDepth>=2 and 2 Recalls must activate Word of Recall instead of walking to '>'");
+
+        // While Recall ticks in Town -> waits '5' without walking onto '>'
+        Snapshot sTownWait = new SnapBuilder(0, 610)
+                .stat(Snapshot.MAX_DEPTH, 2)
+                .stat(Snapshot.LEV, 3)
+                .stat(Snapshot.AU, 10)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) a Scroll of Word of Recall                         0.5 lb")
+                .putRow(Snapshot.ROWS - 1, "Recall                                        Town")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#@.1....>#",
+                        "#........#",
+                        "##########")
+                .build();
+        memTown.update(sTownWait, townOff);
+        NavExecutor.Decision dWait = decide(execTown, memTown, sTownWait, 201, 11);
+        assertNotNull(dWait);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, dWait.skill());
+        assertArrayEquals(new int[] {'5'}, dWait.keys());
+
+        // Town with only 1 Recall scroll (no Rod/Spell) -> walks to '>' instead of stranding deep
+        FloorMemory memTown1 = new FloorMemory();
+        NavExecutor execTown1 = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sTownOneRec = new SnapBuilder(0, 600)
+                .stat(Snapshot.MAX_DEPTH, 2)
+                .stat(Snapshot.LEV, 3)
+                .stat(Snapshot.AU, 10)
+                .putPanelRow(Snapshot.INVEN, 1, "a) 4 Rations of Food                                  3.2 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) a Scroll of Word of Recall                         0.5 lb")
+                .putMapLines(0, 0,
+                        "##########",
+                        "#@.1....>#",
+                        "#........#",
+                        "##########")
+                .build();
+        memTown1.update(sTownOneRec, townOff);
+        NavExecutor.Decision dTownWalk = decide(execTown1, memTown1, sTownOneRec, 200, 10);
+        assertNotNull(dTownWalk);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, dTownWalk.skill());
+        assertTrue(dTownWalk.keys().length == 1 && dTownWalk.keys()[0] >= '1' && dTownWalk.keys()[0] <= '9',
+                "Town with only 1 Recall scroll must walk to '>' instead of recalling and stranding deep");
+
+        // 7. Recall key preference: Rod of Recall ('z') over Scroll ('r'), charging Rod falls back to Scroll
+        Snapshot sRodAndScroll = new SnapBuilder(2, 700)
+                .putPanelRow(Snapshot.INVEN, 1, "a) a Scroll of Word of Recall                         0.5 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) a Rod of Recall                                    1.5 lb")
+                .build();
+        assertArrayEquals(new int[] {'z', 'b'},
+                NavExecutor.findRecallKeys(sRodAndScroll, PackInfo.fromSnapshot(sRodAndScroll)));
+
+        Snapshot sChargingRod = new SnapBuilder(2, 700)
+                .putPanelRow(Snapshot.INVEN, 1, "a) a Scroll of Word of Recall                         0.5 lb")
+                .putPanelRow(Snapshot.INVEN, 2, "b) a Rod of Recall (charging)                         1.5 lb")
+                .build();
+        assertArrayEquals(new int[] {'r', 'a'},
+                NavExecutor.findRecallKeys(sChargingRod, PackInfo.fromSnapshot(sChargingRod)));
+
+        // 8. Confirmation prompts: "Set recall depth to current depth?" & "Word of Recall is already active"
+        Snapshot sDepthPromptKeep = new SnapBuilder(2, 710)
+                .stat(Snapshot.MAX_DEPTH, 4)
+                .stat(Snapshot.LEV, 5)
+                .putRow(0, "Set recall depth to current depth? [y/n]")
+                .putMapLines(0, 0, "####", "#@.#", "####")
+                .build();
+        mem1.update(sDepthPromptKeep, off);
+        NavExecutor.Decision dKeep = decide(exec1, mem1, sDepthPromptKeep, 300, 0);
+        assertNotNull(dKeep);
+        assertArrayEquals(new int[] {'n'}, dKeep.keys());
+
+        Snapshot sDepthPromptReset = new SnapBuilder(2, 720)
+                .stat(Snapshot.CLASS, 1) // Mage
+                .stat(Snapshot.MAX_DEPTH, 6) // minDescentLevel(6, Mage) = 8
+                .stat(Snapshot.LEV, 2)
+                .putRow(0, "Set recall depth to current depth? [y/n]")
+                .putMapLines(0, 0, "####", "#@.#", "####")
+                .build();
+        mem1.update(sDepthPromptReset, off);
+        NavExecutor.Decision dReset = decide(exec1, mem1, sDepthPromptReset, 301, 0);
+        assertNotNull(dReset);
+        assertArrayEquals(new int[] {'y'}, dReset.keys());
+
+        Snapshot sCancelPrompt = new SnapBuilder(2, 730)
+                .putRow(0, "Word of Recall is already active.  Do you want to cancel it? [y/n]")
+                .putMapLines(0, 0, "####", "#@.#", "####")
+                .build();
+        mem1.update(sCancelPrompt, off);
+        NavExecutor.Decision dNoCancel = decide(exec1, mem1, sCancelPrompt, 302, 0);
+        assertNotNull(dNoCancel);
+        assertArrayEquals(new int[] {'n'}, dNoCancel.keys());
+    }
+
+    @Test
+    void recallWaitInTownStepsOffShopDoorInsteadOfReenteringStoreWithFive() {
+        PanelOffset townOff = new PanelOffset(true, 0, 0);
+
+        // Case 1: Known Alchemy Shop door ('5' at (3,1)) -> player steps onto (3,1), exits store,
+        // Recall is now active while standing on SHOP_5 -> must step off ('2' south onto FLOOR), NOT '5'!
+        FloorMemory mem = new FloorMemory();
+        NavExecutor exec = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sSeeShop = new SnapBuilder(0, 100)
+                .stat(Snapshot.MAX_DEPTH, 4)
+                .putMapLines(0, 0,
+                        "########",
+                        "###5####",
+                        "#..@..>#",
+                        "########")
+                .build();
+        mem.update(sSeeShop, townOff);
+        assertEquals(FloorTile.SHOP_5, mem.terrainAt(3, 1));
+
+        // Now '@' is standing ON Alchemy Shop door (3,1) with Recall ticking
+        Snapshot sOnShop = new SnapBuilder(0, 110)
+                .stat(Snapshot.MAX_DEPTH, 4)
+                .putRow(Snapshot.ROWS - 1, "Recall                                        Town")
+                .putMapLines(0, 0,
+                        "########",
+                        "###@####",
+                        "#.....>#",
+                        "########")
+                .build();
+        mem.update(sOnShop, townOff);
+        assertEquals(FloorTile.SHOP_5, mem.terrainAt(3, 1), "Persistent SHOP_5 must remain beneath '@'");
+        NavExecutor.Decision dStepOff = decide(exec, mem, sOnShop, 10, 5);
+        assertNotNull(dStepOff);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, dStepOff.skill());
+        assertArrayEquals(new int[] {'2'}, dStepOff.keys(),
+                "While recalling on a Town shop door, NavExecutor must step off onto street floor instead of sending '5'");
+
+        // Next turn: '@' is now on street FLOOR (3,2) -> safely waits '5'!
+        Snapshot sOnFloor = new SnapBuilder(0, 120)
+                .stat(Snapshot.MAX_DEPTH, 4)
+                .putRow(Snapshot.ROWS - 1, "Recall                                        Town")
+                .putMapLines(0, 0,
+                        "########",
+                        "###5####",
+                        "#..@..>#",
+                        "########")
+                .build();
+        mem.update(sOnFloor, townOff);
+        NavExecutor.Decision dWait = decide(exec, mem, sOnFloor, 11, 6);
+        assertNotNull(dWait);
+        assertArrayEquals(new int[] {'5'}, dWait.keys(),
+                "Once off the shop door on street FLOOR, safe Recall wait should emit '5'");
+
+        // Case 2: Unmapped shop door (e.g. Phase Door landed directly on store door, terrain recorded as FLOOR)
+        // -> after store visit callback / turnless '5', NavExecutor detects waitFailed and steps off!
+        FloorMemory memUnmapped = new FloorMemory();
+        NavExecutor execUnmapped = new NavExecutor(NavMode.RULE_HYBRID);
+        Snapshot sUnmapped = new SnapBuilder(0, 200)
+                .stat(Snapshot.MAX_DEPTH, 4)
+                .putRow(Snapshot.ROWS - 1, "Recall                                        Town")
+                .putMapLines(0, 0,
+                        "########",
+                        "###@####",
+                        "#.....>#",
+                        "########")
+                .build();
+        memUnmapped.update(sUnmapped, townOff);
+        // Simulate StoreController just exited the store without advancing game turn
+        execUnmapped.onStoreVisited(StoreScreen.STORE_GENERAL, 100, 100, 20);
+        NavExecutor.Decision dRecover = decide(execUnmapped, memUnmapped, sUnmapped, 21, 10);
+        assertNotNull(dRecover);
+        assertArrayEquals(new int[] {'2'}, dRecover.keys(),
+                "Even on an unmapped shop door, storeEnteredSinceLastStep must trigger stepping off instead of '5'");
+    }
 }

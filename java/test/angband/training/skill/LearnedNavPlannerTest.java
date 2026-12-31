@@ -172,6 +172,102 @@ class LearnedNavPlannerTest {
     }
 
     @Test
+    void townMasksDiveUntilAlchemyVisitedWhenNeedingRecallStockAtMaxDepthTwo() {
+        // maxDepth=2, AU=260, 0 Recalls, Alchemy ('5') unvisited -> GOTO_DOWN_STAIRS masked so planner visits Alchemy!
+        Snapshot sc = makeTownSnapWithMaxDepth(260, 3, 2, null,
+                "############",
+                "#1..5......#",
+                "#......@..>#",
+                "############");
+        FloorMemory floor = new FloorMemory();
+        floor.update(sc, new PanelOffset(true, 0, 0));
+
+        LearnedNavPlanner planner = new LearnedNavPlanner((feats, race, cls, mask) -> {
+            float[] logits = new float[NavSkill.NUM_SKILLS];
+            logits[NavSkill.GOTO_DOWN_STAIRS.ordinal()] = 100f;
+            logits[NavSkill.TOWN_SHOP_4.ordinal()] = 5f;
+            logits[NavSkill.TOWN_SHOP_0.ordinal()] = 1f;
+            return logits;
+        }, 0.0, new Random(1));
+
+        NavContext ctxUnvisited = townCtx(sc, floor, 10, false, 1 << StoreScreen.STORE_GENERAL, 0);
+        assertEquals(NavSkill.TOWN_SHOP_4, planner.choose(ctxUnvisited),
+                "At maxDepth>=2 with AU>=125 and <2 Recalls, Town must visit Alchemy before diving/recalling");
+
+        // Once Alchemy has been visited this trip -> GOTO_DOWN_STAIRS is legal again!
+        NavContext ctxVisited = townCtx(sc, floor, 15, false,
+                (1 << StoreScreen.STORE_GENERAL) | (1 << StoreScreen.STORE_ALCHEMY), 0);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, planner.choose(ctxVisited));
+
+        // Once holding 2 Scrolls of Word of Recall -> GOTO_DOWN_STAIRS is legal immediately!
+        Snapshot scStocked = makeTownSnapWithMaxDepth(260, 3, 2,
+                "b) 2 Scrolls of Word of Recall                        1.0 lb",
+                "############",
+                "#1..5......#",
+                "#......@..>#",
+                "############");
+        FloorMemory floor2 = new FloorMemory();
+        floor2.update(scStocked, new PanelOffset(true, 0, 0));
+        NavContext ctxStocked = townCtx(scStocked, floor2, 10, false, 1 << StoreScreen.STORE_GENERAL, 0);
+        assertEquals(NavSkill.GOTO_DOWN_STAIRS, planner.choose(ctxStocked));
+    }
+
+    private static Snapshot makeTownSnapWithMaxDepth(int au, int townFood, int maxDepth,
+            String extraInvenRow, String... mapLines) {
+        int[] stats = new int[Snapshot.NSTATS];
+        stats[Snapshot.DEPTH] = 0;
+        stats[Snapshot.MAX_DEPTH] = maxDepth;
+        stats[Snapshot.LEV] = 3;
+        stats[Snapshot.MAX_LEV] = 3;
+        stats[Snapshot.CHP] = 40;
+        stats[Snapshot.MHP] = 40;
+        stats[Snapshot.AU] = au;
+        stats[Snapshot.TURN] = 100;
+        stats[Snapshot.FOOD] = 8000;
+        stats[Snapshot.RACE] = 0;
+        stats[Snapshot.CLASS] = 0;
+        char[] chars = new char[Snapshot.CELLS];
+        byte[] attrs = new byte[Snapshot.CELLS];
+        char[] pchars = new char[Snapshot.PANELS * Snapshot.CELLS];
+        byte[] pattrs = new byte[Snapshot.PANELS * Snapshot.CELLS];
+        Arrays.fill(chars, ' ');
+        Arrays.fill(attrs, (byte) 1);
+        Arrays.fill(pchars, ' ');
+        Arrays.fill(pattrs, (byte) 1);
+        putRow(chars, 1, "Human       ");
+        putRow(chars, 3, "Warrior     ");
+        putRow(chars, 4, "LEVEL      3");
+        putPanelRow(pchars, Snapshot.MONLIST, 0, "You can see no monsters.");
+        putPanelRow(pchars, Snapshot.EQUIP, 5, "f) Light source  a Wooden Torch (3500 turns)");
+        if (townFood > 0) {
+            putPanelRow(pchars, Snapshot.INVEN, 1, "a) " + townFood + " Rations of Food   2.4 lb");
+        }
+        if (extraInvenRow != null) {
+            putPanelRow(pchars, Snapshot.INVEN, 2, extraInvenRow);
+        }
+        int cx = 0, cy = 0;
+        for (int vy = 0; vy < mapLines.length; vy++) {
+            for (int vx = 0; vx < mapLines[vy].length(); vx++) {
+                char c = mapLines[vy].charAt(vx);
+                int sx = FloorMemory.COL_MAP + vx;
+                int sy = FloorMemory.ROW_MAP + vy;
+                chars[sy * Snapshot.COLS + sx] = c;
+                if (c == '@') { cx = sx; cy = sy; }
+            }
+        }
+        ByteBuffer b = ByteBuffer.allocate(Snapshot.BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        for (int s : stats) b.putInt(s);
+        b.putShort((short) cx);
+        b.putShort((short) cy);
+        for (char c : chars) b.putChar(c);
+        b.put(attrs);
+        for (char c : pchars) b.putChar(c);
+        b.put(pattrs);
+        b.flip();
+        return Snapshot.read(b);
+    }
+
+    @Test
     void navModeLearnedIntegratesWithNavExecutorAndInterruptsCleanly() {
         assertEquals(NavMode.LEARNED, NavMode.parse("learned"));
 

@@ -66,6 +66,7 @@ public final class StoreFeatureEncoder {
         final int foodCnt, foodHiCnt, foodLoCnt;
         final int healCnt, lowTierHealCnt, midHighHealCnt, effectiveHealCnt, curePoisonCnt;
         final int phaseCnt, teleCnt, recallCnt, rmCurseCnt, idCnt, torchCnt, oilCnt, ownBookCnt;
+        final boolean hasRodRecall;
         final long kitResMask, kitFlagMask;
 
         StockSummary(StoreScreen sc, GearItem[] eq, int race, int cls, int mhp) {
@@ -76,6 +77,7 @@ public final class StoreFeatureEncoder {
             int food = 0, foodHi = 0, foodLo = 0;
             int heal = 0, lowHeal = 0, midHighHeal = 0, effHeal = 0, curePois = 0;
             int phase = 0, tele = 0, recall = 0, rmCurse = 0, id = 0, torch = 0, oil = 0, ownBooks = 0;
+            boolean rodRecall = false;
             for (InvEntry e : sc.inven) {
                 if (e.itemId() < 0) continue;
                 int cnt = e.stackCount();
@@ -104,6 +106,9 @@ public final class StoreFeatureEncoder {
                     tele += cnt;
                 } else if (name.equals("Scroll of Word of Recall") || name.equals("Rod of Recall")) {
                     recall += cnt;
+                    if (e.itemId() == invCat.idRodRecall) {
+                        rodRecall = true;
+                    }
                 } else if (name.contains("Remove Curse")) {
                     rmCurse += cnt;
                 } else if (name.equals("Scroll of Identify Rune")) {
@@ -129,6 +134,7 @@ public final class StoreFeatureEncoder {
             phaseCnt = phase;
             teleCnt = tele;
             recallCnt = recall;
+            hasRodRecall = rodRecall;
             rmCurseCnt = rmCurse;
             idCnt = id;
             torchCnt = torch;

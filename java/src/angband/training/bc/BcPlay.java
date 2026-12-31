@@ -2442,8 +2442,9 @@ public final class BcPlay {
             }
             if (food <= 2) return true;
         }
-        // Last Word of Recall at depth >= 4
-        if (ps.ctx.maxDepth() >= 4 && !InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_RECALL)
+        // Round-trip Word of Recall pair (<= 2) at maxDepth >= 2
+        if (ps.ctx.maxDepth() >= TownMemory.MIN_RECALL_DEPTH
+                && !InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_RECALL)
                 && it.def.hasCap(InvenProps.CAP_RECALL)) {
             int rec = 0;
             for (InvenItem p : ps.packItems) {
@@ -2451,7 +2452,7 @@ public final class BcPlay {
                     rec += p.itemId == ic.idRodRecall ? p.stackCount * 10 : p.stackCount;
                 }
             }
-            if (rec <= 1) return true;
+            if (rec <= 2) return true;
         }
         // Last 2 Phase Door / Teleport when no escape spell
         boolean hasEscSpell = InvenProps.hasSpellCap(ps.spellCapMask, InvenProps.SP_PHASE_DOOR)

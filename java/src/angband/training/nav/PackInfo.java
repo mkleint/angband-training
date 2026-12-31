@@ -63,8 +63,14 @@ public record PackInfo(
         int teleportItems,
         boolean hasEscapeSpell,
         int recallItems,
+        int scrollRecallItems,
+        boolean hasRodRecall,
+        boolean hasReadyRodRecall,
         boolean hasRecallSpell,
+        boolean canCastRecallSpellNow,
         int sellableItems,
+        int unknownSellableItems,
+        int sellableLootValue,
         int totalPackWeightTenths,
         boolean isRecalling,
         boolean lfKnown,
@@ -79,6 +85,28 @@ public record PackInfo(
 
     public boolean anyBadStatus() {
         return poisoned || blind || confused || afraid || halluc || stun || cut || paralyzed;
+    }
+
+    public boolean hasFreeRecall() {
+        return hasRecallSpell || hasRodRecall;
+    }
+
+    public boolean canActivateRecallNow() {
+        return !isRecalling && !blind && !confused && !paralyzed
+                && (canCastRecallSpellNow || hasReadyRodRecall || scrollRecallItems > 0);
+    }
+
+    /**
+     * Counts how many core essential supply categories are running low (food, light, heals, escapes),
+     * accounting for permanent light, Necromancers, and known survival spells.
+     */
+    public int lowEssentialStockCount() {
+        int low = 0;
+        if (!hasFoodSpell && foodItems <= 1) low++;
+        if (!isNecromancer && !permLight && totalLightTurns < 2000) low++;
+        if (!hasHealSpell && healItems <= 1) low++;
+        if (!hasEscapeSpell && (phaseItems + teleportItems) <= 1) low++;
+        return low;
     }
 
     public boolean hasSellableForStore(int storeType) {
@@ -120,6 +148,7 @@ public record PackInfo(
                 || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_TELEPORT)
                 || InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_TELEPORT_LEVEL);
         boolean hasRecallSpell = InvenProps.hasSpellCap(knownSpellMask, InvenProps.SP_RECALL);
+        boolean canCastRecallSpellNow = InvenProps.hasSpellCap(nowSpellMask, InvenProps.SP_RECALL);
         int maxManaForSp = Math.max(1, s.stat(Snapshot.MSP));
         int learnedSpellCount = 0;
         boolean hasAttackSpell = false;
@@ -178,7 +207,12 @@ public record PackInfo(
         int phaseItems = 0;
         int teleportItems = 0;
         int recallItems = 0;
+        int scrollRecallItems = 0;
+        boolean hasRodRecall = false;
+        boolean hasReadyRodRecall = false;
         int sellableItems = 0;
+        int unknownSellableItems = 0;
+        int sellableLootValue = 0;
         int totalPackWeightTenths = 0;
         boolean hasHealItem = false;
         boolean hasCurePoisonItem = false;
@@ -219,6 +253,14 @@ public record PackInfo(
                 }
                 if (it.def.hasCap(InvenProps.CAP_RECALL)) {
                     recallItems += it.stackCount;
+                    if (it.itemId == ic.idScrollRecall && !it.unknown) {
+                        scrollRecallItems += it.stackCount;
+                    } else if (it.itemId == ic.idRodRecall) {
+                        hasRodRecall = true;
+                        if (it.stackCount > it.chargingCount) {
+                            hasReadyRodRecall = true;
+                        }
+                    }
                 }
                 if (it.def.hasCap(InvenProps.CAP_CURE_BLIND)) hasCureBlindItem = true;
                 if (it.def.hasCap(InvenProps.CAP_CURE_CONF)) {
@@ -257,6 +299,37 @@ public record PackInfo(
                 }
                 if (anyStoreBuys) {
                     sellableItems++;
+                    boolean isCoreSurvivalConsumable = !it.def.isHarmful() && (
+                            it.def.hasCap(InvenProps.CAP_RECALL)
+                                    || it.def.hasCap(InvenProps.CAP_HEAL)
+                                    || it.def.hasCap(InvenProps.CAP_CURE_POISON)
+                                    || it.def.hasCap(InvenProps.CAP_PHASE_DOOR)
+                                    || it.def.hasCap(InvenProps.CAP_TELEPORT)
+                                    || it.def.hasCap(InvenProps.CAP_TELEPORT_LEVEL));
+                    if (!isCoreSurvivalConsumable) {
+                        boolean itemUnknown = it.unknown || (gi != null && gi.present && gi.unknown);
+                        if (itemUnknown) {
+                            unknownSellableItems++;
+                        }
+                        int estVal;
+                        if (gi != null && gi.present) {
+                            estVal = Math.max(0, gi.cost);
+                            if (gi.egoId > 0 || gi.artId > 0) {
+                                estVal = Math.max(estVal, 500);
+                            }
+                            int plus = Math.max(0, gi.toHit) + Math.max(0, gi.toDam) + Math.max(0, gi.toAc);
+                            estVal += plus * 50;
+                            if (itemUnknown) {
+                                estVal = Math.max(estVal, 150);
+                            }
+                        } else {
+                            estVal = Math.max(0, it.def.baseCost()) * Math.max(1, it.stackCount);
+                            if (itemUnknown) {
+                                estVal = Math.max(estVal, 100);
+                            }
+                        }
+                        sellableLootValue += estVal;
+                    }
                 }
                 if (StoreScreen.storeBuysType(StoreScreen.STORE_GENERAL, tval)) {
                     generalClutter = true;
@@ -338,8 +411,14 @@ public record PackInfo(
                 teleportItems,
                 hasEscapeSpell,
                 recallItems,
+                scrollRecallItems,
+                hasRodRecall,
+                hasReadyRodRecall,
                 hasRecallSpell,
+                canCastRecallSpellNow,
                 sellableItems,
+                unknownSellableItems,
+                sellableLootValue,
                 totalPackWeightTenths,
                 st[StatusParser.IDX_RECALL] > 0f,
                 st[StatusParser.IDX_LF_KNOWN] > 0f,
