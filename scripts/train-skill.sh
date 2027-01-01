@@ -25,6 +25,8 @@ cd "$(dirname "$0")/.."
 
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx12g}
+export PYTORCH_MPS_LOW_WATERMARK_RATIO="${PYTORCH_MPS_LOW_WATERMARK_RATIO:-0.15}"
+export PYTORCH_MPS_HIGH_WATERMARK_RATIO="${PYTORCH_MPS_HIGH_WATERMARK_RATIO:-0.30}"
 
 data_dir="runs/skill-data-v1"
 out_dir=""

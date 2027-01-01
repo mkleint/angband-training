@@ -1,6 +1,7 @@
 package angband.training.bc;
 
 import angband.training.MpsAutoreleasePool;
+import angband.training.ProcessMemory;
 
 import ai.djl.Device;
 import ai.djl.Model;
@@ -275,7 +276,7 @@ public final class BcTrain {
                         try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
                              NDManager sub = root.newSubManager()) {
                             NDList nd = BatchTensors.toNDList(sub, batch);
-                            int len = maxActionLength(batch);
+                            int len = bucketActionLength(maxActionLength(batch));
                             NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
                             NDArray target = nd.get(BatchTensors.ACTION_OUT).get(":, :, :" + len);
                             NDList outputs;
@@ -302,9 +303,10 @@ public final class BcTrain {
                             long done = b * batchSize;
                             float curLr = schedule.atGlobalStep(b);
                             System.out.printf("batch %,d  decisions %,d  loss %.4f  token %.4f  action %.4f  first-key %.4f"
-                                            + "  lr %.2e  %,.0f dec/s  epoch %d  rss %.1fG  %s%n",
+                                            + "  lr %.2e  %,.0f dec/s  epoch %d  mem %.1fG (rss %.1fG)  %s%n",
                                     b, done, m.loss(), m.tokenAcc(), m.actionAcc(), m.firstAcc(),
-                                    curLr, rate, loader.epoch(), rssGb(), elapsed(start));
+                                    curLr, rate, loader.epoch(), ProcessMemory.physFootprintGb(),
+                                    ProcessMemory.rssGb(), elapsed(start));
                             csv.printf("%d,%d,train,%.5f,%.5f,%.5f,%.5f,%.0f%n", b, done, m.loss(), m.tokenAcc(),
                                     m.actionAcc(), m.firstAcc(), rate);
                             csv.flush();
@@ -362,8 +364,10 @@ public final class BcTrain {
                             lastLog = System.nanoTime();
                         }
                         if (b % saveEvery == 0 || b == lastBatch) {
-                            model.setProperty("Epoch", String.valueOf(b));
-                            model.save(out, "bc");
+                            try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev)) {
+                                model.setProperty("Epoch", String.valueOf(b));
+                                model.save(out, "bc");
+                            }
                             System.out.println("  saved " + out.resolve(String.format("bc-%04d.params", b)));
                             if (ema != null) {
                                 ema.save(out, b);
@@ -441,7 +445,7 @@ public final class BcTrain {
             try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(trainer.getManager());
                  NDManager sub = trainer.getManager().newSubManager()) {
                 NDList nd = BatchTensors.toNDList(sub, batch);
-                int len = maxActionLength(batch);
+                int len = bucketActionLength(maxActionLength(batch));
                 NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
                 NDArray target = nd.get(BatchTensors.ACTION_OUT).get(":, :, :" + len);
                 NDList outputs = trainer.evaluate(BcPolicyV2.inputs(nd, actionIn, state.h(sub), state.c(sub)));
@@ -523,6 +527,15 @@ public final class BcTrain {
             }
         }
         return max;
+    }
+
+    /**
+     * Rounds a raw action length up to a coarse power-of-2 bucket ({@code 2, 4, 8, 16, MAX_LEN})
+     * so MPS compiles at most 5 decoder graph shapes instead of 32. Trailing positions are
+     * {@link ActionCodec#PAD}, which are masked out of the unidirectional GRU loss/gradients.
+     */
+    static int bucketActionLength(int rawLen) {
+        return BatchTensors.bucketSize(Math.max(1, rawLen), 2, ActionCodec.MAX_LEN);
     }
 
     /** LSTM state carried from one batch of a loader to the next, without gradient. */
@@ -679,7 +692,8 @@ public final class BcTrain {
         Metrics validate(Device dev, BatchLoader loader, Lanes state, int batches) throws Exception {
             Metrics m = new Metrics();
             byte[] raw = serializeCpu();
-            try (Model eval = Model.newInstance("bc-ema", dev)) {
+            try (MpsAutoreleasePool loadArp = MpsAutoreleasePool.enter(dev);
+                 Model eval = Model.newInstance("bc-ema", dev)) {
                 BcPolicyV2 blk = new BcPolicyV2();
                 eval.setBlock(blk);
                 NDManager evalMgr = eval.getNDManager();
@@ -690,7 +704,7 @@ public final class BcTrain {
                     try (MpsAutoreleasePool arp = MpsAutoreleasePool.enter(dev);
                          NDManager sub = evalMgr.newSubManager()) {
                         NDList nd = BatchTensors.toNDList(sub, batch);
-                        int len = maxActionLength(batch);
+                        int len = bucketActionLength(maxActionLength(batch));
                         NDArray actionIn = nd.get(BatchTensors.ACTION_IN).get(":, :, :" + len);
                         NDArray target = nd.get(BatchTensors.ACTION_OUT).get(":, :, :" + len);
                         NDList outputs = blk.forward(ps, BcPolicyV2.inputs(nd, actionIn, state.h(sub), state.c(sub)), false);
@@ -750,22 +764,6 @@ public final class BcTrain {
         long batch = latestBatchOrNone(dir, prefix);
         if (batch < 0) throw new IllegalArgumentException("no " + prefix + "-*.params in " + dir);
         return batch;
-    }
-
-    /** Resident memory of this process in GB (MPS and libtorch memory is native, not Java heap); -1 if unknown. */
-    private static double rssGb() {
-        try {
-            Process ps = new ProcessBuilder("ps", "-o", "rss=", "-p", String.valueOf(ProcessHandle.current().pid()))
-                    .redirectErrorStream(true).start();
-            String line = new String(ps.getInputStream().readAllBytes()).trim();
-            ps.waitFor();
-            return Long.parseLong(line) / 1024.0 / 1024.0;
-        } catch (IOException | NumberFormatException e) {
-            return -1;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return -1;
-        }
     }
 
     private static String elapsed(long start) {

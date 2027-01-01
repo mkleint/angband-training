@@ -29,20 +29,38 @@ public final class BatchTensors {
             ACTION_IN = "actionIn", ACTION_OUT = "actionOut",
             ACTION_MASK = "actionMask", ACTION_WEIGHT = "actionWeight", RESET = "reset";
 
-    /** Distinct full panels are padded to a multiple of this so MPS reuses compiled kernels. */
+    /** Minimum power-of-2 bucket for distinct full panels so MPS reuses compiled graphs & heaps. */
     public static final int FULL_PANEL_BUCKET = 64;
-    /** Distinct spell panels are padded to a multiple of this. */
+    /** Minimum power-of-2 bucket for distinct spell panels. */
     public static final int SPELL_PANEL_BUCKET = 16;
 
     private BatchTensors() {
     }
 
+    /**
+     * Rounds {@code count} up to the nearest power-of-2 multiple of {@code minBucket}, clamped to
+     * {@code [1, maxCount]}. Using geometric buckets instead of linear increments keeps the number
+     * of distinct MPS tensor shapes to {@code O(log N)} (~8 vs ~100+), preventing unbounded
+     * {@code MPSGraphExecutable} cache growth and 1 GB {@code MTLHeap} fragmentation.
+     */
+    static int bucketSize(int count, int minBucket, int maxCount) {
+        if (maxCount <= 0) return 0;
+        if (count >= maxCount) return maxCount;
+        int target = Math.max(count, minBucket);
+        int b = minBucket;
+        while (b < target && b < maxCount) {
+            if (b > maxCount / 2) {
+                return maxCount;
+            }
+            b <<= 1;
+        }
+        return Math.min(b, maxCount);
+    }
+
     public static NDList toNDList(NDManager m, Batch b) {
         int B = b.lanes, T = b.steps, C = ObservationEncoder.CROP, L = ActionCodec.MAX_LEN;
-        int uf = Math.min(b.size() * ObservationEncoder.FULL_PANELS,
-                Math.max(1, (b.fullPanelCount + FULL_PANEL_BUCKET - 1) / FULL_PANEL_BUCKET) * FULL_PANEL_BUCKET);
-        int us = Math.min(b.size(),
-                Math.max(1, (b.spellPanelCount + SPELL_PANEL_BUCKET - 1) / SPELL_PANEL_BUCKET) * SPELL_PANEL_BUCKET);
+        int uf = bucketSize(b.fullPanelCount, FULL_PANEL_BUCKET, b.size() * ObservationEncoder.FULL_PANELS);
+        int us = bucketSize(b.spellPanelCount, SPELL_PANEL_BUCKET, b.size());
         int spellCells = ObservationEncoder.SPELL_ENTRIES * ObservationEncoder.SPELL_WIDTH;
 
         NDList list = new NDList(

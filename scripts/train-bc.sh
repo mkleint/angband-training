@@ -17,14 +17,20 @@
 # position are not carried over; each chunk reshuffles its data with a different seed.
 #
 # env: MVN (maven binary), JAVA_OPTS (default -Xmx8g), CHUNK (decisions per java process,
-#      default 50000000, about 9-10 hours on M4 Pro MPS)
+#      default 25000000, about 4.5-5 hours on M4 Pro MPS),
+#      PYTORCH_MPS_LOW_WATERMARK_RATIO (default 0.20), PYTORCH_MPS_HIGH_WATERMARK_RATIO (default 0.40)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx8g}
-CHUNK=${CHUNK:-50000000}
+CHUNK=${CHUNK:-25000000}
 CHUNK=${CHUNK//_/}
+
+# Cap PyTorch MPS allocator cache (defaults on 64 GB Apple Silicon are 1.4x/1.7x of
+# recommendedMaxWorkingSetSize = 72.6/88.1 GiB, so cached 1 GB MTLHeaps are never reclaimed).
+export PYTORCH_MPS_LOW_WATERMARK_RATIO="${PYTORCH_MPS_LOW_WATERMARK_RATIO:-0.20}"
+export PYTORCH_MPS_HIGH_WATERMARK_RATIO="${PYTORCH_MPS_HIGH_WATERMARK_RATIO:-0.40}"
 
 # Find --out, --decisions, --total-decisions, --lanes, --steps, --resume, --init-from and whether any trace path was given (options below take a value).
 value_opts=" --out --device --decisions --total-decisions --lanes --steps --lr --min-lr --warmup-batches --death-tail --early-frac --early-max-lev --early-min-depth --ema-decay --ema-every --non-move-weight --danger-mult --log-every --val-every --val-batches --val-percent --val-dir --extra-val-dir --extra-val-percent --save-every --resume --init-from --dagger-dir --dagger-frac --dagger-val-percent --seed "

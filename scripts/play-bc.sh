@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 
 MVN=${MVN:-$(command -v mvn || echo "/Applications/Apache NetBeans.app/Contents/Resources/netbeans/java/maven/bin/mvn")}
 JAVA_OPTS=${JAVA_OPTS:--Xmx4g}
+export PYTORCH_MPS_LOW_WATERMARK_RATIO="${PYTORCH_MPS_LOW_WATERMARK_RATIO:-0.15}"
+export PYTORCH_MPS_HIGH_WATERMARK_RATIO="${PYTORCH_MPS_HIGH_WATERMARK_RATIO:-0.30}"
 
 value_opts=" --games --parallel --max-actions --stuck --escape-after --temperature --device --angband --out --record --record-screens --seed --model --gear-model --wield-margin --store-model --leave-bias --inven-model --pickup-margin "
 out="" model="" prev=""
