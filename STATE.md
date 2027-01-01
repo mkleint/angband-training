@@ -17,6 +17,6 @@ Last updated: 2027-01-01 (keep under 50 lines; overwrite as focus shifts — per
 
 ## Immediate Next Milestones
 
-1. **Phase 4.2 fine-tune (`tactical-v1`) — extractor done:** `ObservationEncoder` 38→41 + `BcPolicyV2` widening (35/38→41) and `TacticalTraceExtractor` implemented; `runs/tactical-data-v1` extracted (4,303,564 unique clips, 61.9% labeled; see `docs/experiments-log.md` §9.7). Next: fine-tune from `bc-random` vs `anchor-bc-v2.1` at `2e-5 → 2e-6` with `--death-tail 0 --no-loop-filter --early-frac 0.0 --non-move-weight 1.0`, then Gate 4.2 paired sweep with `skill-v2-rw3.5` as navigation champion.
+1. **Phase 4.2 fine-tune (`tactical-v1`) — extractor done:** `ObservationEncoder` 38→41 + `BcPolicyV2` widening (35/38→41), `BcTrain` `--val-dir` / `--extra-val-dir`, and `TacticalTraceExtractor` implemented; `runs/tactical-data-v1` cleanly extracted into 12 `train/` + 12 `val/` shards (4,308,579 unique / 4,773,287 written clips, 61.6% labeled; see `docs/experiments-log.md` §9.7). Next: fine-tune from `bc-random` vs `anchor-bc-v2.1` at `2e-5 → 2e-6` with `--val-dir runs/tactical-data-v1/val --extra-val-dir data/20261119-213357 --death-tail 0 --no-loop-filter --early-frac 0.0 --non-move-weight 1.0 runs/tactical-data-v1/train`, then Gate 4.2 paired sweep with `skill-v2-rw3.5` as navigation champion.
 2. **Phase 4.3 — On-Policy Tactical-Only DAgger** (`borg-oracle.c` hygiene + `DaggerCollect --nav-mode learned`, `contextSteps=8`).
 3. **Phase 4.4 — Short-Horizon Tactical PPO** with KL-to-BC once the tactical specialist perceives breeders.

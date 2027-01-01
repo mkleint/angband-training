@@ -32,9 +32,11 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -50,6 +52,15 @@ public final class BcTrain {
 
     private static final long FIXED_VAL_SEED = 1337L;
     private static final long FIXED_DAGGER_VAL_SEED = 2674L;
+    private static final long FIXED_EXTRA_VAL_SEED = 4011L;
+
+    /** Resolved trace file splits for train, primary val, extra val, and DAgger. */
+    record SplitFiles(
+            List<Path> trainFiles,
+            List<Path> valFiles,
+            List<Path> extraValFiles,
+            List<Path> daggerTrainFiles,
+            List<Path> daggerValFiles) {}
 
     private static void usage() {
         System.err.println("""
@@ -75,7 +86,13 @@ public final class BcTrain {
                   --log-every N           batches between log lines (default 50)
                   --val-every N           batches between validation runs (default 1000)
                   --val-batches N         batches per validation run (default 50)
-                  --val-percent P         files held out for validation (default 5)
+                  --val-percent P         files held out for validation when --val-dir is not set (default 5)
+                  --val-dir PATH          explicit pre-split validation file or directory (repeatable); disables
+                                          re-splitting positional trace roots via --val-percent
+                  --extra-val-dir PATH    additional held-out validation file or directory (repeatable), logged
+                                          as validation-extra / val_extra
+                  --extra-val-percent P   percentage of --extra-val-dir held out via BatchLoader.split (default 5;
+                                          0 = use all files in --extra-val-dir)
                   --save-every N          batches between checkpoints (default 2000)
                   --resume DIR            load the latest bc-*.params from DIR first and continue its
                                           batch numbering (checkpoints, metrics.csv, cosine LR schedule)
@@ -96,6 +113,7 @@ public final class BcTrain {
         long decisions = 250_000_000L;
         long totalDecisions = -1L;
         int lanes = 32, steps = 64, logEvery = 50, valEvery = 1000, valBatches = 50, valPercent = 5, saveEvery = 2000;
+        int extraValPercent = 5;
         int warmupBatches = 1000;
         int deathTail = BatchLoader.DEFAULT_DEATH_TAIL;
         boolean filterLoops = true;
@@ -112,6 +130,8 @@ public final class BcTrain {
         long seed = 1;
         Path out = null, resume = null, initFrom = null;
         List<Path> roots = new ArrayList<>();
+        List<Path> valRoots = new ArrayList<>();
+        List<Path> extraValRoots = new ArrayList<>();
         List<Path> daggerRoots = new ArrayList<>();
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
@@ -137,6 +157,9 @@ public final class BcTrain {
                 case "--val-every" -> valEvery = Integer.parseInt(args[++i]);
                 case "--val-batches" -> valBatches = Integer.parseInt(args[++i]);
                 case "--val-percent" -> valPercent = Integer.parseInt(args[++i]);
+                case "--val-dir" -> valRoots.add(Path.of(args[++i]));
+                case "--extra-val-dir" -> extraValRoots.add(Path.of(args[++i]));
+                case "--extra-val-percent" -> extraValPercent = Integer.parseInt(args[++i]);
                 case "--save-every" -> saveEvery = Integer.parseInt(args[++i]);
                 case "--resume" -> resume = Path.of(args[++i]);
                 case "--init-from" -> initFrom = Path.of(args[++i]);
@@ -166,12 +189,13 @@ public final class BcTrain {
         boolean csvHeader = firstBatch == 0 || Files.notExists(out.resolve("metrics.csv"));
         seed += firstBatch;
 
-        List<Path> all = roots.isEmpty() ? List.of() : BatchLoader.findTraces(roots);
-        List<Path> trainFiles = BatchLoader.split(all, false, valPercent);
-        List<Path> valFiles = BatchLoader.split(all, true, valPercent);
-        List<Path> allDagger = daggerRoots.isEmpty() ? List.of() : BatchLoader.findTraces(daggerRoots);
-        List<Path> daggerTrainFiles = BatchLoader.splitByPath(allDagger, false, daggerValPercent);
-        List<Path> daggerValFiles = BatchLoader.splitByPath(allDagger, true, daggerValPercent);
+        SplitFiles splits = resolveFiles(roots, valRoots, valPercent, extraValRoots, extraValPercent,
+                daggerRoots, daggerValPercent);
+        List<Path> trainFiles = splits.trainFiles();
+        List<Path> valFiles = splits.valFiles();
+        List<Path> extraValFiles = splits.extraValFiles();
+        List<Path> daggerTrainFiles = splits.daggerTrainFiles();
+        List<Path> daggerValFiles = splits.daggerValFiles();
         if (trainFiles.isEmpty() && daggerTrainFiles.isEmpty()) {
             throw new IllegalArgumentException("no training trace files under " + roots + " / " + daggerRoots);
         }
@@ -182,7 +206,11 @@ public final class BcTrain {
                 .append(", stats=").append(ObservationEncoder.STATS).append(")\n")
                 .append("train files (").append(trainFiles.size()).append("):\n").append(join(trainFiles))
                 .append("validation files (").append(valFiles.size()).append("):\n").append(join(valFiles));
-        if (!allDagger.isEmpty()) {
+        if (!extraValFiles.isEmpty()) {
+            runTxt.append("extra validation files (").append(extraValFiles.size()).append("):\n")
+                    .append(join(extraValFiles));
+        }
+        if (!daggerTrainFiles.isEmpty() || !daggerValFiles.isEmpty()) {
             runTxt.append("dagger train files (").append(daggerTrainFiles.size()).append("):\n").append(join(daggerTrainFiles))
                     .append("dagger validation files (").append(daggerValFiles.size()).append("):\n").append(join(daggerValFiles));
         }
@@ -198,8 +226,10 @@ public final class BcTrain {
                 : (firstBatch + batches);
         CosineSchedule schedule = new CosineSchedule(firstBatch, warmupBatches, totalBatches, lr, minLr);
 
-        System.out.printf("BcPolicyV2 on %s, %d train / %d val offline (+ %d/%d dagger @ %.0f%%), %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
-                dev, trainFiles.size(), valFiles.size(), daggerTrainFiles.size(), daggerValFiles.size(),
+        System.out.printf("BcPolicyV2 on %s, %d train / %d val offline%s (+ %d/%d dagger @ %.0f%%), %,d batches of %dx%d, lr %.1e->%.1e (warmup %,d, total %,d batches), ema %.5f/%d, early %.0f%% (lv<=%d, d>=%d), loopFilter=%s, output %s%n",
+                dev, trainFiles.size(), valFiles.size(),
+                extraValFiles.isEmpty() ? "" : " / " + extraValFiles.size() + " extra-val",
+                daggerTrainFiles.size(), daggerValFiles.size(),
                 daggerFrac * 100f, batches, lanes, steps, lr, minLr, warmupBatches, totalBatches,
                 emaDecay, emaEvery, earlyFrac * 100f, earlyMaxLev, earlyMinDepth, filterLoops, out);
 
@@ -281,7 +311,8 @@ public final class BcTrain {
                             m = new Metrics();
                             lastLog = now;
                         }
-                        if ((!valFiles.isEmpty() || !daggerValFiles.isEmpty()) && (b % valEvery == 0 || b == lastBatch)) {
+                        if ((!valFiles.isEmpty() || !extraValFiles.isEmpty() || !daggerValFiles.isEmpty())
+                                && (b % valEvery == 0 || b == lastBatch)) {
                             if (!valFiles.isEmpty()) {
                                 // Fixed seed & fresh loader/LSTM state so every checkpoint and run
                                 // validates on the exact same held-out offline slices.
@@ -296,6 +327,20 @@ public final class BcTrain {
                                             ema != null ? " (ema)" : "", v.loss(), v.tokenAcc(), v.actionAcc(), v.firstAcc());
                                     csv.printf("%d,%d,val,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, v.loss(),
                                             v.tokenAcc(), v.actionAcc(), v.firstAcc());
+                                }
+                            }
+                            if (!extraValFiles.isEmpty()) {
+                                try (Lanes extraVal = new Lanes(root, lanes);
+                                        BatchLoader extraValLoader = new BatchLoader(extraValFiles, lanes, steps,
+                                                FIXED_EXTRA_VAL_SEED, BatchLoader.DEFAULT_MAX_FROZEN_RUN, 0,
+                                                1.0f, 1.0f, false, 0.0f, earlyMaxLev, 0, 4)) {
+                                    Metrics ev = ema != null
+                                            ? ema.validate(dev, extraValLoader, extraVal, valBatches)
+                                            : validate(trainer, extraValLoader, extraVal, valBatches);
+                                    System.out.printf("  validation-extra%s  loss %.4f  token %.4f  action %.4f  first-key %.4f%n",
+                                            ema != null ? " (ema)" : "", ev.loss(), ev.tokenAcc(), ev.actionAcc(), ev.firstAcc());
+                                    csv.printf("%d,%d,val_extra,%.5f,%.5f,%.5f,%.5f,%n", b, b * batchSize, ev.loss(),
+                                            ev.tokenAcc(), ev.actionAcc(), ev.firstAcc());
                                 }
                             }
                             if (!daggerValFiles.isEmpty()) {
@@ -331,6 +376,61 @@ public final class BcTrain {
                 }
                 System.out.println("done in " + elapsed(start));
             }
+        }
+    }
+
+    /**
+     * Resolves train, primary validation, extra validation, and DAgger trace file splits.
+     * When {@code valRoots} is non-empty, {@code roots} are used in full for training (no
+     * {@link BatchLoader#split} re-splitting), {@code valRoots} are used in full for primary
+     * validation, and any canonical/normalized overlap throws {@link IllegalArgumentException}.
+     */
+    static SplitFiles resolveFiles(
+            List<Path> roots,
+            List<Path> valRoots,
+            int valPercent,
+            List<Path> extraValRoots,
+            int extraValPercent,
+            List<Path> daggerRoots,
+            int daggerValPercent) throws IOException {
+        if (extraValPercent < 0) {
+            throw new IllegalArgumentException("--extra-val-percent must be >= 0: " + extraValPercent);
+        }
+        List<Path> trainFiles;
+        List<Path> valFiles;
+        if (valRoots != null && !valRoots.isEmpty()) {
+            trainFiles = roots.isEmpty() ? List.of() : BatchLoader.findTraces(roots);
+            valFiles = BatchLoader.findTraces(valRoots);
+            Set<Path> trainCanon = new HashSet<>();
+            for (Path p : trainFiles) trainCanon.add(canonicalPath(p));
+            for (Path p : valFiles) {
+                if (trainCanon.contains(canonicalPath(p))) {
+                    throw new IllegalArgumentException(
+                            "train and --val-dir overlap on trace file: " + p);
+                }
+            }
+        } else {
+            List<Path> all = roots.isEmpty() ? List.of() : BatchLoader.findTraces(roots);
+            trainFiles = BatchLoader.split(all, false, valPercent);
+            valFiles = BatchLoader.split(all, true, valPercent);
+        }
+        List<Path> allExtra = (extraValRoots == null || extraValRoots.isEmpty())
+                ? List.of() : BatchLoader.findTraces(extraValRoots);
+        List<Path> extraValFiles = extraValPercent > 0
+                ? BatchLoader.split(allExtra, true, extraValPercent)
+                : allExtra;
+        List<Path> allDagger = (daggerRoots == null || daggerRoots.isEmpty())
+                ? List.of() : BatchLoader.findTraces(daggerRoots);
+        List<Path> daggerTrainFiles = BatchLoader.splitByPath(allDagger, false, daggerValPercent);
+        List<Path> daggerValFiles = BatchLoader.splitByPath(allDagger, true, daggerValPercent);
+        return new SplitFiles(trainFiles, valFiles, extraValFiles, daggerTrainFiles, daggerValFiles);
+    }
+
+    private static Path canonicalPath(Path p) {
+        try {
+            return p.toRealPath();
+        } catch (IOException e) {
+            return p.toAbsolutePath().normalize();
         }
     }
 
