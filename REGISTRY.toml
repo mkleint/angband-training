@@ -2,7 +2,7 @@
 # Read this file first before scanning `data*/` or `runs/`.
 # Stable symlinks for active use live in `runs/champions/`.
 
-updated = "2026-12-30"
+updated = "2027-01-01"
 
 # ==============================================================================
 # 1. TRACE & SELF-PLAY DATASETS
@@ -127,15 +127,22 @@ benchmark = "fixed Warrior n=100 seed=1: t0.8=6.80 (d>=5%=63%, d_p90=13.0, d_max
 
 [models.gear_champion]
 symlink = "runs/champions/gear"
-run_dir = "runs/gear-20261219-091824"
-role = "Verified Production GearScorer (Module A)"
-metrics = "val_acc=96.74%, val_wield_swap=86.58% (CombatCalc blows/DPS/encumbrance)"
+run_dir = "runs/gear-20261228-081029"
+dataset = "runs/gear-data-v2"
+role = "Production GearScorer v2.2 (Module A) (CombatCalc blows/DPS/encumbrance)"
+metrics = "gear-0019.params: val_loss=0.0866, val_acc=96.97%, val_wield_swap=87.60%, val_buy_gear=94.59%, val_same_kind=95.25%"
+eval_sweep = "runs/sweep-20261228-212708"
+notes = "Promoted 2027-01-01 (runs/champions/gear repointed; runs/champions/candidate-gear alias retained). Supersedes runs/gear-20261219-091824 (val_acc=96.74%, val_wield_swap=86.58%), whose checkpoint files are no longer present on disk."
 
 [models.store_champion]
 symlink = "runs/champions/store"
-run_dir = "runs/store-20261219-091824"
-role = "Verified Production StorePolicy (Module B)"
-metrics = "val_acc=86.93% (buy=84.8%, sell=91.9%, leave=83.8%)"
+run_dir = "runs/store-20261228-083724"
+dataset = "runs/store-data-v2"
+recipe = "15 ep, batch=1024, lr=1.5e-3, conditioned on gear-20261228-081029 + inven-20261227-232349"
+role = "Production StorePolicy v2.2 (Module B)"
+metrics = "store-0015.params: val_loss=0.2864, val_acc=90.93% (buy=88.45%, sell=94.37%, leave_post=88.84%)"
+eval_sweep = "runs/sweep-20261228-212708"
+notes = "Promoted 2027-01-01 (runs/champions/store repointed; runs/champions/candidate-store alias retained). Supersedes runs/store-20261219-091824 (val_loss=0.398, val_acc=86.93%), whose checkpoint files are no longer present on disk."
 
 [models.skill_champion]
 symlink = "runs/champions/skill"
@@ -147,18 +154,8 @@ metrics = "val_loss=0.4265, val_acc=82.52%, SAFE_REST_recall=93.74%, 8/8 sanity 
 benchmark = "n=200 seed=1 t=0.8 (sweep-nav-phase31-200): v2-ready1.0-dive=2.94 (d>=5%=18.5%, stuck=1.0%, starv=0.5%, limit=0%, 39m39s = 2.53x faster); v2-pure=3.04 (d>=10%=8.0%)"
 
 # ==============================================================================
-# 3. ACTIVE CANDIDATES UNDER EVALUATION (2026-12-28 .. 2026-12-30)
+# 3. CANDIDATES (not promoted; gear/store 2026-12-28 promoted to champions above)
 # ==============================================================================
-
-[candidates.gear_20261228]
-symlink = "runs/champions/candidate-gear"
-run_dir = "runs/gear-20261228-081029"
-eval_sweep = "runs/sweep-20261228-212708"
-
-[candidates.store_20261228]
-symlink = "runs/champions/candidate-store"
-run_dir = "runs/store-20261228-083724"
-eval_sweep = "runs/sweep-20261228-212708"
 
 [candidates.inven_20261227]
 symlink = "runs/champions/candidate-inven"
